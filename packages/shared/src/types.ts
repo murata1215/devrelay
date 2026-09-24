@@ -32,10 +32,10 @@ export const PROTOCOL_VERSION = 1;
  * capabilities は「個々の機能に対応しているか」を表す（後方互換な機能追加ごとに
  * protocolVersion を上げずに済ませるための仕組み）。
  */
-export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex';
+export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort';
 
 /** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源） */
-export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex'];
+export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort'];
 
 // -----------------------------------------------------------------------------
 // Capability 配布基盤（サイクルP1）
@@ -756,6 +756,17 @@ export interface AiPromptPayload {
 // -----------------------------------------------------------------------------
 
 /**
+ * raw-completion がリクエストで受け付ける思考量（Claude SDK `Options.effort` / Codex
+ * `-c model_reasoning_effort=` へそのまま渡す）。SDK の `EffortLevel`（`sdk.d.ts`）と同一の 5 値。
+ * `thinking`/`maxThinkingTokens`（deprecated）は使わない — effort 1本に統一する設計判断
+ * （`rules/project.md` の raw-completion 節参照）。
+ */
+export type RawEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** `RawEffort` として許可する値の一覧（サーバー側検証・Agent 側テストへ注入する単一情報源） */
+export const RAW_EFFORTS: readonly RawEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
  * raw-completion の Server → Agent プロンプト送信ペイロード。
  * `sessionId` は `raw_` プレフィックス固定（`apps/server/src/services/raw-completion-guard.ts` の
  * `buildRawSessionId` で生成）。
@@ -779,6 +790,13 @@ export interface RawPromptPayload {
    * （`connection.ts` の `handleRawPrompt` が分岐。`ai-runner.ts` は 0 行変更）。
    */
   ai?: 'claude' | 'codex';
+  /**
+   * 思考量（省略時は何も指定しない＝従来どおりの挙動）。`ai==='claude'` なら SDK
+   * `Options.effort` へ、`ai==='codex'` なら `-c model_reasoning_effort="<値>"` へそのまま渡る。
+   * 未対応の旧 Agent は capability `raw-completion-effort` 未申告としてサーバー側で弾かれるため、
+   * この値が Agent に届く時点で対応済みであることが保証されている。
+   */
+  effort?: RawEffort;
   /**
    * Agent 側のタイムアウト予算（ミリ秒）。Server 側の `timeoutS` より短く設定し
    * （実装プランの「timeout の歪み」対策、目安 90%）、Agent の `finally` 応答が

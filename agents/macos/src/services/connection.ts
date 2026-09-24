@@ -38,7 +38,7 @@ import { readdirSync, mkdirSync, writeFileSync, existsSync } from 'fs';
 import { DEFAULTS, DEFAULT_ALLOWED_TOOLS_LINUX, tChat, DEFAULT_CHAT_LANGUAGE } from '@devrelay/shared';
 import { saveConfig, getConfigDir, type AgentConfig } from './config.js';
 import { startAiSession, sendPromptToAi, stopAiSession, cancelAiSession, resolveToolApproval, resetApproveAllMode, type SendPromptOptions } from './ai-runner.js';
-import { composeRawPrompt, resolveRawCompletionResult } from './raw-completion-mode.js';
+import { composeRawPrompt, resolveRawCompletionResult, onRawTimeout } from './raw-completion-mode.js';
 import { ensureRawCwd } from './raw-cwd.js';
 import { runRawCodex } from './raw-codex-runner.js';
 import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId } from './session-store.js';
@@ -539,7 +539,7 @@ async function handleRawPrompt(payload: RawPromptPayload) {
     return handleRawPromptCodex(payload);
   }
 
-  const { requestId, sessionId, system, prompt, model, timeoutMs } = payload;
+  const { requestId, sessionId, system, prompt, model, timeoutMs, effort } = payload;
   if (!currentMachineId || !currentConfig) return;
 
   let sent = false;
@@ -553,9 +553,15 @@ async function handleRawPrompt(payload: RawPromptPayload) {
   };
 
   // Agent 側タイムアウト（Server 側 timeoutS より短い予算。実装プランの「timeout の歪み」対策で
-  // Agent の finally 応答が Server 側 timeout より先に確定するようにする）
+  // Agent の finally 応答が Server 側 timeout より先に確定するようにする）。
+  // 09-25: 504 相当の結果を送った直後に、実行中の SDK query を cancelAiSession() で abort する
+  // （504 を返した後もサブスク枠を消費し続ける問題の対策。onRawTimeout() 参照）。
   const timeoutHandle = setTimeout(() => {
-    send({ ok: false, stopReason: 'timeout', errorMessage: 'raw-completion timed out on agent side', deniedTools: [] });
+    onRawTimeout({
+      sessionId,
+      send: () => send({ ok: false, stopReason: 'timeout', errorMessage: 'raw-completion timed out on agent side', deniedTools: [] }),
+      cancel: cancelAiSession,
+    });
   }, timeoutMs);
 
   const startedAt = Date.now();
@@ -586,6 +592,7 @@ async function handleRawPrompt(payload: RawPromptPayload) {
         model,
         forceNewSession: true,
         persistProjectState: false,
+        rawEffort: effort,
       }
     );
 
@@ -642,7 +649,7 @@ async function handleRawPrompt(payload: RawPromptPayload) {
  * cwd は Claude 経路と同じ `ensureRawCwd()`（`/tmp/seat` 等、中立ディレクトリ）を使う。
  */
 async function handleRawPromptCodex(payload: RawPromptPayload) {
-  const { requestId, sessionId, system, prompt, model, timeoutMs } = payload;
+  const { requestId, sessionId, system, prompt, model, timeoutMs, effort } = payload;
   if (!currentMachineId || !currentConfig) return;
 
   let sent = false;
@@ -686,6 +693,7 @@ async function handleRawPromptCodex(payload: RawPromptPayload) {
       model,
       timeoutMs,
       proxyEnv,
+      effort,
     });
 
     if (result.deniedTools.length > 0) {

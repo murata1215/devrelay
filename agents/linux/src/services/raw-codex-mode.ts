@@ -39,6 +39,12 @@
  * 限定していることが前提（`raw-codex-runner.ts` が `ensureRawCwd()` を呼ぶ）。
  */
 
+/**
+ * raw-completion が受け付ける思考量。`raw-completion-mode.ts`（Claude 側）の同名の型と同一の 5 値だが、
+ * 本ファイルの「外部 import ゼロ」契約（ファイル冒頭 JSDoc）を優先し意図的にローカルで再定義する。
+ */
+export type RawEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 /** `-c` に渡す固定の config 上書き（順序固定、テストで検証する） */
 export const RAW_CODEX_CONFIG_OVERRIDES: readonly string[] = [
   'sandbox_mode="read-only"',
@@ -139,6 +145,21 @@ export interface BuildRawCodexArgsInput {
   model?: string;
   /** `probeRawCodexSupport()` の結果（`--ephemeral` 対応可否） */
   supportsEphemeral: boolean;
+  /**
+   * 09-25: 任意の思考量。指定時のみ `-c model_reasoning_effort="<値>"` を追加する
+   * （未指定なら `-c` 自体を出さない＝既定値・既存呼び出し元の挙動を変えない）。
+   *
+   * ## Codex の effort 対応表（2026-09-25 実機プローブ確定、SDK の 5 値との対応）
+   * Codex CLI 自体はローカル検証せず値を API へ素通しする（`codex exec --help` に effort 系の
+   * 専用フラグは無い）。実機で `-c model_reasoning_effort="<不正値>"` を渡し、API が返した
+   * `[ReasoningEffortParam] [reasoning.effort] [invalid_enum_value]` エラーから許容値を確定した:
+   *   API 許容値: `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`
+   * SDK `Options.effort`（`low`|`medium`|`high`|`xhigh`|`max`）はこの API 許容値の**部分集合**の
+   * ため、**恒等写像（変換なし）**でそのまま渡せる。`none`/`minimal` は SDK 側に存在せず受け付けない。
+   * `doc/changelog.md` #311 の「`ultra` も選べる」という記述は誤りだった（実機で `invalid_enum_value`
+   * を確認済み）。
+   */
+  effort?: RawEffort;
 }
 
 /**
@@ -149,7 +170,7 @@ export interface BuildRawCodexArgsInput {
  * @param input 引数組み立てに必要な入力
  */
 export function buildRawCodexArgs(input: BuildRawCodexArgsInput): string[] {
-  const { system, model, supportsEphemeral } = input;
+  const { system, model, supportsEphemeral, effort } = input;
   const args: string[] = ['exec', ...RAW_CODEX_BASE_FLAGS];
   if (supportsEphemeral) {
     args.push(RAW_CODEX_EPHEMERAL_FLAG);
@@ -160,6 +181,9 @@ export function buildRawCodexArgs(input: BuildRawCodexArgsInput): string[] {
   const safeModel = safeRawCodexModel(model);
   if (safeModel) {
     args.push('-c', `model=${toTomlBasicString(safeModel)}`);
+  }
+  if (effort) {
+    args.push('-c', `model_reasoning_effort=${toTomlBasicString(effort)}`);
   }
   args.push('-c', `developer_instructions=${toTomlBasicString(system)}`);
   args.push('-'); // プロンプトは stdin から読む（必ず最後の引数）

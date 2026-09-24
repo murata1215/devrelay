@@ -13,6 +13,12 @@
  * capability を申告している場合のみ許可する（`raw-completion-ai.ts` の `decideRawAiGate()`。
  * 自動フォールバック禁止 — 人間指示どおり、未対応なら常に 400 で明示的に弾く）。
  *
+ * 09-25 サイクル: 任意の `effort`（`"low"|"medium"|"high"|"xhigh"|"max"`）を受け付け、Claude SDK
+ * `Options.effort` / Codex `-c model_reasoning_effort=` へそのまま渡す（`raw-completion-ai.ts` の
+ * `resolveRawEffort()`/`decideRawEffortGate()`）。未指定なら payload に一切キーを乗せず、
+ * 既定値・既存呼び出し元の挙動は一切変えない。未対応の旧 Agent は capability
+ * `raw-completion-effort` 未申告として 400 で弾く（同じく自動フォールバック禁止）。
+ *
  * エンドポイント:
  * - POST /api/agent/raw-completion
  *
@@ -28,8 +34,8 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'crypto';
 import { prisma } from '../db/client.js';
-import type { RawPromptPayload, RawResultPayload } from '@devrelay/shared';
-import { AI_MODEL_CATALOG } from '@devrelay/shared';
+import type { RawPromptPayload, RawResultPayload, RawEffort } from '@devrelay/shared';
+import { AI_MODEL_CATALOG, RAW_EFFORTS } from '@devrelay/shared';
 import {
   sendRawPromptToAgent,
   cancelPendingRawCompletion,
@@ -52,7 +58,7 @@ import {
   type RawGuardState,
 } from '../services/raw-completion-guard.js';
 import { buildRawCompletionResponse } from '../services/raw-completion-response.js';
-import { resolveRawAi, decideRawAiGate, validateRawCodexModel } from '../services/raw-completion-ai.js';
+import { resolveRawAi, decideRawAiGate, validateRawCodexModel, resolveRawEffort, decideRawEffortGate } from '../services/raw-completion-ai.js';
 
 /**
  * サーバー予算に対する Agent 側予算の比率（実装プラン「timeout の歪み」対策）。
@@ -78,6 +84,8 @@ interface RawCompletionRequestBody {
   timeoutS?: number;
   /** Phase 2: 使用する AI（`"claude"|"codex"`、省略時 `"claude"`） */
   ai?: string;
+  /** 09-25: 任意の思考量（`"low"|"medium"|"high"|"xhigh"|"max"`、省略時は何も指定しない） */
+  effort?: string;
 }
 
 export function registerRawCompletionRoutes(app: FastifyInstance) {
@@ -100,7 +108,7 @@ export function registerRawCompletionRoutes(app: FastifyInstance) {
       return reply.status(401).send({ error: 'Invalid or missing machine token', code: 'unauthorized' });
     }
 
-    const { targetProjectId, system, prompt, seatKey, model, timeoutS, ai: rawAiValue } = (request.body || {}) as RawCompletionRequestBody;
+    const { targetProjectId, system, prompt, seatKey, model, timeoutS, ai: rawAiValue, effort: rawEffortValue } = (request.body || {}) as RawCompletionRequestBody;
     if (!targetProjectId || typeof system !== 'string' || typeof prompt !== 'string' || !seatKey) {
       return reply.status(400).send({
         error: 'targetProjectId, system, prompt, seatKey are required',
@@ -114,6 +122,16 @@ export function registerRawCompletionRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: aiResolution.error, code: 'aiUnavailable' });
     }
     const ai = aiResolution.ai;
+
+    // 09-25: `effort` の解決（未指定は undefined＝キーを乗せない、不正値は 400 `invalidEffort`）。
+    // `resolveRawEffort` は shared を import しない純関数のため `string | undefined` を返す。
+    // ここまでで `RAW_EFFORTS`（shared の `RawEffort` 単一情報源）に対して検証済みのため、
+    // `RawPromptPayload.effort: RawEffort | undefined` への narrowing として安全にキャストする。
+    const effortResolution = resolveRawEffort(rawEffortValue, RAW_EFFORTS);
+    if (!effortResolution.ok) {
+      return reply.status(400).send({ error: effortResolution.error, code: 'invalidEffort' });
+    }
+    const effort = effortResolution.effort as RawEffort | undefined;
 
     // 入力長の上限（クライアントの誤送信・DoS 的な巨大入力の防御、実装プラン P1-1）
     if (system.length > RAW_MAX_SYSTEM_CHARS || prompt.length > RAW_MAX_USER_CHARS) {
@@ -173,6 +191,14 @@ export function registerRawCompletionRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: modelCheck.error, code: 'aiUnavailable' });
       }
     }
+    // 09-25: `effort` 指定時のみ capability を要求する（未指定なら不問、既存呼び出し元は無関係）
+    const effortGate = decideRawEffortGate({
+      effort,
+      hasEffortCapability: agentHasCapability(machineId, 'raw-completion-effort'),
+    });
+    if (!effortGate.ok) {
+      return reply.status(400).send({ error: `${effortGate.error} (project=${targetProject.name})`, code: 'aiUnavailable' });
+    }
 
     // 流量制御・同時実行制御（D3、インメモリ、判定順は raw-completion-guard.ts 側で固定）
     const rawSessionId = buildRawSessionId(crypto.randomUUID());
@@ -219,6 +245,8 @@ export function registerRawCompletionRoutes(app: FastifyInstance) {
       model,
       timeoutMs: Math.floor(serverTimeoutMs * AGENT_TIMEOUT_RATIO),
       ai,
+      // 未指定なら `effort` キー自体を乗せない（既定値・既存呼び出し元の挙動を一切変えないため）
+      ...(effort ? { effort } : {}),
     };
 
     // HTTP 切断検知: curl タイムアウト等でクライアントが切断した場合にスロット・待機を解放する

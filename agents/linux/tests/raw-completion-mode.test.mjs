@@ -16,6 +16,7 @@ import {
   buildRawDenyMessage,
   resolveRawCompletionResult,
   resolveRawUsedModel,
+  onRawTimeout,
 } from '../dist/services/raw-completion-mode.js';
 import * as rawCompletionMode from '../dist/services/raw-completion-mode.js';
 
@@ -113,6 +114,29 @@ test('buildRawSdkOverrides: Phase 1.2 までの既存キーが settings 追加�
 test('buildRawSdkOverrides: persistSession は false（Phase 1.4、トランスクリプトを書かない）', () => {
   const overrides = buildRawSdkOverrides('sys');
   assert.equal(overrides.persistSession, false);
+});
+
+// ---- buildRawSdkOverrides: effort（09-25 サイクル）----
+
+test('buildRawSdkOverrides: effort 未指定なら戻り値に effort キーを含めない（既定値・既存呼び出し元の挙動不変）', () => {
+  const overrides = buildRawSdkOverrides('sys');
+  assert.equal('effort' in overrides, false);
+  assert.equal(overrides.effort, undefined);
+});
+
+test('buildRawSdkOverrides: effort 指定時のみ SDK Options.effort へそのまま渡る', () => {
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    const overrides = buildRawSdkOverrides('sys', effort);
+    assert.equal(overrides.effort, effort);
+  }
+});
+
+test('buildRawSdkOverrides: effort 指定時も既存キーは不変（回帰防止）', () => {
+  const overrides = buildRawSdkOverrides('sys', 'low');
+  assert.equal(overrides.systemPrompt, 'sys');
+  assert.deepEqual(overrides.tools, []);
+  assert.equal(overrides.persistSession, false);
+  assert.equal(Object.keys(overrides).length, 11); // 10 既存キー + effort
 });
 
 // ---- buildRawEnv / RAW_ENV_OVERRIDES（auto-memory 遮断・第1層 + Phase 1.4 追加分） ----
@@ -442,4 +466,52 @@ test('resolveRawUsedModel: outputTokens が欠落・非数値のエントリは 
 
 test('mapRawUsage: 削除済み（raw-completion-mode.js から export されていない）', () => {
   assert.equal(rawCompletionMode.mapRawUsage, undefined);
+});
+
+// ---- onRawTimeout（09-25 サイクル: Agent 側打ち切り時の abort）----
+
+test('onRawTimeout: send を1回呼んでから cancel(sessionId) を1回呼ぶ（順序も検証）', () => {
+  const calls = [];
+  onRawTimeout({
+    sessionId: 'raw_abc',
+    send: () => calls.push(['send']),
+    cancel: (sessionId) => { calls.push(['cancel', sessionId]); return true; },
+  });
+  assert.deepEqual(calls, [['send'], ['cancel', 'raw_abc']]);
+});
+
+test('onRawTimeout: cancel が false を返しても（既に完了済み等）例外を投げない', () => {
+  let cancelCalled = false;
+  assert.doesNotThrow(() => {
+    onRawTimeout({
+      sessionId: 'raw_xyz',
+      send: () => {},
+      cancel: () => { cancelCalled = true; return false; },
+    });
+  });
+  assert.equal(cancelCalled, true);
+});
+
+test('onRawTimeout: cancel が例外を投げても呼び出し元へ伝播しない（send は既に完了済み）', () => {
+  let sendCalled = false;
+  assert.doesNotThrow(() => {
+    onRawTimeout({
+      sessionId: 'raw_err',
+      send: () => { sendCalled = true; },
+      cancel: () => { throw new Error('boom'); },
+    });
+  });
+  assert.equal(sendCalled, true);
+});
+
+test('onRawTimeout: send 自身が例外を投げた場合は cancel を呼ばず伝播する（send を最優先する契約）', () => {
+  let cancelCalled = false;
+  assert.throws(() => {
+    onRawTimeout({
+      sessionId: 'raw_send_throws',
+      send: () => { throw new Error('send failed'); },
+      cancel: () => { cancelCalled = true; return true; },
+    });
+  }, /send failed/);
+  assert.equal(cancelCalled, false);
 });

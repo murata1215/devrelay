@@ -31,7 +31,7 @@ import { classifyTerminalStartupFailure } from './terminal-session-id.js';
 // サイクルP1: Capability 配布基盤の prelaunch 入口（provider 判定は共通層側の表で行う）
 import { reconcileForRunner } from './capability-sync.js';
 // raw-completion（ゲーム席用の素の completion API）: SDK オプション上書き・deny 判定の純関数群
-import { buildRawSdkOverrides, buildRawEnv, isRawToolDenied, buildRawDenyMessage, resolveRawUsedModel } from './raw-completion-mode.js';
+import { buildRawSdkOverrides, buildRawEnv, isRawToolDenied, buildRawDenyMessage, resolveRawUsedModel, type RawEffort } from './raw-completion-mode.js';
 // core#383: 旧 Claude CLI（--session-id 未対応）を検出した場合のプロセス内フォールバックフラグ。
 // 一度 true になったら、この Agent プロセスが再起動されるまで以後の全ターンで
 // --session-id を渡さない（legacy argv = 画面スクレイプによる旧来のセッション ID 取得に戻す）。
@@ -866,6 +866,11 @@ export interface SendPromptOptions {
   rawMode?: boolean;
   /** rawMode: true の場合に使う system prompt（完全置換。未指定時は空文字列扱い） */
   systemPrompt?: string;
+  /**
+   * 09-25: rawMode 専用の任意の思考量（`RawPromptPayload.effort` がそのまま渡る）。
+   * 未指定なら SDK `Options.effort` は一切設定しない（既定値・既存呼び出し元の挙動を変えない）。
+   */
+  rawEffort?: RawEffort;
 }
 
 /**
@@ -969,7 +974,7 @@ async function sendPromptToAiSdk(
   // 上記 disallowedTools（AskUserQuestion/ExitPlanMode 用、usePlanMode 系）を raw モードでは
   // 使わず、buildRawSdkOverrides() が組み立てる専用の disallowedTools で完全に上書きする。
   if (options.rawMode) {
-    Object.assign(sdkOptions, buildRawSdkOverrides(options.systemPrompt ?? ''));
+    Object.assign(sdkOptions, buildRawSdkOverrides(options.systemPrompt ?? '', options.rawEffort));
     // Phase 1.3: auto-memory（~/.claude/projects/<slug>/memory/MEMORY.md）の注入を env 層でも塞ぐ。
     // SDK 内蔵 cli.js のゲートは env を最優先で読むため、settings 層（buildRawSdkOverrides の
     // settings.autoMemoryEnabled:false）より確実。env 全体を置き換えず必ずマージする
