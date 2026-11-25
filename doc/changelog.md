@@ -6,6 +6,14 @@
 
 ## 実装済み機能
 
+### 修正: ユーザー名が日本語の Windows で Agent が起動しない (2026-11-25)
+
+- 症状: `C:\Users\神野嘉高` の PC でインストールは「完了」と出るが Agent が起動せず `agent.log` も作られない。手動起動で wscript が「指定されたファイルが見つかりません (80070002)」
+- 原因: `install-agent.ps1` が `start-agent.cmd` / `.vbs` を `-Encoding ASCII` で書き、日本語が `?` に化けていた。Agent 側も restart-agent.vbs・update.vbs・update.ps1・start-agent.cmd/.vbs・devrelay-claude.cmd を BOM なし UTF-8 で書いており、wscript / PowerShell 5.1 / cmd.exe が ANSI として読むため `u`・再起動でも同様に壊れる状態だった
+- 修正: `.vbs` は UTF-16LE + BOM、`.ps1` は UTF-8 + BOM、`.cmd` はパス先頭を `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%` に置き換えて ASCII のみ（置き換えきれない非 ASCII が残るときだけ `chcp 65001` + UTF-8）。Agent 側は `agents/linux/src/services/win-script-file.ts` に集約、インストーラーは同等の PowerShell 関数（`ConvertTo-CmdPath` / `Write-CmdFile` / `Write-VbsFile`）
+- 該当 PC はインストールのやり直しで直る（インストーラーは本家 main から取得するため本家 origin への push が必要）
+- テスト: `agents/linux/tests/win-script-file.test.mjs`。日本語名フォルダで wscript → cmd → node の起動を実機確認
+
 ### Backlog 連携（課題の選択・内容確認・状態変更） (2026-11-21)
 
 - 設定画面（🔗 連携タブの先頭）に「Backlog 連携」: スペース URL（既定は `DEVRELAY_BACKLOG_SPACE`）・**個人の** API キー（暗号化）・キーで見えるプロジェクトから使うものをチェック・段階（着手/テスト/完了報告）と状態の対応（名前から自動推測、直せる）。保存先は UserSettings のみ（DB 変更なし）
