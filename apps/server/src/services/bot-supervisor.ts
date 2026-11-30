@@ -19,7 +19,7 @@
  */
 
 import { prisma } from '../db/client.js';
-import { decrypt } from './user-settings.js';
+import { decrypt, getUserSetting, SettingKeys, type SettingKey } from './user-settings.js';
 import { createDiscordBotAttempt } from '../platforms/discord.js';
 import { createTelegramBotAttempt } from '../platforms/telegram.js';
 import {
@@ -33,6 +33,7 @@ import {
   redactBotError,
   buildBotsHealthPayload,
 } from './bot-supervisor-rules.js';
+import { isOrgIsolationFixesEnabled, decideBotTokenSource } from './org-isolation-guard.js';
 
 /** 1 回の接続試行を表す。`connect()` の解決＝使用可能（discord: ClientReady、telegram: startPolling 完了）。 */
 export interface BotAttempt {
@@ -85,7 +86,8 @@ const pendingTimers: Record<BotName, NodeJS.Timeout | null> = {
 let started = false;
 
 /**
- * UserSettings からトークンを取得する（UserSettings > 環境変数 の優先順）。
+ * UserSettings からトークンを取得する（従来実装、「誰か1人（任意のユーザー・任意の組織）」の
+ * 設定を無条件に採用する。キルスイッチ OFF のときのみ使う）。
  * index.ts:193-208 から移設。DB 未起動等で throw した場合は呼び出し側でリトライ対象とする。
  */
 async function getBotTokenFromSettings(key: string): Promise<string | null> {
@@ -104,25 +106,81 @@ async function getBotTokenFromSettings(key: string): Promise<string | null> {
 }
 
 /**
- * Discord/Telegram トークンを解決する。throw した場合（DB 未起動等）は呼び出し側で
- * リトライ対象として扱う。トークンが無ければ null を返す（disabled として扱う）。
+ * サイクルO1 段階0（doc/org-isolation-survey.md 3-B #4）: Discord/Telegram トークンの取り違え対策。
+ * `DEVRELAY_BOT_OWNER_EMAIL` が設定されていればその人の設定を正とし、未設定時は
+ * 「候補 1 人なら従来どおり・2 人以上なら DB は使わず env」という安全側に倒す
+ * （`decideBotTokenSource()` の判定、詳細は `doc/org-isolation-survey.md` 段階0参照）。
+ * throw した場合（DB 未起動等）は呼び出し側でリトライ対象として扱う。
  */
-async function resolveDiscordToken(): Promise<string | null> {
-  const fromSettings = await getBotTokenFromSettings('discord_bot_token');
-  if (fromSettings) {
-    console.log('📝 Using Discord bot token from user settings');
-    return fromSettings;
+async function resolveBotToken(settingKey: SettingKey, envToken: string | undefined, label: string): Promise<string | null> {
+  if (!isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES)) {
+    const fromSettings = await getBotTokenFromSettings(settingKey);
+    if (fromSettings) {
+      console.log(`📝 Using ${label} bot token from user settings`);
+      return fromSettings;
+    }
+    return envToken || null;
   }
-  return process.env.DISCORD_BOT_TOKEN || null;
+
+  const ownerEmail = process.env.DEVRELAY_BOT_OWNER_EMAIL?.trim();
+  const ownerEmailConfigured = !!ownerEmail;
+  let ownerToken: string | null = null;
+  let candidateUserCount = 0;
+  let soleOwnerUserId: string | null = null;
+
+  if (ownerEmailConfigured) {
+    const owner = await prisma.user.findFirst({
+      where: { email: { equals: ownerEmail, mode: 'insensitive' } },
+      select: { id: true },
+    });
+    if (owner) {
+      ownerToken = await getUserSetting(owner.id, settingKey);
+    }
+  } else {
+    const rows = await prisma.userSettings.findMany({ where: { key: settingKey }, select: { userId: true }, take: 2 });
+    candidateUserCount = rows.length;
+    if (candidateUserCount === 1) soleOwnerUserId = rows[0].userId;
+  }
+
+  const decision = decideBotTokenSource({
+    enabled: true,
+    ownerEmailConfigured,
+    ownerTokenFound: !!ownerToken,
+    candidateUserCount,
+    hasEnvToken: !!envToken,
+  });
+
+  if (decision.warn === 'owner-token-missing') {
+    console.warn(`⚠️  DEVRELAY_BOT_OWNER_EMAIL is set but that user has no ${label} bot token configured; falling back to env var`);
+  } else if (decision.warn === 'implicit-sole-owner') {
+    console.warn(`⚠️  ${label} bot token is taken from a single user's settings; set DEVRELAY_BOT_OWNER_EMAIL to make this explicit`);
+  } else if (decision.warn === 'ambiguous-candidates') {
+    console.warn(`⚠️  ${candidateUserCount} users have a ${label} bot token configured; ignoring user settings (set DEVRELAY_BOT_OWNER_EMAIL to resolve)`);
+  }
+
+  switch (decision.source) {
+    case 'owner-setting':
+      console.log(`📝 Using ${label} bot token from owner's user settings`);
+      return ownerToken;
+    case 'sole-setting': {
+      const token = soleOwnerUserId ? await getUserSetting(soleOwnerUserId, settingKey) : null;
+      if (token) {
+        console.log(`📝 Using ${label} bot token from user settings`);
+        return token;
+      }
+      return envToken || null;
+    }
+    default:
+      return envToken || null;
+  }
+}
+
+async function resolveDiscordToken(): Promise<string | null> {
+  return resolveBotToken(SettingKeys.DISCORD_BOT_TOKEN, process.env.DISCORD_BOT_TOKEN, 'Discord');
 }
 
 async function resolveTelegramToken(): Promise<string | null> {
-  const fromSettings = await getBotTokenFromSettings('telegram_bot_token');
-  if (fromSettings) {
-    console.log('📝 Using Telegram bot token from user settings');
-    return fromSettings;
-  }
-  return process.env.TELEGRAM_BOT_TOKEN || null;
+  return resolveBotToken(SettingKeys.TELEGRAM_BOT_TOKEN, process.env.TELEGRAM_BOT_TOKEN, 'Telegram');
 }
 
 /** `promise` が `ms` 以内に解決しなければ reject する。タイマーは finally で必ず clear + unref。 */

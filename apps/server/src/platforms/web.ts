@@ -9,6 +9,7 @@ import { handleToolApprovalUserResponse, getPendingToolApprovalsForSession, isAg
 import { handleVoiceAssist } from '../services/voice-assist.js';
 import { buildSessionInfoPayload } from '../services/thread-routing.js';
 import { decideSessionInfoPush } from '../services/thread-reestablish.js';
+import { parseClientChatIdUserId } from '../services/org-isolation-guard.js';
 import {
   isWebCommandPersistEnabled,
   shouldPersistWebCommandTurn,
@@ -173,7 +174,7 @@ export async function setupWebClientWebSocket(
   const initialContext = await getUserContext(userId, 'web', chatId);
   const sessionId = initialContext.currentSessionId ?? null;
   if (sessionId) {
-    const pendingApprovals = getPendingToolApprovalsForSession(sessionId);
+    const pendingApprovals = getPendingToolApprovalsForSession(sessionId, userId);
     for (const approval of pendingApprovals) {
       sendJson(ws, { type: 'web:tool:approval', payload: approval });
     }
@@ -236,7 +237,7 @@ export async function setupWebClientWebSocket(
               });
 
               // //connect 後に保留中の承認/質問カードを復元（新タブ対応）
-              const pendingApprovals = getPendingToolApprovalsForSession(updatedContext.currentSessionId);
+              const pendingApprovals = getPendingToolApprovalsForSession(updatedContext.currentSessionId, userId);
               for (const approval of pendingApprovals) {
                 sendJson(ws, { type: 'web:tool:approval', payload: approval });
               }
@@ -381,12 +382,14 @@ export async function setupWebClientWebSocket(
         }
         case 'web:tool:approval:response':
           // WebUI からのツール承認応答を agent-manager に転送（alwaysAllow, answers も含む）
+          // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #2）: 自分の userId を渡し、
+          // pending の持ち主と一致しない場合は agent-manager 側で黙って捨てる
           handleToolApprovalUserResponse(msg.payload.requestId, {
             behavior: msg.payload.behavior,
             approveAll: msg.payload.approveAll,
             alwaysAllow: msg.payload.alwaysAllow,
             answers: msg.payload.answers,
-          });
+          }, userId);
           break;
         case 'web:assist': {
           // Voice Assist: 音声発話を AI で処理して構造化レスポンスを返す
@@ -505,6 +508,25 @@ export function sendWebRawMessage(chatId: string, message: ServerToWebMessage): 
 export function broadcastWebRawMessage(message: ServerToWebMessage): number {
   let sent = 0;
   for (const [chatId, ws] of webClients) {
+    if (ws.readyState === ws.OPEN) {
+      sendJson(ws, message);
+      sent++;
+    }
+  }
+  return sent;
+}
+
+/**
+ * サイクルO1 段階0（doc/org-isolation-survey.md 3-B #2 / 6-1）: 指定した userId の
+ * 全タブ（複数ブラウザタブ）にのみ ServerToWebMessage を送信する。
+ * `broadcastWebRawMessage()` の全体配信を「セッション所有者本人のタブだけ」に絞るための
+ * ヘルパー（ツール承認のフォールバック配信、参加者が見つからない場合に使用）。
+ * @returns 送信したクライアント数
+ */
+export function broadcastWebRawMessageToUser(userId: string, message: ServerToWebMessage): number {
+  let sent = 0;
+  for (const [chatId, ws] of webClients) {
+    if (parseClientChatIdUserId(chatId) !== userId) continue;
     if (ws.readyState === ws.OPEN) {
       sendJson(ws, message);
       sent++;

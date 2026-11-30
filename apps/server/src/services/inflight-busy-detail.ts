@@ -12,6 +12,8 @@ import { RUNNING_FRESHNESS_MS } from './thread-activity.js';
 import { isUpdateBusyGuardEnabled } from './update-busy-rules.js';
 import { resolveRestartIdleCooldownMs } from './restart-gate-rules.js';
 import type { InflightSessionEntry } from './inflight-detail-rules.js';
+import { isOrgIsolationFixesEnabled, decideLabelVisible } from './org-isolation-guard.js';
+import { getSystemAdminAllowlist } from './system-admin.js';
 
 /** 表示する最大件数（会話が同時多発していても画面を埋め尽くさないための上限） */
 const MAX_ENTRIES = 5;
@@ -28,8 +30,17 @@ interface SessionLabelInfo {
  * 見出しは `title` ?? `autoTitle` を優先し、どちらも無ければ直近メッセージ（どの role でもよい。
  * Pulse 画面の見出し表示と同じ考え方）の先頭部分を使う（`DISTINCT ON` で 1 セッション 1 行に絞る、
  * 既存の会話履歴レール実装と同じ Postgres 固有クエリの使い方）。
+ *
+ * サイクルO1 段階0（doc/org-isolation-survey.md 4節 #6）: `visibility.allowedUserIds`
+ * （`DEVRELAY_SYSTEM_ADMIN_EMAILS` に一致する User.id）に含まれないセッションの見出しは
+ * `decideLabelVisible()` が false を返す。false の行は `needsFallbackLabel` に積まない
+ * ため、他ユーザーの `Message` 本文を読む raw SQL 自体が走らなくなる
+ * （machineName/projectName/ageMs は従来どおり表示する＝既存の `id` レベル相当に縮退）。
  */
-async function resolveSessionLabels(sessionIds: string[]): Promise<Map<string, SessionLabelInfo>> {
+async function resolveSessionLabels(
+  sessionIds: string[],
+  visibility: { enabled: boolean; allowedUserIds: string[] }
+): Promise<Map<string, SessionLabelInfo>> {
   const uniqueIds = [...new Set(sessionIds)];
   if (uniqueIds.length === 0) return new Map();
 
@@ -37,6 +48,7 @@ async function resolveSessionLabels(sessionIds: string[]): Promise<Map<string, S
     where: { id: { in: uniqueIds } },
     select: {
       id: true,
+      userId: true,
       title: true,
       autoTitle: true,
       project: { select: { name: true, displayName: true } },
@@ -47,13 +59,18 @@ async function resolveSessionLabels(sessionIds: string[]): Promise<Map<string, S
   const result = new Map<string, SessionLabelInfo>();
   const needsFallbackLabel: string[] = [];
   for (const r of rows) {
-    const label = (r.title && r.title.trim()) || (r.autoTitle && r.autoTitle.trim()) || null;
+    const visible = decideLabelVisible({
+      enabled: visibility.enabled,
+      sessionUserId: r.userId,
+      allowedUserIds: visibility.allowedUserIds,
+    });
+    const label = visible ? ((r.title && r.title.trim()) || (r.autoTitle && r.autoTitle.trim()) || null) : null;
     result.set(r.id, {
       machineName: r.machine.displayName ?? r.machine.name,
       projectName: r.project.displayName ?? r.project.name,
       label,
     });
-    if (!label) needsFallbackLabel.push(r.id);
+    if (visible && !label) needsFallbackLabel.push(r.id);
   }
 
   if (needsFallbackLabel.length > 0) {
@@ -71,6 +88,20 @@ async function resolveSessionLabels(sessionIds: string[]): Promise<Map<string, S
   }
 
   return result;
+}
+
+/**
+ * `DEVRELAY_SYSTEM_ADMIN_EMAILS`（`system-admin.ts`、組織の外側・fail-closed）に一致する
+ * User.id の集合を解決する。allowlist が空ならクエリを撃たずに空配列を返す。
+ */
+async function resolveAllowedLabelUserIds(): Promise<string[]> {
+  const allowlist = getSystemAdminAllowlist();
+  if (allowlist.length === 0) return [];
+  const rows = await prisma.user.findMany({
+    where: { OR: allowlist.map((email) => ({ email: { equals: email, mode: 'insensitive' as const } })) },
+    select: { id: true },
+  });
+  return rows.map((r) => r.id);
 }
 
 /** マシン ID の集合から表示名を解決する（セッションに紐づかないエントリ用のフォールバック）。 */
@@ -136,7 +167,9 @@ export async function getGlobalBusyDetails(): Promise<InflightSessionEntry[]> {
   }).slice(0, MAX_ENTRIES);
 
   const sessionIds = deduped.map(e => e.sessionId).filter((v): v is string => !!v);
-  const labels = await resolveSessionLabels(sessionIds);
+  const labelVisibilityEnabled = isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES);
+  const allowedLabelUserIds = labelVisibilityEnabled ? await resolveAllowedLabelUserIds() : [];
+  const labels = await resolveSessionLabels(sessionIds, { enabled: labelVisibilityEnabled, allowedUserIds: allowedLabelUserIds });
 
   // セッション解決に失敗した（raw-completion 等）エントリ向けに、持っている machineId だけでも名前を出す。
   const unresolvedMachineIds = deduped

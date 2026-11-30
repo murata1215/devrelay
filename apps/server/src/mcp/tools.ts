@@ -64,6 +64,7 @@ import { answerKnowledge, type AnswerSink, type KnowledgeAnswerDoneResult } from
 import { isKnowledgeAnswerEnabled, acquireAnswerSlot, releaseAnswerSlot, ANSWER_KEY_MISSING_MESSAGE } from '../services/knowledge-answer-rules.js';
 import { answerGuardState } from '../services/knowledge-answer-slot.js';
 import { resolveUserLanguage } from '../services/user-settings.js';
+import { isOrgIsolationFixesEnabled } from '../services/org-isolation-guard.js';
 import crypto from 'crypto';
 
 /**
@@ -395,23 +396,32 @@ export function registerMcpTools(server: McpServer, userId: string) {
       // 2026-09-09 調査サイクル: 未承認と「承認直後・exec 開始直前」がどちらも
       // phase:'queued' に潰れていたため、呼び出し側モデルが「承認が受理されていない」と
       // 誤読する事象があった。approvedAt を応答へ明示することでこの混同を解消する。
+      // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #1）: userId チェックが抜けていた
+      // 既存の穴。他 11 ツール（get_plan 等）と同じく session.userId !== userId を見る。
+      // 他人のセッションは「見つからない」場合と同一文言にして存在の漏洩を防ぐ
+      // （キルスイッチ OFF のときは従来どおり所有者チェックをしない）。
       const session = await prisma.session.findUnique({
         where: { id: submissionId },
-        select: { approvedAt: true },
+        select: { userId: true, approvedAt: true },
       });
-      if (session?.approvedAt == null) {
+      const notOwned = isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES) && !!session && session.userId !== userId;
+      if (notOwned) {
+        console.warn(`⚠️ [MCP] get_build_status: not owned (submissionId=${submissionId.substring(0, 8)}..., userId=${userId.substring(0, 8)}...)`);
+      }
+      const effectiveSession = notOwned ? null : session;
+      if (effectiveSession?.approvedAt == null) {
         return {
           content: [{ type: 'text' as const, text: JSON.stringify({
             phase: 'plan',
             approved: false,
-            message: session
+            message: effectiveSession
               ? 'Not approved yet. Call approve_implementation first (and wait for it to return).'
               : 'Submission not found. Call submit_instruction first.',
             done: false,
           }) }],
         };
       }
-      const approvedAt = session.approvedAt.toISOString();
+      const approvedAt = effectiveSession.approvedAt.toISOString();
 
       // exec メッセージの最新タイムスタンプを取得（approve_implementation が保存する）
       // exec 以前の BuildLog / AI メッセージ（plan フェーズ）を除外するための基準点

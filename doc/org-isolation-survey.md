@@ -476,18 +476,38 @@ TestflightService: 33件
 
 ## 段階案
 
-### 段階0 — 確認済みの越境経路を先に塞ぐ（最優先）
+### 段階0 — 確認済みの越境経路を先に塞ぐ（最優先） — **実施済み（サイクルO1、2026-12-01）**
 
-| 対象 | 変更 |
-|---|---|
-|`mcp/tools.ts:398`|`get_build_status`に`userId`チェックを追加|
-|`platforms/web.ts:482`+`agent-manager.ts:3006`|`handleToolApprovalUserResponse()`に`expectedUserId`検証を追加|
-|`agent-manager.ts:3089-3093`|フォールバックブロードキャストを`pending.userId`のchatIdに限定|
-|`agent-manager.ts:332-460`|認証済み`machineId`を各handlerで照合|
-|`services/bot-supervisor.ts:92`|botトークンの所有者をenvで明示|
-|`inflight-busy-detail.ts:61-66`|スレッド見出しを要求者と同一ユーザーに限定|
+| 対象 | 変更 | 状態 |
+|---|---|---|
+|`mcp/tools.ts:398`|`get_build_status`に`userId`チェックを追加|実施済み|
+|`platforms/web.ts:482`+`agent-manager.ts:3006`|`handleToolApprovalUserResponse()`に`actorUserId`検証（`decideApprovalActor()`）を追加|実施済み|
+|`agent-manager.ts:3089-3093`|フォールバックブロードキャストをセッション所有者（`ownerUserId`）のchatIdに限定（`decideApprovalFallbackTargets()`）。所有者不明時は送らない|実施済み|
+|`agent-manager.ts:332-460`|認証済み`machineId`を各フレームで照合（`decideAgentFrame()`）。未認証は拒否、不一致は既定`normalize`（上書き）、`DEVRELAY_AGENT_FRAME_MISMATCH=reject`で厳格化可|実施済み（既定は reject ではなく normalize、理由は下記「段階0 実施記録」参照）|
+|`services/bot-supervisor.ts:92`|botトークンの所有者を`DEVRELAY_BOT_OWNER_EMAIL`で明示（未設定時は`decideBotTokenSource()`で候補1人までは従来どおり・2人以上はDB不使用）|実施済み|
+|`inflight-busy-detail.ts:61-66`|スレッド見出しを`DEVRELAY_SYSTEM_ADMIN_EMAILS`一致ユーザーに限定（`decideLabelVisible()`）|実施済み|
 
-変更ファイル数: 約8（実装5〜6+テスト2〜3）。リスク: 承認ブロードキャスト限定で再起動直後の承認ダイアログ欠落が増える可能性、実機確認要。
+キルスイッチ`DEVRELAY_ORG_ISOLATION_FIXES`（既定`1`）。詳細は`doc/devlog/2026-12-01_080435.md`、新設モジュールは
+`apps/server/src/services/org-isolation-guard.ts`。テストは`tests/org-isolation-guard.test.mjs`（純関数、59件）・
+`tests/org-isolation-wiring.test.mjs`（配線の静的ガード）。DB変更なし・Agent（`agents/*`）無改造。
+
+#### 段階0 実施記録・残穴（段階0b候補）
+
+- **項目2（Agent WSなりすまし）の既定をreject化しなかった理由**: 実装前に`agents/{linux,macos,windows}/src/services/connection.ts`を
+  調査した結果、インストーラ提供機は`config.machineId`が常に空文字（`install-agent.sh`/`.ps1`が`machineId: ""`を書き、
+  以後誰も更新しない）、`devrelay setup`提供機はローカル生成nanoid（DBに存在しない値）を送り続けており、
+  `agent:ai:output`を含む多数のフレームが認証済みmachineIdと異なる値を自己申告している実態を確認した。
+  これを`reject`既定にすると該当機のAI応答が届かなくなるため、既定は「信用せず認証済み値で上書き」
+  （`normalize`）とした。`DEVRELAY_AGENT_FRAME_MISMATCH=reject`でいつでも厳格化できる。
+- **段階0b（未実装・次サイクル候補）**: `requestId`/`sessionId`だけで解決する`agent:*`フレーム
+  （例: `agent:ai:output`に他ユーザーのsessionIdを入れる等）はmachineId照合では止まらない構造的な残穴。
+  `handleAiOutput`等で`session.machineId === 認証済みmachineId`を検証する案を次サイクルで検討する。
+- **PAT配布（`agent-repo-auth-api.ts:71`+`agent-manager.ts:245`、3-B #5）は対象外・現状維持（案A）を選択**。
+  組織で絞る案Bはmachine.userId→OrganizationMember.organizationIdが新env（例`DEVRELAY_AGENT_REPO_ORG`）と
+  一致する場合のみ配布する設計で段階1以降に先送り可能（会社サーバー側で絞りたくなった場合の選択肢として記録）。
+- 承認ブロードキャストの所有者限定化により「参加者0件・所有者不明」のケースは配信されなくなった
+  （従来の全体配信フォールバックより狭い）。実機確認で再起動直後の承認ダイアログが本人に届くことを確認すること
+  （`pending.userId`はmachine所有者から解決されるため、マシンが削除されていない限り常に解決できる）。
 
 ### 段階1 — `organizationId`追加（NOT NULL、案B前提） ＋ 埋め戻し ＋ `$extends`自動絞り込み
 

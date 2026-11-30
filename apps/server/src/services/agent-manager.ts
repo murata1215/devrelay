@@ -39,7 +39,7 @@ import {
 import { prisma } from '../db/client.js';
 import { resolveAgentRepoAuthFromEnv, decideRepoAuthRateLimit } from './agent-repo-rules.js';
 import { appendSessionOutput, finalizeProgress, broadcastToSession, clearSessionsForMachine, restoreSessionParticipantsForMachine, sendMessage, getSessionParticipants, getSessionContextInfo, notifySessionsForMachine } from './session-manager.js';
-import { sendWebRawMessage, broadcastWebRawMessage } from '../platforms/web.js';
+import { sendWebRawMessage, broadcastWebRawMessage, broadcastWebRawMessageToUser } from '../platforms/web.js';
 import { sendDiscordToolApproval, resolveDiscordToolApproval, sendDiscordToolApprovalAuto } from '../platforms/discord.js';
 import { sendTelegramToolApproval, resolveTelegramToolApproval, sendTelegramToolApprovalAuto } from '../platforms/telegram.js';
 import { summarizeBuildOutput } from './build-summarizer.js';
@@ -74,6 +74,13 @@ import { truncateOnLineBoundary } from './content-truncate.js';
 import { stripProgressMarkers } from './progress-markers.js';
 import { inFlightTurns } from './in-flight-turns.js';
 import { isUpdateBusyGuardEnabled } from './update-busy-rules.js';
+import {
+  isOrgIsolationFixesEnabled,
+  decideApprovalActor,
+  decideApprovalFallbackTargets,
+  resolveAgentFrameMismatchPolicy,
+  decideAgentFrame,
+} from './org-isolation-guard.js';
 
 /** サーバーが要求する最小プロトコルバージョン（これ未満の Agent は会話制限） */
 const MIN_PROTOCOL_VERSION = 0; // TODO: revert to 1 after agent update
@@ -322,6 +329,10 @@ const needsSessionRestart = new Set<string>();
 export function setupAgentWebSocket(connection: { socket: WebSocket }, req: FastifyRequest) {
   const ws = connection.socket;
   let machineId: string | null = null;
+  // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #3）: agent:connect の認証処理
+  // （await 中）に後続フレームが割り込んで未認証のまま処理されてしまうレースを防ぐため、
+  // 進行中の認証 Promise を保持する。
+  let authPromise: Promise<string | null> | null = null;
 
   console.log('🔌 New agent connection attempt');
 
@@ -329,12 +340,44 @@ export function setupAgentWebSocket(connection: { socket: WebSocket }, req: Fast
     try {
       const message: AgentMessage = JSON.parse(data.toString());
 
+      if (message.type !== 'agent:connect' && authPromise) {
+        // handleAgentConnect は reject しない設計のため catch は防御のみ
+        try { await authPromise; } catch { /* no-op */ }
+      }
+
+      if (message.type !== 'agent:connect') {
+        // サイクルO1 段階0: 認証済み machineId（この接続で agent:connect が確定させた値）と
+        // 自己申告の payload.machineId を照合する。未認証なら拒否、不一致は既定で上書きする
+        // （実測: インストーラ提供機は config.machineId が常に空文字、devrelay setup 提供機は
+        // ローカル生成 nanoid を送り続けるため、reject を既定にすると AI 応答が届かなくなる）。
+        const rawPayload = (message as unknown as { payload?: Record<string, unknown> }).payload;
+        const payloadMachineId = typeof rawPayload?.machineId === 'string' ? rawPayload.machineId : undefined;
+        const decision = decideAgentFrame({
+          enabled: isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES),
+          frameType: message.type,
+          authenticatedMachineId: machineId,
+          payloadMachineId,
+          mismatchPolicy: resolveAgentFrameMismatchPolicy(process.env.DEVRELAY_AGENT_FRAME_MISMATCH),
+        });
+        if (decision.action === 'reject') {
+          console.warn(`⚠️ [agent-frame] rejected ${message.type}: ${decision.reason}`);
+          return;
+        }
+        if (decision.mismatched) {
+          console.warn(`⚠️ [agent-frame] machineId mismatch normalized: ${message.type} (authenticated=${machineId?.substring(0, 8)}..., payload=${payloadMachineId ? payloadMachineId.substring(0, 8) + '...' : 'empty'})`);
+        }
+        if (rawPayload && 'machineId' in rawPayload) {
+          rawPayload.machineId = decision.machineId;
+        }
+      }
+
       switch (message.type) {
         case 'agent:connect':
           // handleAgentConnect が DB の machine.id を返す（token 無効時は null）
           // payload.machineId は Agent config 由来で空文字の場合があるため使わない
           // req.ip は組織 IP アクセス制限（#285）のチェックに使用
-          machineId = await handleAgentConnect(ws, message.payload, req.ip) ?? machineId;
+          authPromise = handleAgentConnect(ws, message.payload, req.ip);
+          machineId = await authPromise ?? machineId;
           break;
 
         case 'agent:disconnect':
@@ -2872,7 +2915,7 @@ async function handleToolApprovalRequest(payload: ToolApprovalRequestPayload) {
       broadcastToolApprovalToWeb(sessionId, {
         type: 'web:tool:approval:resolved',
         payload: { requestId, behavior: 'deny', projectId },
-      });
+      }, pending.userId);
       resolveToolApprovalOnPlatforms(sessionId, requestId, 'deny');
     }
   }, TOOL_APPROVAL_TIMEOUT);
@@ -2932,7 +2975,7 @@ async function handleToolApprovalRequest(payload: ToolApprovalRequestPayload) {
   broadcastToolApprovalToWeb(sessionId, {
     type: 'web:tool:approval',
     payload: approvalPayload,
-  });
+  }, userId);
   broadcastToolApprovalToPlatforms(sessionId, approvalPayload);
 
   // FCM プッシュ通知 + 通知レコード作成（モバイルアプリ用）
@@ -2963,9 +3006,10 @@ async function handleToolApprovalAuto(payload: ToolApprovalAutoPayload) {
   const reason = payload.reason;
 
   // セッションの projectId を取得（WebUI のタブルーティング用）
+  // サイクルO1 段階0: フォールバック配信先の判定用に userId も同じクエリに相乗りさせる（新規クエリ無し）
   const session = await prisma.session.findUnique({
     where: { id: sessionId },
-    select: { project: { select: { id: true } } },
+    select: { project: { select: { id: true } }, userId: true },
   });
   const projectId = session?.project?.id;
 
@@ -2980,7 +3024,7 @@ async function handleToolApprovalAuto(payload: ToolApprovalAutoPayload) {
   broadcastToolApprovalToWeb(sessionId, {
     type: 'web:tool:approval:auto',
     payload: { toolName, toolInput, projectId, status, reason },
-  });
+  }, session?.userId);
   // #332: Discord/Telegram への通知は従来どおり「自動承認」のみ（deny 用の文言は用意していないため、
   // deny は DB 記録 + WebUI 通知のみで足りるとして対象外。プラットフォーム関数のシグネチャは変更しない）
   if (status === 'auto') {
@@ -2990,15 +3034,31 @@ async function handleToolApprovalAuto(payload: ToolApprovalAutoPayload) {
 
 /**
  * WebUI/Discord/Telegram からのツール承認応答を処理し、Agent に転送する
+ * @param actorUserId 応答した人の DevRelay userId（WebUI のみ渡す。Discord/Telegram は
+ *   DevRelay userId を持たないため未指定のままでよい＝従来どおり誰でも応答できる）
  * @returns 処理成功なら true、requestId が見つからなければ false
  */
 export function handleToolApprovalUserResponse(
   requestId: string,
-  response: { behavior: 'allow' | 'deny'; message?: string; approveAll?: boolean; alwaysAllow?: boolean; answers?: Record<string, string> }
+  response: { behavior: 'allow' | 'deny'; message?: string; approveAll?: boolean; alwaysAllow?: boolean; answers?: Record<string, string> },
+  actorUserId?: string
 ): boolean {
   const pending = pendingToolApprovalRequests.get(requestId);
   if (!pending) {
     console.log(`⚠️ Unknown tool approval requestId: ${requestId}`);
+    return false;
+  }
+
+  // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #2）: WebUI からの応答は承認の所有者
+  // （pending.userId、machine.userId から解決済み）本人のものだけを受理する。
+  // pending から削除せず・Agent にも転送せず、本人がその後も正しく応答できる状態を保つ。
+  const actorDecision = decideApprovalActor({
+    enabled: isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES),
+    pendingUserId: pending.userId,
+    actorUserId,
+  });
+  if (actorDecision.action === 'deny') {
+    console.warn(`⚠️ Tool approval response denied: actor mismatch (requestId=${requestId.substring(0, 8)}..., pendingUserId=${pending.userId?.substring(0, 8)}..., actorUserId=${actorUserId?.substring(0, 8)}...)`);
     return false;
   }
 
@@ -3037,7 +3097,7 @@ export function handleToolApprovalUserResponse(
   broadcastToolApprovalToWeb(pending.sessionId, {
     type: 'web:tool:approval:resolved',
     payload: { requestId, behavior: response.behavior, projectId: pending.projectId },
-  });
+  }, pending.userId);
   resolveToolApprovalOnPlatforms(pending.sessionId, requestId, response.behavior);
 
   return true;
@@ -3046,29 +3106,47 @@ export function handleToolApprovalUserResponse(
 /**
  * 指定セッションの保留中ツール承認一覧を取得する（WS 再接続時・//connect 時の復元用）
  * メモリ Map から直接ペイロードを構築（DB round-trip 不要、DB 保存失敗時でも復元可能）
+ *
+ * @param requestUserId 指定すると `entry.userId` が解決済み（machine.userId が取れた）かつ
+ *   不一致のエントリを除外する。`entry.userId` が未解決（極端なケース）のものは従来どおり残す
+ *   （後方互換・fail-open。呼び出し元が自分の再接続復元用に使う限り、本人以外の userId が
+ *   混入することはそもそも無い想定）
  */
-export function getPendingToolApprovalsForSession(sessionId: string): ToolApprovalPromptPayloadWithSession[] {
+export function getPendingToolApprovalsForSession(sessionId: string, requestUserId?: string): ToolApprovalPromptPayloadWithSession[] {
   const results: ToolApprovalPromptPayloadWithSession[] = [];
   for (const [requestId, entry] of pendingToolApprovalRequests) {
-    if (entry.sessionId === sessionId) {
-      results.push(buildToolApprovalPromptPayload({
-        requestId,
-        toolName: entry.toolName,
-        toolInput: entry.toolInput,
-        sessionId: entry.sessionId,
-        projectId: entry.projectId,
-        isQuestion: entry.isQuestion,
-      }));
+    if (entry.sessionId !== sessionId) continue;
+    if (
+      isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES) &&
+      requestUserId &&
+      entry.userId &&
+      entry.userId !== requestUserId
+    ) {
+      continue;
     }
+    results.push(buildToolApprovalPromptPayload({
+      requestId,
+      toolName: entry.toolName,
+      toolInput: entry.toolInput,
+      sessionId: entry.sessionId,
+      projectId: entry.projectId,
+      isQuestion: entry.isQuestion,
+    }));
   }
   return results;
 }
 
 /**
  * セッションの全 Web 参加者に ServerToWebMessage を送信するヘルパー
- * 参加者が見つからない場合は全 Web クライアントにフォールバックブロードキャスト
+ * 参加者が見つからない場合のフォールバック挙動は `ownerUserId` と `decideApprovalFallbackTargets()` で決める。
+ *
+ * サイクルO1 段階0（doc/org-isolation-survey.md 6-1）: 従来は参加者が見つからない場合、
+ * 無条件で「全 Web クライアント」へブロードキャストしていた（requestId を含む承認カードが
+ * 他組織・他ユーザーのタブにも届き、横取り承認が可能だった）。既定（キルスイッチ ON）では
+ * セッション所有者（`ownerUserId`）の全タブにのみ限定し、所有者不明時は送らない。
+ * キルスイッチ OFF のときだけ従来どおり全体へ配信する。
  */
-function broadcastToolApprovalToWeb(sessionId: string, message: ServerToWebMessage) {
+function broadcastToolApprovalToWeb(sessionId: string, message: ServerToWebMessage, ownerUserId?: string | null) {
   const participants = getSessionParticipants(sessionId);
   const webParticipants = participants.filter(p => p.platform === 'web');
 
@@ -3079,11 +3157,28 @@ function broadcastToolApprovalToWeb(sessionId: string, message: ServerToWebMessa
       console.log(`⏱️ [APPROVAL] broadcast to chatId=${chatId.substring(0, 20)}... sent=${sent}`);
     }
     console.log(`🔐 Tool approval broadcast: ${webParticipants.length} web participant(s) for session ${sessionId.substring(0, 8)}...`);
-  } else {
-    // 参加者なし → 全 Web クライアントにフォールバック（参加者管理の不整合を回避）
+    return;
+  }
+
+  // 参加者なし → フォールバック。mode の決定だけが目的のため allChatIds は使わない
+  // （'owner' は broadcastWebRawMessageToUser() が webClients を自前で絞り込む。'broadcast' は
+  // 旧実装どおり broadcastWebRawMessage() を使う。'none' は何も送らない）。
+  const plan = decideApprovalFallbackTargets({
+    enabled: isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES),
+    ownerUserId,
+    allChatIds: [],
+  });
+  if (plan.mode === 'none') {
+    console.warn(`⚠️ Tool approval fallback skipped: owner unknown for session ${sessionId.substring(0, 8)}... (no participants found)`);
+    return;
+  }
+  if (plan.mode === 'broadcast') {
     const sent = broadcastWebRawMessage(message);
     console.log(`⚠️ Tool approval fallback broadcast: ${sent} web client(s) (no participants found for session ${sessionId.substring(0, 8)}...)`);
+    return;
   }
+  const sent = broadcastWebRawMessageToUser(ownerUserId as string, message);
+  console.log(`⚠️ Tool approval fallback broadcast (owner-only): ${sent} web client(s) for session ${sessionId.substring(0, 8)}...`);
 }
 
 /**
