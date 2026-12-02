@@ -6,6 +6,16 @@
 
 ## 実装済み機能
 
+### opencode モデルカタログ拡張サイクル (2026-12-03)
+
+- ユーザーから「DeepSeek が無い」と指摘を受け、opencode CLI のモデルカタログを6件→14件に拡張。opencode メンバーに保存済み調査ファイル（`opencode-models-*-verbose.json`、39モデル分）の参照を依頼し、候補11件を選定後、実機疎通確認（`opencode run ... -m <id> --format json`）を全件実行してから採用
+- 追加8件: `opencode-go/{hy4-flash,mimo-v2.6-flash,qwen3.8-flash,qwen4-max,minimax-m3.1-flash,gemini-4-argon}` + 無料枠2件 `opencode/{deepseek-v4.1-flash-free,seaglass-alpha-free}`
+- **重要な発見**: 候補のうち `opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・`opencode-go/longcat-2.5` の3件は実機疎通確認で失敗したが、原因は認証エラーでもモデル不在エラーでもなく **opencode.ai コンソールの組織設定（プライバシー/リージョン）によるブロック**（`APIError` statusCode 400「hosted outside Europe and the United States」）。ローカルの config/認証ファイルとは無関係なため、DevRelay 側では対応せずカタログに入れないことで対処（ユーザーがコンソールでリージョンを Global に変更すれば使えるようになる）
+- 前サイクルのコメントにあった「無料枠は contributor 限定等の制約があり不向き」は未検証の推測で誤りだった。実機疎通確認で無料枠2件とも問題なく動作することを確認し、コメントを訂正
+- DB変更なし、Agent側変更なし（`agents/*` は `AI_MODEL_CATALOG` を参照しないため `u` 不要）
+- テスト: `packages/shared/tests/model-catalog.test.mjs` の期待値を14件に更新 + リージョン制限3件が含まれないことを固定するテストを追加（25件 green）
+- 詳細 `doc/devlog/2026-12-03_opencode_model_catalog.md`
+
 ### opencode CLI 統合サイクル (2026-12-02)
 
 - 5つ目の AI プロバイダーとして opencode CLI（npm `opencode-ai`、v1.19.6）を正式サポート。`opencode` という別プロジェクトのエージェントに実機調査（`ask_project` 依頼2回）を依頼し、実機確認済みの仕様（`opencode run --format json` の NDJSON・権限制御・resume・コスト実額取得）に基づいて実装した

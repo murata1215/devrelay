@@ -500,7 +500,8 @@ opencode CLI（npm `opencode-ai`、v1.19.6 実機確認）は `opencode run --fo
 - 30秒ハートビート（`⏳ opencode 実行中...`）: 実機レイテンシ実測で単発ターンあたり約4.4〜5.1秒かかるため（サーバー側 5 分無出力タイムアウトの誤爆防止）
 - PATH: コマンドのディレクトリを自動追加（dirname が `.` のときは追加しない、#344 と同じ PATH 汚染ガード）。Windows は npm グローバルインストールの `opencode.cmd` シム実行のため `shell: true` が必須（codex と同じ使い分け）
 - `OPENCODE_DISABLE_AUTOUPDATE=1` を必ず付与する（`opencode upgrade --2` が存在し、常駐機で勝手に走ると破壊的）
-- モデル: `-m <provider/model>` 形式（`opencode-go/glm-5.3-flash` 等）。opencode 自身のゲートウェイ（`opencode`/`opencode-go` の2プロバイダーのみ、Anthropic/OpenAI 直キーではない）。カタログに載せる前に実機疎通確認必須（過去複数回「実機で試さずカタログに書いて事故った」規約のため、他ツールと同じ）
+- モデル: `-m <provider/model>` 形式（`opencode-go/glm-5.3-flash` 等）。opencode 自身のゲートウェイ（`opencode`＝無料枠、`opencode-go`＝有料枠の2プロバイダーのみ、Anthropic/OpenAI 直キーではない）。カタログに載せる前に実機疎通確認必須（過去複数回「実機で試さずカタログに書いて事故った」規約のため、他ツールと同じ）。カタログは14件（モデルカタログ拡張サイクル、2026-12-03。無料枠 `opencode/*` も疎通確認済み・問題なく使える）
+  - **リージョン制限（2026-12-03 判明）**: `opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・`opencode-go/longcat-2.5` は実機疎通確認で `APIError`（statusCode 400、`This OpenCode Go model is hosted outside Europe and the United States. Select Global at https://opencode.ai/console/.../settings/privacy#regions to use it.`）で失敗する。**認証エラーでもモデル不在エラーでもない** — opencode.ai コンソールの組織設定（プライバシー/リージョン、既定で EU/US 外ホストのモデルをブロック）が原因で、ローカルの config/認証ファイルとは無関係。ユーザーがコンソールでリージョンを Global に変更すれば解消するため、この3件は意図的にカタログへ追加していない（DevRelay 側の対応は不要）
 - **`ENFORCED_READONLY_AI_TOOLS`（`ask-guard.ts`）に claude/codex と同列で追加**: `OPENCODE_PERMISSION` は claude の plan-gate-hook（SDK PreToolUse フック）とは異なるカテゴリ（codex の `sandbox_mode="read-only"` と同じ「CLI/プロセス外機構」）のため、capability 申告によるゲートは不要（opencode は本サイクルで新設されたツールのため、この強制を実装していない Agent が `session.aiTool === 'opencode'` を持つことは構造的に発生しない）
 - Server / WebUI / DB は変更不要（`Session.aiTool` は String 型、`AI_TOOL_NAMES` で動的表示）。純粋関数（argv/env 決定・NDJSON パース・usage 加算・異常系分類）は `packages/shared/src/opencode-args.ts` に集約（`gemini-args.ts` と同じ方針、3 エージェントでのコピペ実装の発散を防ぐ）
 

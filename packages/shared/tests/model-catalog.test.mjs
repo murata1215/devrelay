@@ -193,10 +193,10 @@ test('devin カタログは各エイリアスの現在の解決先 family slug �
   }
 });
 
-// opencode CLI 統合サイクル（2026-12-02）: 6件とも `opencode` メンバーによる実機疎通確認
-// （`opencode run "1+1は？数字だけ答えて" -m opencode-go/<id> --format json` で exit 0・応答取得）を
-// 経てから追加した（過去複数回「実機で試さずカタログに書いて事故った」規約のため）。
-test('opencode カタログは実機疎通確認済みの6件である', () => {
+// opencode CLI 統合サイクル（2026-12-02）+ モデルカタログ拡張サイクル（2026-12-03）: 14件とも
+// `opencode` メンバーによる実機疎通確認（`opencode run "1+1は？数字だけ答えて" -m <id> --format json`
+// で exit 0・応答取得）を経てから追加した（過去複数回「実機で試さずカタログに書いて事故った」規約のため）。
+test('opencode カタログは実機疎通確認済みの14件である', () => {
   const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
   const expected = [
     'opencode-go/glm-5.3-flash',
@@ -205,14 +205,35 @@ test('opencode カタログは実機疎通確認済みの6件である', () => {
     'opencode-go/glm-5.3',
     'opencode-go/grok-4.7',
     'opencode-go/kimi-k3.1-pro',
+    'opencode-go/hy4-flash',
+    'opencode-go/mimo-v2.6-flash',
+    'opencode-go/qwen3.8-flash',
+    'opencode-go/qwen4-max',
+    'opencode-go/minimax-m3.1-flash',
+    'opencode-go/gemini-4-argon',
+    'opencode/deepseek-v4.1-flash-free',
+    'opencode/seaglass-alpha-free',
   ];
   assert.deepEqual(ids, expected, `opencode カタログの内容が想定と異なる: ${JSON.stringify(ids)}`);
 });
 
-test('opencode カタログの ID は全て provider/model 形式（opencode-go/ 始まり）', () => {
+test('opencode カタログの ID は全て provider/model 形式（opencode-go/ または opencode/ 始まり）', () => {
   const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
   for (const id of ids) {
-    assert.ok(id.startsWith('opencode-go/'), `opencode-go/ で始まらない ID: ${id}`);
+    assert.ok(
+      id.startsWith('opencode-go/') || id.startsWith('opencode/'),
+      `opencode-go/ または opencode/ で始まらない ID: ${id}`,
+    );
+  }
+});
+
+// モデルカタログ拡張サイクル（2026-12-03）: リージョン制限で実機疎通確認が失敗した3件
+// （認証エラーでもモデル不在エラーでもなく opencode.ai コンソールの組織設定起因、
+// detail は constants.ts の opencode カタログ直上コメント参照）は意図的にカタログへ入れない。
+test('opencode カタログにリージョン制限で疎通確認に失敗した3件を含めない', () => {
+  const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
+  for (const excluded of ['opencode-go/deepseek-v4.1-flash', 'opencode-go/deepseek-v4-pro', 'opencode-go/longcat-2.5']) {
+    assert.ok(!ids.includes(excluded), `リージョン制限で失敗したはずの ${excluded} が含まれている`);
   }
 });
 
