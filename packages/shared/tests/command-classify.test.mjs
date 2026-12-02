@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { isTraditionalCommand } from '../dist/command-classify.js';
 
 test('コマンドと判定するもの', () => {
-  for (const t of ['e', 'exec', 'x', 'h', 'u', 'k', 'n', 'n make', 'n 2', '3', 'e, この方針で', 'l', 'l plan:haiku', 'a 1', 'ai:claude', 'u force', 'log20', 'sum7d', 'testflight list', 'login cancel']) {
+  for (const t of ['e', 'exec', 'x', 'h', 'u', 'k', 'n', 'n make', 'n 2', '3', 'e, この方針で', 'l', 'l plan:haiku', 'a 1', 'ai:claude', 'a devin', 'ai:opencode', 'a opencode', 'u force', 'log20', 'sum7d', 'testflight list', 'login cancel']) {
     assert.equal(isTraditionalCommand(t), true, t);
   }
 });

@@ -25,10 +25,11 @@
 
 import { prisma } from '../db/client.js';
 
-/** 組織AIデフォルトが対象とする8キーのパターン（<tool>_model_<plan|exec>）。
+/** 組織AIデフォルトが対象とする10キーのパターン（<tool>_model_<plan|exec>）。
+ * opencode CLI 統合サイクル（2026-12-02）で8キー→10キーに拡張（opencode 追加）。
  * user-settings.ts の MODEL_SETTING_KEY_MAP と循環 import になるのを避けるため、
  * ここでは正規表現でキー形式のみを判定する（値のズレは org-ai-defaults.test.mjs で検知）。*/
-const MODEL_KEY_PATTERN = /^(claude|codex|gemini|devin)_model_(plan|exec)$/;
+const MODEL_KEY_PATTERN = /^(claude|codex|gemini|devin|opencode)_model_(plan|exec)$/;
 
 /** 組織AIデフォルトが対象とする7キーのパターン（<tool>_provider）。
  * user-settings.ts の SettingKeys.*_PROVIDER と循環 import になるのを避けるため、

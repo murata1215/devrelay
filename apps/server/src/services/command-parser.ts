@@ -267,13 +267,13 @@ export function parseCommand(input: string, context: UserContext): UserCommand {
   // 3. Check AI switch command
   if (normalized.startsWith('ai:')) {
     const tool = normalized.slice(3) as AiTool;
-    if (['claude', 'gemini', 'codex', 'aider', 'devin'].includes(tool)) {
+    if (['claude', 'gemini', 'codex', 'aider', 'devin', 'opencode'].includes(tool)) {
       return { type: 'ai:switch', tool };
     }
   }
 
   // 3.5. Check 'a <number>' or 'a <tool>' command
-  const aMatch = normalized.match(/^a\s+(\d+|claude|gemini|codex|aider|devin)$/);
+  const aMatch = normalized.match(/^a\s+(\d+|claude|gemini|codex|aider|devin|opencode)$/);
   if (aMatch) {
     const arg = aMatch[1];
     if (/^\d+$/.test(arg)) {
@@ -288,7 +288,7 @@ export function parseCommand(input: string, context: UserContext): UserCommand {
   // 3.6. 「l」コマンド: AI モデル選択（#309: claude 専用から codex/gemini/devin にも拡張）
   // l → 現在セッションのツールのモデル一覧、l sonnet → 両方設定、l plan:haiku → plan のみ、l exec:opus → exec のみ
   // l codex → codex の一覧、l codex:gpt-5.6-terra → codex の両方設定、l codex:plan:gpt-5.6-terra → codex の plan のみ
-  const MODEL_TOOL_NAMES = ['claude', 'codex', 'gemini', 'devin'] as const;
+  const MODEL_TOOL_NAMES = ['claude', 'codex', 'gemini', 'devin', 'opencode'] as const;
   if (normalized === 'l') {
     return { type: 'model:list' };
   }
@@ -302,13 +302,13 @@ export function parseCommand(input: string, context: UserContext): UserCommand {
     }
 
     // `l codex:plan:gpt-5.6-terra` `l codex:exec:gpt-5.6-sol`: ツール明示 + plan/exec 指定
-    const toolModeMatch = arg.match(/^(claude|codex|gemini|devin):(plan|exec):(.+)$/);
+    const toolModeMatch = arg.match(/^(claude|codex|gemini|devin|opencode):(plan|exec):(.+)$/);
     if (toolModeMatch) {
       return { type: 'model:set', target: toolModeMatch[2] as 'plan' | 'exec', model: toolModeMatch[3], tool: toolModeMatch[1] as ModelSelectableAiTool };
     }
 
     // `l codex:gpt-5.6-terra`: ツール明示、plan/exec 両方
-    const toolBothMatch = arg.match(/^(claude|codex|gemini|devin):(.+)$/);
+    const toolBothMatch = arg.match(/^(claude|codex|gemini|devin|opencode):(.+)$/);
     if (toolBothMatch) {
       return { type: 'model:set', target: 'both', model: toolBothMatch[2], tool: toolBothMatch[1] as ModelSelectableAiTool };
     }

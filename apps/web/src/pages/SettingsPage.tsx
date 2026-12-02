@@ -125,7 +125,7 @@ const PROVIDER_SELECTS: ProviderSelectDef[] = [
  * AI モデル選択の対象ツール一覧（#309: claude 専用から拡張）。
  * aider は generic シェル起動のみでモデル指定 CLI 引数を持たないため対象外（server 側と同じ扱い）。
  */
-const MODEL_SELECTABLE_AI_TOOLS: ModelSelectableAiTool[] = ['claude', 'codex', 'gemini', 'devin'];
+const MODEL_SELECTABLE_AI_TOOLS: ModelSelectableAiTool[] = ['claude', 'codex', 'gemini', 'devin', 'opencode'];
 
 /** ツール + モード（plan/exec）から UserSettings キーを生成（server の modelSettingKey と同じ規則） */
 const modelSettingKey = (tool: ModelSelectableAiTool, mode: 'plan' | 'exec'): string => `${tool}_model_${mode}`;

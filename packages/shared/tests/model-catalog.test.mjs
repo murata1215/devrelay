@@ -5,7 +5,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AI_MODEL_CATALOG, UTILITY_MODEL_ANTHROPIC, isUnsafeModelId } from '../dist/constants.js';
+import { AI_MODEL_CATALOG, UTILITY_MODEL_ANTHROPIC, isUnsafeModelId, isModelSelectableAiTool } from '../dist/constants.js';
 
 test('claude カタログに claude-fable-5-1 が存在する', () => {
   const ids = AI_MODEL_CATALOG.claude.map((m) => m.id);
@@ -191,4 +191,40 @@ test('devin カタログは各エイリアスの現在の解決先 family slug �
     assert.ok(ids.includes(alias), `エイリアス ${alias} が見つからない: ${JSON.stringify(ids)}`);
     assert.ok(ids.includes(resolvedSlug), `${alias} の解決先 ${resolvedSlug} が見つからない: ${JSON.stringify(ids)}`);
   }
+});
+
+// opencode CLI 統合サイクル（2026-12-02）: 6件とも `opencode` メンバーによる実機疎通確認
+// （`opencode run "1+1は？数字だけ答えて" -m opencode-go/<id> --format json` で exit 0・応答取得）を
+// 経てから追加した（過去複数回「実機で試さずカタログに書いて事故った」規約のため）。
+test('opencode カタログは実機疎通確認済みの6件である', () => {
+  const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
+  const expected = [
+    'opencode-go/glm-5.3-flash',
+    'opencode-go/claude-haiku-5-5',
+    'opencode-go/gpt-6-luna',
+    'opencode-go/glm-5.3',
+    'opencode-go/grok-4.7',
+    'opencode-go/kimi-k3.1-pro',
+  ];
+  assert.deepEqual(ids, expected, `opencode カタログの内容が想定と異なる: ${JSON.stringify(ids)}`);
+});
+
+test('opencode カタログの ID は全て provider/model 形式（opencode-go/ 始まり）', () => {
+  const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
+  for (const id of ids) {
+    assert.ok(id.startsWith('opencode-go/'), `opencode-go/ で始まらない ID: ${id}`);
+  }
+});
+
+test('isModelSelectableAiTool: claude/codex/gemini/devin/opencode は true、aider/未知文字列は false', () => {
+  for (const t of ['claude', 'codex', 'gemini', 'devin', 'opencode']) {
+    assert.equal(isModelSelectableAiTool(t), true, `${t} は true であるべき`);
+  }
+  assert.equal(isModelSelectableAiTool('aider'), false);
+  assert.equal(isModelSelectableAiTool('unknown'), false);
+});
+
+test('AI_MODEL_CATALOG のキーは isModelSelectableAiTool が true を返すツールと一致する（Record 型の網羅性確認）', () => {
+  const catalogKeys = Object.keys(AI_MODEL_CATALOG).sort();
+  assert.deepEqual(catalogKeys, ['claude', 'codex', 'devin', 'gemini', 'opencode']);
 });

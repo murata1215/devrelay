@@ -71,6 +71,10 @@ export const SettingKeys = {
   DEVIN_MODEL_PLAN: 'devin_model_plan',
   /** Devin CLI モデル — Exec モード用。#309 */
   DEVIN_MODEL_EXEC: 'devin_model_exec',
+  /** opencode CLI モデル — Plan モード用（provider/model 形式、例: 'opencode-go/glm-5.3-flash'）。opencode CLI 統合サイクル（2026-12-02） */
+  OPENCODE_MODEL_PLAN: 'opencode_model_plan',
+  /** opencode CLI モデル — Exec モード用。opencode CLI 統合サイクル（2026-12-02） */
+  OPENCODE_MODEL_EXEC: 'opencode_model_exec',
   /** 組織活動の会話要約に使用する AI プロバイダー（'openai' | 'anthropic' | 'gemini' | 'none'）。統制 v3 #270 */
   ORG_SUMMARY_PROVIDER: 'org_summary_provider',
   /** Agent 自動更新のグローバル kill switch（#296）。'false' のときだけ無効（未設定＝有効） */
@@ -210,6 +214,7 @@ const MODEL_SETTING_KEY_MAP: Record<ModelSelectableAiTool, { plan: SettingKey; e
   codex: { plan: SettingKeys.CODEX_MODEL_PLAN, exec: SettingKeys.CODEX_MODEL_EXEC },
   gemini: { plan: SettingKeys.GEMINI_MODEL_PLAN, exec: SettingKeys.GEMINI_MODEL_EXEC },
   devin: { plan: SettingKeys.DEVIN_MODEL_PLAN, exec: SettingKeys.DEVIN_MODEL_EXEC },
+  opencode: { plan: SettingKeys.OPENCODE_MODEL_PLAN, exec: SettingKeys.OPENCODE_MODEL_EXEC },
 };
 
 /**

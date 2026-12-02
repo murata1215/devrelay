@@ -16,8 +16,11 @@
 import { claudeFallbackCandidates } from './claude-locator.js';
 import { devinFallbackCandidates } from './devin-locator.js';
 
-/** インストーラ（install-agent.sh / .ps1）と同じ優先順。default の自動差し替えに使う。 */
-export const AI_TOOL_PRIORITY = ['claude', 'devin', 'gemini', 'codex', 'aider'] as const;
+/**
+ * インストーラ（install-agent.sh / .ps1）と同じ優先順。default の自動差し替えに使う。
+ * opencode は 2026-12-02 の統合サイクルで追加（既定を奪わないよう末尾側、aider のみ後方に残す）。
+ */
+export const AI_TOOL_PRIORITY = ['claude', 'devin', 'gemini', 'codex', 'opencode', 'aider'] as const;
 
 /**
  * PATH で見つからなかったときに試す絶対パス候補を返す。

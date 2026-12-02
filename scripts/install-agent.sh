@@ -537,7 +537,7 @@ if ! command -v claude &> /dev/null; then
   else
     # Claude Code が無くても他の AI CLI があれば続行する
     OTHER_AI_TOOLS=""
-    for tool in gemini codex aider devin; do
+    for tool in gemini codex aider devin opencode; do
       if command -v "$tool" &> /dev/null; then
         OTHER_AI_TOOLS="$OTHER_AI_TOOLS $tool"
       fi
@@ -546,7 +546,7 @@ if ! command -v claude &> /dev/null; then
       echo -e "  ${YELLOW}⚠️ Claude Code 未検出（検出された AI ツール:${OTHER_AI_TOOLS} ）${NC}"
       echo -e "     Claude Code が必要な場合は後から: ${YELLOW}curl -fsSL https://claude.ai/install.sh | bash${NC}"
     else
-      echo -e "  ${YELLOW}⚠️ AI CLI が見つかりません（claude / gemini / codex / aider / devin）${NC}"
+      echo -e "  ${YELLOW}⚠️ AI CLI が見つかりません（claude / gemini / codex / aider / devin / opencode）${NC}"
       echo -e "     Agent はインストールしますが、AI ツールを後からインストールしてください。"
       echo -e "     例: ${YELLOW}curl -fsSL https://claude.ai/install.sh | bash${NC}"
       echo -e "     ※ Agent 起動時の自動検出が、後からインストールした AI CLI を config に追加します。"
@@ -842,14 +842,15 @@ if [ -f "$CONFIG_FILE" ]; then
   fi
 else
   # --- 検出された AI CLI から aiTools セクションを動的生成 ---
-  # 優先順（claude > devin > gemini > codex > aider）で最初に検出されたものを default にする。
+  # 優先順（claude > devin > gemini > codex > opencode > aider）で最初に検出されたものを default にする
+  # （ai-tool-presence.ts の AI_TOOL_PRIORITY と同じ並び、opencode CLI 統合サイクルで追加）。
   # 1 つも無ければ従来どおり claude を default（後からインストールされたら起動時自動検出が拾う）。
   AI_DEFAULT=""
   AI_TOOLS_YAML=""
   # 2026-10-27 `chatgpt-user` 障害の根治: 従来は検出できても素のコマンド名（`command: codex` 等）を
   # 書いていたため、systemd user service の PATH が対話シェルと異なる環境（nvm/npm グローバル等）で
   # 検出直後から spawn ENOENT になっていた。ここで解決した絶対パスをそのまま書き込む。
-  for tool in claude devin gemini codex aider; do
+  for tool in claude devin gemini codex opencode aider; do
     TOOL_PATH=""
     if command -v "$tool" &> /dev/null; then
       TOOL_PATH="$(command -v "$tool")"

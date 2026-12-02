@@ -6,6 +6,17 @@
 
 ## 実装済み機能
 
+### opencode CLI 統合サイクル (2026-12-02)
+
+- 5つ目の AI プロバイダーとして opencode CLI（npm `opencode-ai`、v1.19.6）を正式サポート。`opencode` という別プロジェクトのエージェントに実機調査（`ask_project` 依頼2回）を依頼し、実機確認済みの仕様（`opencode run --format json` の NDJSON・権限制御・resume・コスト実額取得）に基づいて実装した
+- `packages/shared/src/opencode-args.ts`（新規）: argv/env 決定・NDJSON 1行パース・usage 加算・異常系分類の純関数群（`gemini-args.ts` と同じ方針）。`AiTool`/`ModelSelectableAiTool` union に `'opencode'` 追加、`AI_MODEL_CATALOG.opencode` に実機疎通確認済みの6モデル追加
+- `agents/{linux,macos,windows}/src/services/ai-runner.ts`: `opencode run --format json --agent {plan|build}` の spawn 分岐・NDJSON パース・30秒ハートビート・resume 空振り対策（`Session not found` 検知）を追加。プランターンは `OPENCODE_PERMISSION` 環境変数で `bash`/`edit`/`webfetch`/`patch` を明示 deny して read-only を構造的に強制（`--agent plan` 単体では `bash` が allow のままという実機発見に基づく対策）
+- `apps/server`: `command-parser.ts`（`a`/`ai:`/`l` 許可リスト5箇所）・`user-settings.ts`（`OPENCODE_MODEL_{PLAN,EXEC}`）・`org-ai-defaults.ts`（`MODEL_KEY_PATTERN`）・`submission-guard.ts`（`PLAN_RESUME_CAPABLE_AI_TOOLS`）・`ask-guard.ts`（`ENFORCED_READONLY_AI_TOOLS` に claude/codex と同列で追加、capability ゲート不要の理由を明記）に opencode を追加
+- `apps/web/src/pages/SettingsPage.tsx`: `MODEL_SELECTABLE_AI_TOOLS` に追加（チャットの AI セレクタは `availableAiTools` 駆動のためハードコードなし）
+- DB 変更なし（`Project.defaultAi`/`Session.aiTool` は String 型、enum はスキーマに0個）
+- テスト: `packages/shared` に `opencode-args.test.mjs`（新規22件）+ `model-catalog.test.mjs`/`command-classify.test.mjs` 追加、`apps/server` に `command-parser-ai-tools.test.mjs`（新規）+ `ask-guard.test.mjs`/`submission-guard.test.mjs`/`org-ai-defaults.test.mjs` 更新、`agents/{linux,macos,windows}` の `session-state-policy.test.mjs` に opencode 強制可能ケース追加。`pnpm -r build` green、全パッケージテスト green（既知の無関係な flaky: `session-store-scope.test.mjs` 等の Node test runner IPC シリアライズ起因、単体実行で再現せず）
+- 詳細 `doc/devlog/2026-12-02_231601.md`
+
 ### 修正: ユーザー名が日本語の Windows で Agent が起動しない (2026-11-25)
 
 - 症状: `C:\Users\神野嘉高` の PC でインストールは「完了」と出るが Agent が起動せず `agent.log` も作られない。手動起動で wscript が「指定されたファイルが見つかりません (80070002)」

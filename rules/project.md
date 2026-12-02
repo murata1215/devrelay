@@ -481,6 +481,29 @@ Codex CLI（`codex`）は `codex exec`（非対話サブコマンド）を使う
 - **Linux 実行環境の前提**: `codex exec` の非対話サンドボックスは bubblewrap（`bwrap`）に依存する。Ubuntu 24.04+ で `kernel.apparmor_restrict_unprivileged_userns=1` の場合、`bubblewrap` パッケージ導入だけでは不十分で `/etc/apparmor.d/bwrap` に `userns,` を許可するプロファイルを追加し `apparmor_parser -r` で反映する必要がある（Ubuntu の bubblewrap パッケージは AppArmor プロファイルを同梱しない）
 - Server / WebUI / DB は変更不要（`Session.aiTool` は String 型、`AI_TOOL_NAMES` で動的表示）— ただし `apps/server/src/services/command-parser.ts` の `ai:`/`a` コマンド許可リストに `devin` が漏れていた別バグを同時修正
 
+### opencode CLI 統合（非対話 run パターン）（2026-12-02）
+
+opencode CLI（npm `opencode-ai`、v1.19.6 実機確認）は `opencode run --format json`（非対話サブコマンド）を使う。実機調査（opencode 専用端末への `ask_project` 依頼2回）で仕様を確認してから実装した。
+
+- 実行（plan）: `opencode run --format json --agent plan [-m <provider/model>] [--session <id>]`
+- 実行（exec）: `opencode run --format json --agent build --auto [-m <provider/model>] [--session <id>]`
+- プロンプト: 必ず stdin 経由（非 TTY なら全文読み込みをバイナリのコードで確認済み。argv に埋め込まない — gemini/codex と同じ理由）
+- **権限は env レベルで強制（CLI フラグだけでは不十分）**: `--agent plan` は組み込み既定で `edit` のみ deny し **`bash` は allow のまま**（実機確認済み。モデルが自発的に bash へ切り替えてファイルを書く迂回を確認済み）。`OPENCODE_PERMISSION='{"bash":"deny","edit":"deny","webfetch":"deny","patch":"deny"}'` を env に明示することで構造的に強制できる（`write` という名前のキーは存在するが単独では効かない。`edit` を使うこと）。exec ターンは env を上書きしない（`build` の既定 allow-all に委ねる。`--auto` は事実上 no-op だが将来の既定変更への保険として付与を継続）
+- **NDJSON（1行1イベント）**: トップレベル `type` はアンダースコア表記（`step_start`/`text`/`tool_use`/`step_finish`/`error`）、`part.type` はハイフン表記（`step-start` 等）で**表記が違う**。真のストリーミング（到着時刻をずらして実機確認済み。一括ダンプではない）
+- **セッション ID**: 全イベント行の `sessionID` に載る（codex の `thread.started` 待ちより簡単）。外部からの新規 ID 指定は不可（`--session` は既存 ID の継続専用）。`.devrelay/opencode-session-id` に保存、`x` でクリア
+- **usage/cost は加算が必要**: 1ターンで `step_finish` が複数回出ることを実機確認済み（ツール呼び出しを挟むターンでは「ツール実行ステップ」と「最終テキストステップ」で各々出る）。上書きだと過小評価になる。`tokens.reasoning` は `output` とは別フィールドだが課金上は output と合算される（`cost = input×単価in + (output+reasoning)×単価out + cache.read×単価cacheR + cache.write×単価cacheW` が実測コストと完全一致することを検算済み）
+- **コストは計算不要**: `step_finish.part.cost` が USD 実額（単価テーブルとの一致を検算済み）。`modelUsage[model].costUSD` にそのまま乗せれば `resolveMessageCost()`（`model-pricing.ts`）が無改造で解決する（Devin のような単価推定テーブルは不要。Claude 方式に近い）
+- **`tool_use` の `part` キー**（実機確認済み）: `part.tool`（文字列）/`part.callID`/`part.state.status`/`part.state.input`/`part.state.output`/`part.state.metadata`/`part.time.{start,end}`
+- **`error` の構造**（実機確認済み）: `error.name`/`error.data.message`/`error.data.ref`
+- **`--format json` でも非 JSON 行が来うる**: セッション未検出（`--session` に無効な ID）は ANSI 色付きのプレーンテキストが stderr に出て exit 1（`Error: Session not found`）。NDJSON パーサは JSON.parse 失敗時に行全体をエラーテキストとして扱うフォールバックが必須
+- resume 空振り対策: resume したセッションが見つからない（stderr に `Session not found`）→ セッション ID を破棄し `resumeFailed` を立てて汎用リトライ（新規セッション）に委譲（codex と同一設計）
+- 30秒ハートビート（`⏳ opencode 実行中...`）: 実機レイテンシ実測で単発ターンあたり約4.4〜5.1秒かかるため（サーバー側 5 分無出力タイムアウトの誤爆防止）
+- PATH: コマンドのディレクトリを自動追加（dirname が `.` のときは追加しない、#344 と同じ PATH 汚染ガード）。Windows は npm グローバルインストールの `opencode.cmd` シム実行のため `shell: true` が必須（codex と同じ使い分け）
+- `OPENCODE_DISABLE_AUTOUPDATE=1` を必ず付与する（`opencode upgrade --2` が存在し、常駐機で勝手に走ると破壊的）
+- モデル: `-m <provider/model>` 形式（`opencode-go/glm-5.3-flash` 等）。opencode 自身のゲートウェイ（`opencode`/`opencode-go` の2プロバイダーのみ、Anthropic/OpenAI 直キーではない）。カタログに載せる前に実機疎通確認必須（過去複数回「実機で試さずカタログに書いて事故った」規約のため、他ツールと同じ）
+- **`ENFORCED_READONLY_AI_TOOLS`（`ask-guard.ts`）に claude/codex と同列で追加**: `OPENCODE_PERMISSION` は claude の plan-gate-hook（SDK PreToolUse フック）とは異なるカテゴリ（codex の `sandbox_mode="read-only"` と同じ「CLI/プロセス外機構」）のため、capability 申告によるゲートは不要（opencode は本サイクルで新設されたツールのため、この強制を実装していない Agent が `session.aiTool === 'opencode'` を持つことは構造的に発生しない）
+- Server / WebUI / DB は変更不要（`Session.aiTool` は String 型、`AI_TOOL_NAMES` で動的表示）。純粋関数（argv/env 決定・NDJSON パース・usage 加算・異常系分類）は `packages/shared/src/opencode-args.ts` に集約（`gemini-args.ts` と同じ方針、3 エージェントでのコピペ実装の発散を防ぐ）
+
 ### ファイル出力指示（OUTPUT_DIR_INSTRUCTION）
 
 ユーザー向けの成果物ファイルは、原則 `.devrelay-output/` に保存すると自動送信される（`output-collector.ts` の `collectOutputFiles()` がディレクトリを走査）。
@@ -494,7 +517,7 @@ Agent 起動時に `which`/`where` で全既知 AI ツールを検出し、confi
 - **追加のみ、削除しない**: CLI が一時的に PATH にない環境（Docker、SSH 等）で設定が消えないように
 - **既存設定を上書きしない**: ユーザーがカスタムパス（`/usr/local/bin/claude-nightly` 等）を設定していたら維持
 - **config.yaml に永続化**: 検出結果を保存し、次回起動時の再検出コストを削減
-- 対象ツール: claude, gemini, codex, aider, devin（`KNOWN_AI_TOOLS` 配列で管理）
+- 対象ツール: claude, gemini, codex, aider, devin, opencode（`KNOWN_AI_TOOLS` 配列で管理）
 
 ### AskUserQuestion 無効化（disableAsk）
 
@@ -776,7 +799,7 @@ AI SDK/CLI モードで使うモデルを Plan/Exec 別に選択する仕組み�
 | git | 必須（手動インストール） | 必須（手動） | 不足時は中断 |
 | Node.js 20+ | 自動インストール（`~/.devrelay/node`） | 自動インストール（`%APPDATA%\devrelay\node`、#327） | 自動インストール失敗時のみ `$Missing++` |
 | pnpm | 自動インストール（npm→sudo） | 自動インストール（npm） | 自動 |
-| AI CLI（claude/gemini/codex/aider/devin） | 任意（いずれか1つ推奨） | 任意 | 警告のみ・続行 |
+| AI CLI（claude/gemini/codex/aider/devin/opencode） | 任意（いずれか1つ推奨） | 任意 | 警告のみ・続行 |
 
 - **Windows も #327 (2026-08-28) で Node.js 20 未検出時に公式 zip（`node-v20.20.0-win-<x64|arm64>.zip`）を自動インストールするようになった**（Linux/macOS の `install-agent.sh` と同じ設計）。Windows zip は `bin/` を持たず `node.exe` がアーカイブ直下にある点、`npm install -g pnpm` 直後の `$env:Path` 丸ごとリフレッシュがポータブル Node の PATH 先頭付与を消す点の2つが罠（後者は 2026-09-18 のインストーラー修正で「マージ方式」に変更し根治、詳細は下記「pnpm 自動インストールの PATH 罠」参照）
 

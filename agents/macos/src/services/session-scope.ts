@@ -337,6 +337,10 @@ export function resolveSessionStatePolicy(
  *
  * - claude（Agent SDK: canUseTool + PLAN_WRITE_TOOLS）/ codex（CLI `sandbox_mode="read-only"`）は
  *   権限レベルで構造的に強制される。ここに devin/gemini を追加してはならない。
+ * - opencode（2026-12-02 統合サイクル）: `OPENCODE_PERMISSION` 環境変数で `bash`/`edit`/`webfetch`/`patch`
+ *   を明示 deny することで構造的に強制できる（実機確認済み、`opencode-args.ts` の
+ *   `buildOpencodePermissionEnv()` 参照）。codex と同じ「SDK フックではなく CLI/プロセス外機構」
+ *   の強制のため capability 申告は不要（claude の plan-gate-hook とは異なるカテゴリ）。
  * - claude であっても `terminalMode` が true の場合は PTY 経由の素の `claude --continue` が
  *   起動し `--permission-mode plan` が適用されないため、強制対象から外れる。
  * - macOS/Windows Agent には `terminalMode` の概念が無いため、呼び出し側は常に `false` を渡す
@@ -346,6 +350,6 @@ export function resolveSessionStatePolicy(
  * @param terminalMode 端末インタフェースモード（PTY 経由 claude）かどうか
  */
 export function isAiToolReadOnlyEnforceable(aiTool: string, terminalMode: boolean): boolean {
-  const toolEnforced = aiTool === 'claude' || aiTool === 'codex';
+  const toolEnforced = aiTool === 'claude' || aiTool === 'codex' || aiTool === 'opencode';
   return toolEnforced && !terminalMode;
 }

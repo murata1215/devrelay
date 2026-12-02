@@ -37,12 +37,18 @@ export const ASK_ANSWER_TIMEOUT_MS = 15 * 60 * 1000;
  * プラン相の書き込み不可が「権限レベルで構造的に強制される」AI ツール。
  * - claude (Agent SDK): canUseTool + PLAN_WRITE_TOOLS の最終防衛線
  * - codex: CLI `-c sandbox_mode="read-only"`
+ * - opencode（2026-12-02 統合サイクル）: `OPENCODE_PERMISSION` 環境変数で `bash`/`edit`/`webfetch`/`patch`
+ *   を明示 deny する（実機確認済み。`--agent plan` 単体では `edit` のみ deny で `bash` は allow のまま
+ *   だったため env での上書きが必須。`agents/*\/src/services/ai-runner.ts` の opencode 分岐参照）。
+ *   codex と同じ「SDK フックではなく CLI/プロセス外機構」のため、claude の plan-gate-hook capability
+ *   のような旧 Agent 判定は不要（`'opencode'` は本サイクルで新設されたツールのため、この強制を
+ *   実装していない Agent が `session.aiTool === 'opencode'` を持つことは構造的に発生しない）。
  * ここに devin/gemini を追加してはならない（回帰ガードでテスト固定する）。
  * claude であっても `Project.terminalMode` が true の場合は PTY 経由の素の `claude --continue` が
  * 起動し `--permission-mode plan` が適用されないため、強制対象から外れる
  * （`decideAskReadOnlyEnforcement` 参照）。
  */
-export const ENFORCED_READONLY_AI_TOOLS = ['claude', 'codex'] as const;
+export const ENFORCED_READONLY_AI_TOOLS = ['claude', 'codex', 'opencode'] as const;
 
 /**
  * 質問ターンの書き込み不可が権限レベルで強制されるかどうかを判定する。
@@ -67,10 +73,10 @@ export function decideAskReadOnlyEnforcement(input: { aiTool: string; terminalMo
  * （サイクルS1 の根治対象そのもの）。旧 Agent に対して `readOnlyEnforced: true` を返し続けると、
  * MCP 呼び出し元・WebUI が「権限で保証されている」と誤認する。
  *
- * `codex` の強制は CLI の `-c sandbox_mode="read-only"`（SDK フックと無関係のプロセス外機構）
- * のため、capability の有無に関係なく `decideAskReadOnlyEnforcement()` の結果をそのまま使う
- * （codex Agent は 'plan-gate-hook' を申告しないため、ここで capability を見ると誤って
- * false に縮退してしまう）。
+ * `codex`/`opencode` の強制は CLI/env レベル（`-c sandbox_mode="read-only"` / `OPENCODE_PERMISSION`、
+ * いずれも SDK フックと無関係のプロセス外機構）のため、capability の有無に関係なく
+ * `decideAskReadOnlyEnforcement()` の結果をそのまま使う（codex/opencode Agent は 'plan-gate-hook' を
+ * 申告しないため、ここで capability を見ると誤って false に縮退してしまう）。
  */
 export function decideEffectiveAskReadOnlyEnforcement(input: {
   aiTool: string;

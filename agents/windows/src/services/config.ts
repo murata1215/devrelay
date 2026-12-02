@@ -24,6 +24,7 @@ export interface AgentConfig {
       /** #277: ATIF ステップ数上限。未設定/0=無効（--export 対応版のみ機能） */
       maxSteps?: number;
     };
+    opencode?: { command: string };
   };
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   proxy?: ProxyConfig;  // Proxy configuration (optional)
@@ -135,6 +136,7 @@ const KNOWN_AI_TOOLS: { name: AiTool; command: string }[] = [
   { name: 'codex', command: 'codex' },
   { name: 'aider', command: 'aider' },
   { name: 'devin', command: 'devin' },
+  { name: 'opencode', command: 'opencode' },
 ];
 
 /**

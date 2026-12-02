@@ -4,8 +4,8 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure } from '@devrelay/shared';
-import type { AiTool, AiUsageData, ScreenAnalysis, Language, GeminiCapabilities, GeminiDegradeReason, GeminiSessionDegradeReason } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure, buildOpencodeArgs, buildOpencodePermissionEnv, parseOpencodeEventLine, summarizeOpencodeToolUse, OPENCODE_USAGE_ZERO, accumulateOpencodeUsage, buildOpencodeUsageData, classifyOpencodeFailure } from '@devrelay/shared';
+import type { AiTool, AiUsageData, ScreenAnalysis, Language, GeminiCapabilities, GeminiDegradeReason, GeminiSessionDegradeReason, OpencodeUsageTotals } from '@devrelay/shared';
 import type { AgentConfig } from './config.js';
 import { getBinDir } from './config.js';
 import { buildClaudeWrapperCmd } from './win-script-file.js';
@@ -17,7 +17,7 @@ import { buildAtifDigest, resolveAtifTurnUsage, summarizeAtifEntry, endedWithout
 import { isNoisyChangedPath, DEFAULT_FILE_WATCH_NOTICE_LIMIT } from './devin-file-watch.js';
 import { parseDevinSessionList, pickDevinSessionId, type DevinSessionEntry } from './devin-session-pick.js';
 import { buildKillPlan, resolveKillTimings, shouldEmitHeartbeat, type KillStage } from './process-tree-kill.js';
-import { saveClaudeSessionId, saveContextUsage, loadClaudeSessionId, clearClaudeSessionId, loadDevinSessionId, saveDevinSessionId, clearDevinSessionId, loadDevinModel, saveDevinModel, clearDevinModel, loadDevinAtifStepOffset, loadDevinAtifUsageOffset, saveDevinAtifStepOffset, clearDevinAtifStepOffset, loadDevinPermissionMode, saveDevinPermissionMode, clearDevinPermissionMode, loadSessionMeta, loadCodexSessionId, saveCodexSessionId, clearCodexSessionId, listDevinSessionOwners } from './session-store.js';
+import { saveClaudeSessionId, saveContextUsage, loadClaudeSessionId, clearClaudeSessionId, loadDevinSessionId, saveDevinSessionId, clearDevinSessionId, loadDevinModel, saveDevinModel, clearDevinModel, loadDevinAtifStepOffset, loadDevinAtifUsageOffset, saveDevinAtifStepOffset, clearDevinAtifStepOffset, loadDevinPermissionMode, saveDevinPermissionMode, clearDevinPermissionMode, loadSessionMeta, loadCodexSessionId, saveCodexSessionId, clearCodexSessionId, listDevinSessionOwners, loadOpencodeSessionId, saveOpencodeSessionId, clearOpencodeSessionId } from './session-store.js';
 import { decideResume, type ResumeSource } from './resume-priority.js';
 import { isEphemeralSession } from './session-scope.js';
 import { getServerSkipPermissions, reportClaudeAuthExpiredFromRuntime, reportClaudeAuthOkFromRuntime } from './connection.js';
@@ -104,6 +104,10 @@ const geminiDegradeWarned = new Set<GeminiDegradeReason>();
 let geminiVersionCache = 'unknown';
 // セッション関連（--session-id / --resume）の劣化警告をプロセス寿命中 1 回だけ出すためのラッチ
 const geminiSessionDegradeWarned = new Set<GeminiSessionDegradeReason>();
+
+// opencode CLI 統合サイクル（2026-12-02）: プランターンで bash/edit/webfetch/patch を env で
+// 明示 deny している旨の案内（#325「静かなフォールバック禁止」）をプロセス寿命中 1 回だけ出すためのラッチ。
+let opencodePlanWarned = false;
 // #344: `ok:false`（probe 失敗）の場合は全フラグ true と楽観的に仮定して cache する（理由は関数 JSDoc 参照）。
 // 楽観キャッシュは TTL 付き（devinCapabilitiesFailedAt と併用）で、devin が後から PATH に現れても
 // Agent プロセスを再起動しなくても再検出できるようにする。`ok:true`（実際に probe 成功）は無期限キャッシュ。
@@ -2466,6 +2470,13 @@ async function sendPromptToAiImpl(
 
   const result: AiRunResult = {};
   let proc;
+  // opencode CLI 統合サイクル（2026-12-02）: resume したセッション ID を関数スコープで記録
+  // （close ハンドラから参照して resume 空振り検出に使う。devinResumedSessionId と同じ理由）
+  let opencodeResumedSessionId: string | null = null;
+  // opencode: NDJSON から確定したセッション ID（全イベント行の sessionID から取得。最初に見えた1件を採用）
+  let opencodeExtractedSessionId: string | null = null;
+  // opencode: 1ターンで複数回出うる step_finish の usage/cost を加算する累計（実機確認済み）
+  let opencodeUsageTotals: OpencodeUsageTotals = OPENCODE_USAGE_ZERO;
   // 料金可視化サイクル: Devin の durationMs 算出用にターン開始時刻を関数スコープで記録する。
   // 既存の `devinStartTime`（heartbeat 用）は `if (aiTool === 'devin') { ... }` ブロック内の
   // ローカル変数で close ハンドラから参照できないため、別名でここに置く（durationMs 専用）。
@@ -2550,6 +2561,12 @@ async function sendPromptToAiImpl(
   const codexProgressReported = new Map<string, number>(); // 同一進捗メッセージ10秒スロットル
   let codexTurnFailed = false;      // turn.failed イベントを受信したか
   let codexTurnFailedMessage = '';  // turn.failed の error.message
+
+  // opencode CLI 統合サイクル（2026-12-02）: opencode 用の状態（関数スコープ）
+  let opencodeHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  const opencodeProgressReported = new Map<string, number>(); // 同一進捗メッセージ10秒スロットル
+  let opencodeModelForUsage = 'opencode'; // usageData.model に入れる値（spawn 時に確定）
+  let opencodeErrorMessage = '';          // type:"error" イベントの message（close ハンドラで使用）
 
   // 2026-10-27 サイクル2（plan→exec resume）: Gemini CLI 用のセッション状態（close ハンドラから参照する）。
   // このターンで実際に `--session-id` / `--resume` に渡した ID を保持し、close ハンドラで
@@ -2971,6 +2988,60 @@ async function sendPromptToAiImpl(
 
     proc.stdin?.write(prompt);
     proc.stdin?.end();
+  } else if (aiTool === 'opencode') {
+    // opencode CLI 統合サイクル（2026-12-02）: `opencode run --format json`。プロンプトは stdin 経由
+    // （非 TTY なら全文読み込みを実機確認済み。argv には埋め込まない。gemini/codex と同じ理由）。
+    const opencodeModel = safeModelArg(options.model);
+    opencodeModelForUsage = opencodeModel || 'opencode';
+    // サイクルG（G-5b 相当）: isolated では所有者の opencode セッションを resume しない。
+    const opencodeSessionIdToResume = options.projectStateRead !== false
+      ? await loadOpencodeSessionId(projectPath, options.agentScopeId)
+      : null;
+    opencodeResumedSessionId = opencodeSessionIdToResume;
+    const args = buildOpencodeArgs({
+      usePlanMode: !!options.usePlanMode,
+      model: opencodeModel,
+      resumeSessionId: opencodeSessionIdToResume ?? undefined,
+    });
+
+    // プランターンの read-only 強制（実機確認済み: --agent plan は edit のみ deny し bash は allow のまま
+    // のため、env で bash/edit/webfetch/patch を明示 deny する。opencode-args.ts 参照）
+    const opencodePermissionEnv = buildOpencodePermissionEnv(!!options.usePlanMode);
+    if (options.usePlanMode && !opencodePlanWarned) {
+      opencodePlanWarned = true;
+      const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
+      onOutput(`${tChat(lang, 'opencode.planBashDenied')}\n`, false);
+    }
+
+    console.log(`🔧 Running: ${command} ${args.join(' ')} (prompt via stdin)`);
+
+    // #344 と同じ PATH 汚染ガード: dirname が '.' のときは PATH に前置しない
+    const opencodeDir = path.dirname(command);
+    const opencodePathSep = process.platform === 'win32' ? ';' : ':';
+    const opencodeEnvPath = opencodeDir === '.'
+      ? process.env.PATH
+      : (process.env.PATH ? `${opencodeDir}${opencodePathSep}${process.env.PATH}` : opencodeDir);
+
+    proc = spawn(command, args, {
+      cwd: projectPath,
+      shell: process.platform === 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...proxyEnv,
+        PATH: opencodeEnvPath,
+        ...opencodePermissionEnv,
+        // 常駐機で opencode が自己更新（`opencode upgrade --2` 等）を勝手に始めないようにする
+        OPENCODE_DISABLE_AUTOUPDATE: '1',
+        DEVRELAY: '1',
+        DEVRELAY_SESSION_ID: sessionId,
+        DEVRELAY_PROJECT: projectPath,
+      },
+    });
+
+    proc.stdin?.write(prompt);
+    proc.stdin?.end();
   } else {
     // For other AI tools (aider), use shell (legacy behavior)
     const escapedPrompt = prompt.replace(/'/g, "'\\''");
@@ -3184,6 +3255,21 @@ async function sendPromptToAiImpl(
     }, 30_000);
   }
 
+  // opencode CLI 統合サイクル: 実機レイテンシ実測で単発ターンあたり約4.4〜5.1秒かかり、
+  // ツール呼び出しを挟むターンではさらに延びうるため codex と同じ 30 秒ハートビートを送る
+  // （サーバーの 5 分無出力タイムアウトによる誤打ち切り防止）。
+  if (aiTool === 'opencode') {
+    const opencodeStartTime = Date.now();
+    const lang: Language = options.language ?? DEFAULT_CHAT_LANGUAGE;
+    opencodeHeartbeatTimer = setInterval(() => {
+      const elapsedSec = Math.floor((Date.now() - opencodeStartTime) / 1000);
+      const elapsedLabel = elapsedSec < 60
+        ? tChat(lang, 'progress.elapsedSec', { n: elapsedSec })
+        : tChat(lang, 'progress.elapsedMin', { n: Math.floor(elapsedSec / 60) });
+      onOutput(`${tChat(lang, 'progress.opencodeRunning', { label: elapsedLabel })}\n`, false);
+    }, 30_000);
+  }
+
   let fullOutput = '';
   let lineBuffer = '';
   // stderr を収集してエラー検出に使用
@@ -3310,6 +3396,70 @@ async function sendPromptToAiImpl(
             }
             default:
               // thread.started 以外の管理イベント（turn.started 等）は無視
+              break;
+          }
+          continue;
+        }
+
+        // opencode CLI 統合サイクル（2026-12-02）: `opencode run --format json` の NDJSON（1行1イベント）を
+        // claude 形式の判定より前に専用処理する（codex と同じ構造）。パース本体は
+        // `opencode-args.ts` の `parseOpencodeEventLine()`（純粋関数）に委譲する。
+        if (aiTool === 'opencode') {
+          const parsedEvent = parseOpencodeEventLine(line);
+          // sessionID は全イベント行に載る（実機確認済み）。最初に見えた1件を採用する。
+          if ('sessionId' in parsedEvent && parsedEvent.sessionId && !opencodeExtractedSessionId) {
+            opencodeExtractedSessionId = parsedEvent.sessionId;
+            result.extractedSessionId = parsedEvent.sessionId;
+            console.log(`[opencode] 📋 Session ID: ${parsedEvent.sessionId}`);
+            if (options.persistProjectState !== false) {
+              saveOpencodeSessionId(projectPath, parsedEvent.sessionId, options.agentScopeId).catch((err) => {
+                console.error(`Failed to save opencode session ID:`, err);
+              });
+            }
+          }
+          switch (parsedEvent.kind) {
+            case 'nonJson': {
+              // 実機確認済み: --format json でもセッション未検出等は非 JSON の生テキストで来る
+              if (parsedEvent.text) {
+                fullOutput += parsedEvent.text + '\n';
+                onOutput(parsedEvent.text + '\n', false);
+              }
+              break;
+            }
+            case 'text': {
+              if (parsedEvent.text) {
+                fullOutput += parsedEvent.text;
+                onOutput(parsedEvent.text, false);
+              }
+              break;
+            }
+            case 'toolUse': {
+              // 実機確認済みの part キー名で要約（summarizeOpencodeToolUse()、10秒スロットル）
+              const summary = summarizeOpencodeToolUse(parsedEvent.part);
+              if (summary) {
+                const now = Date.now();
+                if (now - (opencodeProgressReported.get(summary) ?? 0) >= 10_000) {
+                  opencodeProgressReported.set(summary, now);
+                  onOutput(`⏳ ${summary}\n`, false);
+                }
+              }
+              break;
+            }
+            case 'stepFinish': {
+              // 実機確認済み: 1ターンで複数回出うるため加算する（上書きは過小評価になる）
+              opencodeUsageTotals = accumulateOpencodeUsage(opencodeUsageTotals, parsedEvent.tokens, parsedEvent.costUsd);
+              result.usageData = buildOpencodeUsageData(opencodeModelForUsage, opencodeUsageTotals);
+              break;
+            }
+            case 'error': {
+              opencodeErrorMessage = parsedEvent.message;
+              console.error(`[opencode] ❌ error: ${parsedEvent.message}`);
+              break;
+            }
+            case 'other':
+            case 'empty':
+            default:
+              // step_start 等の管理イベントは無視
               break;
           }
           continue;
@@ -3526,6 +3676,8 @@ async function sendPromptToAiImpl(
       if (devinExportPollTimer) { clearInterval(devinExportPollTimer); devinExportPollTimer = null; }
       // #308: Codex ハートビート停止
       if (codexHeartbeatTimer) { clearInterval(codexHeartbeatTimer); codexHeartbeatTimer = null; }
+      // opencode CLI 統合サイクル: ハートビート停止
+      if (opencodeHeartbeatTimer) { clearInterval(opencodeHeartbeatTimer); opencodeHeartbeatTimer = null; }
       // #281: ファイル変更ウォッチャ停止
       if (devinFsWatcher) { try { devinFsWatcher.close(); } catch {} devinFsWatcher = null; }
       // #281: ATIF は turn 終了時に一括書き出しされるため、削除する前に読んで実行ステップまとめを作る
@@ -3962,6 +4114,35 @@ async function sendPromptToAiImpl(
         return;
       }
 
+      // opencode CLI 統合サイクル: resume したセッションが見つからない場合（実機確認済み:
+      // --format json でも非 JSON の "Session not found" が stderr に出て exit 1）、
+      // セッション ID を破棄して新規セッションでリトライする（codex と同じ resumeFailed 汎用機構）
+      if (aiTool === 'opencode' && opencodeResumedSessionId) {
+        const opencodeFailureKind = classifyOpencodeFailure({ exitCode: code, stderr: stderrOutput });
+        if (opencodeFailureKind === 'sessionNotFound') {
+          console.log(`[opencode] ⚠️ Resumed session not found, clearing session ID and retrying fresh`);
+          result.resumeFailed = true;
+          const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
+          onOutput(`${tChat(lang, 'opencode.sessionNotFound')}\n`, false);
+          if (options.persistProjectState !== false) {
+            clearOpencodeSessionId(projectPath, options.agentScopeId).finally(() => resolve(result));
+          } else {
+            resolve(result);
+          }
+          return;
+        }
+      }
+
+      // opencode CLI 統合サイクル: type:"error" イベント（無効なモデル指定等）を受信した場合は
+      // 理由を明示して完了通知する（実機確認済み: error.data.message）
+      if (aiTool === 'opencode' && opencodeErrorMessage && !completionSent) {
+        completionSent = true;
+        const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
+        onOutput(`${tChat(lang, 'opencode.modelUnavailable', { model: opencodeModelForUsage, message: opencodeErrorMessage })}\n`, true, result.usageData, result.extractedSessionId);
+        resolve(result);
+        return;
+      }
+
       // #308: Codex: turn.failed イベントを受信した場合は理由を明示して完了通知
       if (aiTool === 'codex' && codexTurnFailed && !completionSent) {
         completionSent = true;
@@ -4148,6 +4329,8 @@ async function sendPromptToAiImpl(
       if (devinExportPollTimer) { clearInterval(devinExportPollTimer); devinExportPollTimer = null; }
       // #308: Codex ハートビート停止
       if (codexHeartbeatTimer) { clearInterval(codexHeartbeatTimer); codexHeartbeatTimer = null; }
+      // opencode CLI 統合サイクル: ハートビート停止
+      if (opencodeHeartbeatTimer) { clearInterval(opencodeHeartbeatTimer); opencodeHeartbeatTimer = null; }
       // #281: ファイル変更ウォッチャ停止
       if (devinFsWatcher) { try { devinFsWatcher.close(); } catch {} devinFsWatcher = null; }
       if (devinExportPath) { try { fs.unlinkSync(devinExportPath); } catch {} }
@@ -4251,6 +4434,8 @@ function getAiCommand(aiTool: AiTool, config: AgentConfig): string | undefined {
       return config.aiTools.aider?.command || 'aider';
     case 'devin':
       return config.aiTools.devin?.command || 'devin';
+    case 'opencode':
+      return config.aiTools.opencode?.command || 'opencode';
     default:
       return undefined;
   }

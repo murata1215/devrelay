@@ -18,12 +18,13 @@ import {
 
 // --- isOrgAiDefaultKey ---
 
-test('isOrgAiDefaultKey: 8キーすべてを true と判定する', () => {
+test('isOrgAiDefaultKey: 10キーすべてを true と判定する（opencode CLI 統合サイクルで8→10キーに拡張）', () => {
   const keys = [
     'claude_model_plan', 'claude_model_exec',
     'codex_model_plan', 'codex_model_exec',
     'gemini_model_plan', 'gemini_model_exec',
     'devin_model_plan', 'devin_model_exec',
+    'opencode_model_plan', 'opencode_model_exec',
   ];
   for (const key of keys) {
     assert.equal(isOrgAiDefaultKey(key), true, `${key} は true であるべき`);
@@ -57,9 +58,14 @@ test('isOrgAiProviderKey: 似ているが一致しないキーは false', () => 
   assert.equal(isOrgAiProviderKey('claude_model_plan'), false);
 });
 
-test('isOrgAiDefaultKey: モデルキー8種・プロバイダーキー7種の既存判定は変わらない', () => {
+test('isOrgAiDefaultKey: モデルキー10種・プロバイダーキー7種の既存判定は変わらない', () => {
   assert.equal(isOrgAiDefaultKey('claude_model_plan'), true);
+  assert.equal(isOrgAiDefaultKey('opencode_model_plan'), true);
   assert.equal(isOrgAiDefaultKey('language'), false);
+});
+
+test('isValidOrgAiDefaultValue: opencode の provider/model 形式（/ を含む）は許可される', () => {
+  assert.equal(isValidOrgAiDefaultValue('opencode_model_plan', 'opencode-go/glm-5.3-flash'), true);
 });
 
 // --- isValidOrgAiDefaultValue ---

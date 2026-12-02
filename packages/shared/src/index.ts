@@ -127,3 +127,19 @@ export {
   type ReconnectDelayInput,
   computeReconnectDelay,
 } from './reconnect.js';
+// opencode CLI 統合サイクル（2026-12-02）: `opencode run --format json` の argv/env 決定・
+// NDJSON パース・usage 加算の純関数（同じ理由で明示的 named export）
+export {
+  type OpencodeTokens,
+  type OpencodeParsedEvent,
+  parseOpencodeEventLine,
+  summarizeOpencodeToolUse,
+  type OpencodeUsageTotals,
+  OPENCODE_USAGE_ZERO,
+  accumulateOpencodeUsage,
+  buildOpencodeUsageData,
+  buildOpencodeArgs,
+  buildOpencodePermissionEnv,
+  type OpencodeFailureKind,
+  classifyOpencodeFailure,
+} from './opencode-args.js';

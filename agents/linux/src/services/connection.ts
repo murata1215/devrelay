@@ -54,7 +54,7 @@ import { GIT_NONINTERACTIVE_ENV, classifyGitRemoteFailure, buildRepoAuthFailureM
 import { composeRawPrompt, resolveRawCompletionResult } from './raw-completion-mode.js';
 import { ensureRawCwd } from './raw-cwd.js';
 import { runRawCodex } from './raw-codex-runner.js';
-import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId, loadSessionMeta } from './session-store.js';
+import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId, clearOpencodeSessionId, loadSessionMeta } from './session-store.js';
 import { savePlanFile, loadLatestPlanFile } from './plan-file-store.js';
 import { decideResume } from './resume-priority.js';
 import { buildDevinPlanPreamble } from './devin-plan-prompt.js';
@@ -1319,6 +1319,7 @@ export async function handleConversationClear(payload: { sessionId: string; proj
     await clearDevinAtifStepOffset(projectPath, agentScopeId); // #365: ATIF累計ステップ数オフセットも三つ目の要素として同時にクリアする
     await clearDevinPermissionMode(projectPath, agentScopeId); // #368 Phase2a: パーミッションモード記録も四つ目の要素として同時にクリアする
     await clearCodexSessionId(projectPath, agentScopeId); // #308
+    await clearOpencodeSessionId(projectPath, agentScopeId); // opencode CLI 統合サイクル（2026-12-02）
 
     // 4. メモリ内の履歴とセッション ID もクリア
     const sessionInfo = sessionInfoMap.get(sessionId);
@@ -2568,6 +2569,7 @@ function getAvailableAiTools(config: AgentConfig): AiTool[] {
   if (config.aiTools.codex) tools.push('codex');
   if (config.aiTools.aider) tools.push('aider');
   if (config.aiTools.devin) tools.push('devin');
+  if (config.aiTools.opencode) tools.push('opencode');
   const isPresent = (t: AiTool) => isAiToolPresent(t, config.aiTools[t]?.command);
   // 2026-10-27: fail-open 検知。isAiToolPresent は 10 分キャッシュされるため、ここでの
   // 再チェック（tools.some）はコスト上問題ない。

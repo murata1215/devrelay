@@ -41,7 +41,7 @@ import { decideResume } from './resume-priority.js';
 // （サーバーが statePolicy を送らない限り isEphemeral の二値判定と完全に同じ結果になる）
 import { isEphemeralSession, resolveSessionStatePolicy, isAiToolReadOnlyEnforceable } from './session-scope.js';
 import { stripProgressMarkers } from './history-compaction.js';
-import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId } from './session-store.js';
+import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId, clearOpencodeSessionId } from './session-store.js';
 import { buildDevinPlanPreamble } from './devin-plan-prompt.js';
 import { isGitRepo, captureBaseline, restoreToBaseline, type PorcelainEntry } from './git-guard.js';
 import { loadLastAiTool, saveLastAiTool } from './agent-state.js';
@@ -685,6 +685,7 @@ export async function handleConversationClear(payload: { sessionId: string; proj
     await clearDevinAtifStepOffset(projectPath, agentScopeId);
     await clearDevinPermissionMode(projectPath, agentScopeId);
     await clearCodexSessionId(projectPath, agentScopeId);
+    await clearOpencodeSessionId(projectPath, agentScopeId); // opencode CLI 統合サイクル（2026-12-02）
 
     // 4. メモリ内の履歴とセッション ID もクリア
     const sessionInfo = sessionInfoMap.get(sessionId);
@@ -1462,6 +1463,7 @@ function getAvailableAiTools(config: AgentConfig): AiTool[] {
   if (config.aiTools.codex) tools.push('codex');
   if (config.aiTools.aider) tools.push('aider');
   if (config.aiTools.devin) tools.push('devin');
+  if (config.aiTools.opencode) tools.push('opencode');
   return tools;
 }
 
