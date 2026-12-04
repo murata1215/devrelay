@@ -1,15 +1,24 @@
 import type { FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import type { FileAttachment, WebClientMessage, ServerToWebMessage } from '@devrelay/shared';
-import { redactChatInput } from '@devrelay/shared';
+import { redactChatInput, tChat, DEFAULT_CHAT_LANGUAGE } from '@devrelay/shared';
 import { parseCommandWithNLP } from '../services/command-parser.js';
-import { executeCommand, getUserContext, handleProjectConnect } from '../services/command-handler.js';
+import { executeCommand, getUserContext, handleProjectConnect, switchChatToThread } from '../services/command-handler.js';
 import { getActiveProgressForChatId, getSessionParticipants, removeWebParticipantFromAllSessions } from '../services/session-manager.js';
 import { handleToolApprovalUserResponse, getPendingToolApprovalsForSession, isAgentConnected } from '../services/agent-manager.js';
 import { handleVoiceAssist } from '../services/voice-assist.js';
 import { buildSessionInfoPayload } from '../services/thread-routing.js';
 import { decideSessionInfoPush } from '../services/thread-reestablish.js';
 import { parseClientChatIdUserId } from '../services/org-isolation-guard.js';
+import {
+  planWebCommandTarget,
+  decideValidatedTarget,
+  shouldApplyProjectHint,
+  decideConnectExplicit,
+  rejectionMessageKey,
+  isWebCommandTargetEnabled,
+  isSessionInfoSelfOnlyEnabled,
+} from '../services/thread-target-guard.js';
 import {
   isWebCommandPersistEnabled,
   shouldPersistWebCommandTurn,
@@ -67,9 +76,14 @@ async function emitSessionInfoIfChanged(userId: string, chatId: string, beforeSe
     agentScopeId: sessionForInfo.agentScopeId,
   });
 
-  // 送信元タブ自身に加え、同一セッションの他 web 参加者（別ブラウザタブ）にも再送する。
-  const participants = getSessionParticipants(afterSessionId);
-  const targetChatIds = new Set<string>([chatId, ...participants.filter(p => p.platform === 'web').map(p => p.chatId)]);
+  // スレッド宛先バグ根治サイクル（2026-11-30）: 既定では送信元タブ自身にのみ再送する。
+  // 他ブラウザタブへの無条件ファンアウトは「別スレッドを見ている他タブを、頼んでもいないのに
+  // 動かす」経路になっており、窓とハイライトの食い違いの供給源の一つだった
+  // （cycle6 事象2 の本来の対象は送信元タブの tab.sessionId 取りこぼし対策のため、
+  // 他タブへの波及は副作用でしかない）。キルスイッチ OFF で従来どおり全 web 参加者へファンアウトする。
+  const targetChatIds = isSessionInfoSelfOnlyEnabled(process.env.DEVRELAY_SESSION_INFO_SELF_ONLY)
+    ? new Set<string>([chatId])
+    : new Set<string>([chatId, ...getSessionParticipants(afterSessionId).filter(p => p.platform === 'web').map(p => p.chatId)]);
   for (const targetChatId of targetChatIds) {
     pushSessionInfoToChat(targetChatId, payload);
   }
@@ -202,17 +216,103 @@ export async function setupWebClientWebSocket(
           // 記録しておき、処理後に emitSessionInfoIfChanged() で変化を検知する。
           const beforeSessionId = context.currentSessionId ?? null;
 
+          // スレッド宛先バグ根治サイクル（2026-11-30）: クライアントが「いま見ているスレッド」を
+          // payload.sessionId で宣言した場合、それを検証してから以降の処理を行う
+          // （誤配送より送信拒否を優先。doc/devlog/2026-11-30_thread_target.md 参照）。
+          // 未指定（旧クライアント）・キルスイッチ OFF なら DB アクセス無しで use-context のまま
+          // 現行の ChannelSession 経由決定に完全に委譲する（後方互換）。
+          const threadTargetEnabled = isWebCommandTargetEnabled(process.env.DEVRELAY_WEB_COMMAND_TARGET);
+          const targetPlan = planWebCommandTarget({
+            enabled: threadTargetEnabled,
+            requestedSessionId: msg.payload.sessionId,
+            contextSessionId: context.currentSessionId ?? null,
+          });
+          let targetFinalAction: typeof targetPlan.action | 'switch' | 'reject' = targetPlan.action;
+
+          if (targetPlan.action === 'validate') {
+            const targetSession = await prisma.session.findUnique({
+              where: { id: targetPlan.sessionId },
+              select: { id: true, userId: true, projectId: true, machineId: true, status: true },
+            });
+            const validated = decideValidatedTarget({
+              requestedSessionId: targetPlan.sessionId,
+              session: targetSession,
+              requestUserId: userId,
+              hintProjectId: msg.payload.projectId ?? null,
+            });
+            targetFinalAction = validated.action;
+            if (validated.action === 'reject') {
+              const lang = context.language ?? DEFAULT_CHAT_LANGUAGE;
+              sendJson(ws, {
+                type: 'web:error',
+                payload: {
+                  error: tChat(lang, rejectionMessageKey(validated.reason)),
+                  projectId: msg.payload.projectId,
+                  sessionId: targetPlan.sessionId,
+                },
+              });
+              break;
+            }
+            // switch: context は switchChatToThread() 内部で同一オブジェクト参照のまま
+            // 更新される（getUserContext/updateUserContext がメモリ Map 上の同一オブジェクトを
+            // Object.assign で書き換えるため、以降 context.currentSessionId は検証済みの値になる）。
+            await switchChatToThread({ userId, platform: 'web', chatId, sessionId: validated.sessionId });
+          }
+
           // projectId ヒント: クライアントが送信した projectId とコンテキストが一致しない場合、自動切り替え
-          // タブ切替直後のレースコンディションを防止（//connect が先に到着しない場合に対応）
+          // タブ切替直後のレースコンディションを防止（//connect が先に到着しない場合に対応）。
+          // 宛先スレッドが既に確定/拒否されている場合（上記で switch/reject）は撃たない
+          // （無言で別スレッドへ上書きし直す事故を防ぐ。shouldApplyProjectHint 参照）。
           const hintProjectId = msg.payload.projectId;
-          if (hintProjectId && hintProjectId !== context.lastProjectId) {
+          if (hintProjectId && hintProjectId !== context.lastProjectId && shouldApplyProjectHint(targetFinalAction)) {
             await handleProjectConnect(hintProjectId, context);
           }
 
           // サイドバーからの直接接続コマンド: //connect <projectId>
           if (text?.startsWith('//connect ')) {
             const projectId = text.slice('//connect '.length).trim();
-            const response = await handleProjectConnect(projectId, context);
+
+            // スレッド宛先バグ根治サイクル（2026-11-30）: `//connect` が選択中スレッドを
+            // 無言で「最新 active」へフォールバックしてしまう既存バグの対策。
+            // payload.sessionId が同送されていれば接続先プロジェクトに対して検証し、
+            // 検証OKなら handleProjectConnect の第3引数（explicitSessionId、既存の受け口）へ渡す。
+            // 検証NGなら接続自体を行わない（未指定なら従来どおり null＝現行の
+            // resolvePreferredThreadId(context.currentSessionId) 経路に委譲、完全後方互換）。
+            let explicitSessionId: string | null = null;
+            const connectRequestedSessionId = msg.payload.sessionId;
+            if (threadTargetEnabled && connectRequestedSessionId) {
+              const connectProject = await prisma.project.findUnique({
+                where: { id: projectId },
+                select: { machineId: true },
+              });
+              const connectSession = await prisma.session.findUnique({
+                where: { id: connectRequestedSessionId },
+                select: { id: true, userId: true, projectId: true, machineId: true, status: true },
+              });
+              const connectDecision = decideConnectExplicit({
+                enabled: true,
+                requestedSessionId: connectRequestedSessionId,
+                session: connectSession,
+                requestUserId: userId,
+                projectId,
+                projectMachineId: connectProject?.machineId ?? '',
+              });
+              if (connectDecision.action === 'reject') {
+                const lang = context.language ?? DEFAULT_CHAT_LANGUAGE;
+                sendJson(ws, {
+                  type: 'web:error',
+                  payload: {
+                    error: tChat(lang, rejectionMessageKey(connectDecision.reason)),
+                    projectId,
+                    sessionId: connectRequestedSessionId,
+                  },
+                });
+                break;
+              }
+              explicitSessionId = connectDecision.explicitSessionId;
+            }
+
+            const response = await handleProjectConnect(projectId, context, explicitSessionId);
             if (response) {
               // projectId を含めて送信（クライアントで正しいタブにルーティング）
               sendJson(ws, { type: 'web:response', payload: { message: response, projectId } });

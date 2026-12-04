@@ -6,6 +6,15 @@
 
 ## 実装済み機能
 
+### Pulse覗き見タブバー広がりバグ根治 (2026-12-02)
+
+- 既存バグ根治: 右レール「会話履歴」（Pulse）から別グループのプロジェクトを1件クリックして覗いただけで、チャットタブバーの絞り込み（右レール Servers で選んだタブグループ）が解除され、タブバーが2行表示から4行表示に広がる
+- 原因: `followActiveServerForProject()`（#371由来、消えるタブがアクティブになる事故を防ぐための正当な対策）が、Pulse の行クリック（`handleSelectPreviewProject` 経由）でも常に呼ばれ、どのグループにも属さないプロジェクトを覗くと絞り込みが `null`（＝「すべて」）へ黙って落とされ、`tab_order` に溜まっていた全タブが一斉に表示されてしまっていた
+- `apps/web/src/lib/server-filter-rules.ts`（新規、外部import ゼロの純関数）を新設し、「Pulseの覗き見（`SelectIntent:'preview'`）」と「実際に使い始める操作（`'explicit'`）」を区別。`decideServerFollow()` は preview では常に `keep`（絞り込みに触れない）、`selectVisibleTabs()` は絞り込み中でも現在のプレビュータブ（最大1枚）だけは例外的に表示する
+- キルスイッチ: `localStorage.setItem('devrelay-server-filter-keep', '0')`（WebUI側のみ、既定有効）
+- DB変更なし、Agent側変更なし（`u` 不要）。テスト: 新規 `server-filter-rules.test.mjs`・`server-filter-source-guards.test.mjs`、既存 `lite-shell-rules.test.mjs`・`tab-preview-rules.test.mjs` に追記。`pnpm build` green
+- 詳細 `doc/devlog/2026-12-02_pulse_server_filter.md`
+
 ### opencode モデルカタログ拡張サイクル (2026-12-03)
 
 - ユーザーから「DeepSeek が無い」と指摘を受け、opencode CLI のモデルカタログを6件→14件に拡張。opencode メンバーに保存済み調査ファイル（`opencode-models-*-verbose.json`、39モデル分）の参照を依頼し、候補11件を選定後、実機疎通確認（`opencode run ... -m <id> --format json`）を全件実行してから採用
@@ -26,6 +35,35 @@
 - DB 変更なし（`Project.defaultAi`/`Session.aiTool` は String 型、enum はスキーマに0個）
 - テスト: `packages/shared` に `opencode-args.test.mjs`（新規22件）+ `model-catalog.test.mjs`/`command-classify.test.mjs` 追加、`apps/server` に `command-parser-ai-tools.test.mjs`（新規）+ `ask-guard.test.mjs`/`submission-guard.test.mjs`/`org-ai-defaults.test.mjs` 更新、`agents/{linux,macos,windows}` の `session-state-policy.test.mjs` に opencode 強制可能ケース追加。`pnpm -r build` green、全パッケージテスト green（既知の無関係な flaky: `session-store-scope.test.mjs` 等の Node test runner IPC シリアライズ起因、単体実行で再現せず）
 - 詳細 `doc/devlog/2026-12-02_231601.md`
+
+### スレッド宛先バグ根治サイクル (2026-11-30)
+
+- 既存バグ根治: 左のスレッド一覧のハイライトと、チャット窓に表示されている会話と、実際に AI が応答するスレッドの 3 つが食い違う（ユーザーが見ていないスレッドへ AI プロンプトが送られる）既存バグの根治。詳細 `doc/devlog/2026-11-30_thread_target.md`
+- 原因は3つ: ①`web:command` の payload に宛先 sessionId が無く、サーバーは `ChannelSession.currentSessionId`（ブラウザタブ単位で1本のみ）だけで宛先を決めていた ②`//connect`（プロジェクトタブ切替）が選択中スレッドを無言で「最新 active」へフォールバックしていた ③`handleSessionInfo` が履歴既ロード時に本文を読み直さず、窓とハイライトが食い違ったまま放置されていた
+- 設計方針を「クライアントが見ているスレッドが宛先の正。ずれたら誤配送せず送信を拒否する」に変更。`apps/server/src/services/thread-target-guard.ts`（新規）で宛先スレッドの検証（存在→所有→一時セッション→プロジェクト一致→マシン一致、`not-found`/`not-owner` は同一文言で既存404規約を踏襲、`ended` は拒否せず復活）を純関数化し、`web.ts` の `web:command`/`//connect` 処理順を「宛先検証 → hint フォールバック」に変更
+- WebUI 側に3つの新規純関数モジュール: `project-connect-rules.ts`（プロジェクトタブ切替を `//connect` から `POST /api/sessions/:id/switch` へ寄せる）・`send-target-rules.ts`（送信時、ハイライトと窓の中身が食い違えば送信を拒否）・`session-info-rules.ts`（`web:session_info` 受信時、サーバー主導の不意の変更を検知したら本文を再読込）
+- `lite-shell-rules.ts` の `decideThreadRowAction` に `displayedSessionId`（optional）を追加し、ハイライトは一致済みだが窓の中身が食い違う行を再クリックしたときの再同期を可能にした（`/lite` は未指定のため無影響）
+- キルスイッチ: `DEVRELAY_WEB_COMMAND_TARGET`/`DEVRELAY_SESSION_INFO_SELF_ONLY`（サーバー、既定ON）+ `devrelay-thread-target`（WebUI、localStorage、既定ON）
+- DB 変更なし、Agent 側変更なし（`u` 不要）。テスト: 新規 `thread-target-guard.test.mjs`・`thread-target-wiring.test.mjs`（server）、`project-connect-rules.test.mjs`・`send-target-rules.test.mjs`・`session-info-rules.test.mjs`（web）。`pnpm -r build` green、`apps/server` 2437件・`apps/web` 1214件・`agents/linux` 1873件 green。実機未確認
+
+### 入力下書き（テキスト＋添付）のスレッド単位化 (2026-11-30)
+
+- 既存バグ根治: チャット入力欄に貼り付けた画像（添付）と打ちかけのテキストが、スレッドを切り替えても消えずについてきた。原因は入力テキストがタブ（projectId）単位、添付ファイルが ChatPage 全体の**グローバル state** `pendingFiles` に置かれており、どちらもスレッド単位ではなかったこと
+- `Tab.pendingFiles`（必須フィールド化）+ `Tab.composerDrafts`（退避中の他スレッド分）+ `Tab.draftSessionId` を新設し、純関数 `apps/web/src/lib/composer-draft-rules.ts`（`parkAndRestoreDraft()` 等）でスレッド切替時に退避・復元する
+- `sessionId` はサーバー主導（REST 応答より先に届く WS push・他ブラウザからの切替のファンアウト）で下書きと無関係に書き換わることがあるため、退避・復元のキーには別持ちの `draftSessionId` を使う設計（`rules/project.md` 参照）。`handleSessionInfo` は下書きを一切動かさない
+- 添付の上限超過（既定10枚・20MiB/下書き、退避分は5件・8MiB/タブ）は無音で捨てず1行案内。`tab-preview-rules.ts` の `canReplacePreview()` にも添付条件を追加（画像だけ貼ったプレビュータブが誤って差し替えられるリグレッションを防止）
+- Lite 画面（`/lite`）は対象外（添付機能が無くテキストのみの同症状。別サイクル）
+- テスト: 新規 `composer-draft-rules.test.mjs`・`composer-draft-source-guards.test.mjs`、既存 `tab-preview-rules.test.mjs` に追記。`pnpm build` green、`pnpm test`（apps/web）1163 件 green
+
+### 要約スイッチサイクル: 本文要約をプロジェクト単位で ON/OFF (2026-11-28)
+
+- AI 回答契約サイクル（2026-11-27、#391）で「本文は要約、詳細ページに元文全文」という挙動を全プロジェクト一律で有効にしていたが、ユーザー指示により要約スイッチ ON のときだけ要約するように変更。チャット画面ヘッダーの「自動承認/Ask無効/端末/Sandbox」の並びに「要約」トグルを追加し、プロジェクト単位で ON/OFF できるようにした。既定は OFF（既存の全プロジェクトは要約されない状態から始まる）
+- DB: `Project.replySummaryEnabled`（既定false）を追加（`db/changes/0040_project_reply_summary_enabled.sql`、`sandboxEnabled`/`terminalMode` と同形）
+- サーバー: 純関数 `decideReplySummaryGate({ envEnabled, projectEnabled })`（`reply-summary-rules.ts`）を新設し、`DEVRELAY_REPLY_SUMMARY`（組織全体のキルスイッチ）と `Project.replySummaryEnabled`（プロジェクト単位）の AND でのみ要約してよいと判定する。`response-split.ts`（ライブ配信時のゲート）・`reply-summary.ts`（AI呼び出し直前の最後の砦）・`agent-manager.ts`（AI回答契約の前置文を送る条件）の3箇所でゲート
+- API: `GET/PUT /api/projects/:id/reply-summary`（`terminal-mode`/`sandbox` と同形）。`GET` は `keyConfigured`（本人の要約用AI鍵の有無）も返す
+- WebUI: `reply-summary-toggle-rules.ts` 新設（`decideReplySummaryToggle()`、鍵未設定なら案内を優先）。ChatPage.tsx に5つ目のトグル（Sandboxの直後。Agentのcapability申告は不要なため常に押せる）
+- DB変更あり（人間が`psql`で適用、`DbChange`台帳・`information_schema.columns`で検証）。テスト: `reply-summary-rules.test.mjs`（4件）・`response-split-service-wiring.test.mjs`（1件）・`reply-summary-gate-wiring.test.mjs`（3件）・`reply-summary-toggle-rules.test.mjs`（4件）新規。`pnpm build` green
+- 詳細 `doc/devlog/2026-11-28_reply_summary_toggle.md`
 
 ### 修正: ユーザー名が日本語の Windows で Agent が起動しない (2026-11-25)
 

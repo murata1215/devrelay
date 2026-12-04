@@ -51,7 +51,12 @@ async function request<T>(
       window.location.href = withBase('/login');
       throw new Error('Session expired');
     }
-    throw new Error(error.error || `HTTP ${response.status}`);
+    // スレッド宛先バグ根治サイクル（2026-11-30）: HTTP ステータスを `.status` に乗せる（純加算。
+    // 既存の catch ブロックは `.message` しか読んでいないため無影響）。
+    // `project-connect-rules.ts` の `planAfterSwitchFailure()` が 404 とそれ以外を区別するのに使う。
+    const err = new Error(error.error || `HTTP ${response.status}`) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
 
   return response.json();

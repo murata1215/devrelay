@@ -77,7 +77,10 @@ type ServerToWebMessage =
   | { type: 'web:tool:approval'; payload: ToolApprovalPrompt }
   | { type: 'web:tool:approval:resolved'; payload: ToolApprovalResolved }
   | { type: 'web:tool:approval:auto'; payload: ToolApprovalAuto }
-  | { type: 'web:error'; payload: { error: string } }
+  // スレッド宛先バグ根治サイクル（2026-11-30）: projectId/sessionId は任意。宛先スレッド検証の
+  // 拒否（存在しない/他人のもの等）を、発生源の正しいタブに表示するために使う。省略時は
+  // 従来どおりアクティブタブに表示する（fail-open、onMessage の projectId/sessionId 省略と同じ扱い）。
+  | { type: 'web:error'; payload: { error: string; projectId?: string; sessionId?: string } }
   | { type: 'web:pong' }
   // 高辻ナレッジ サイクル4: ナレッジ回答（RAG）のストリーミング配信。既存 9 種は無変更（純加算）。
   | { type: 'knowledge:answer:delta'; payload: { answerId: string; text: string } }
@@ -138,7 +141,7 @@ interface UseWebSocketReturn {
   /** L4: 送信できたかどうかを呼び出し側が判定できるよう `boolean` を返す（純加算。既存呼び出し元
    * `ChatPage.tsx` は戻り値を無視しているため無変更のまま動く）。`false` は WS 未接続で
    * フレームが送信されなかったことを表す（Lite の楽観的表示のロールバックに使う）。 */
-  sendCommand: (text: string, files?: Array<{ filename: string; content: string; mimeType: string; size?: number }>, projectId?: string) => boolean;
+  sendCommand: (text: string, files?: Array<{ filename: string; content: string; mimeType: string; size?: number }>, projectId?: string, sessionId?: string) => boolean;
   /** ツール承認応答を送信（ユーザーが許可/拒否を選択） */
   sendToolApprovalResponse: (requestId: string, behavior: 'allow' | 'deny', approveAll?: boolean, alwaysAllow?: boolean, answers?: Record<string, string>) => void;
   /** クロスユーザー Team Phase C: 購読/借用プロジェクトへの質問専用フレーム（`web:cross:ask`）。
@@ -264,7 +267,11 @@ export function useWebSocket(callbacks?: WebSocketCallbacks, options?: UseWebSoc
               cb?.onToolApprovalAuto?.(msg.payload);
               break;
             case 'web:error':
-              cb?.onMessage?.({ role: 'system', content: `❌ ${msg.payload.error}` });
+              // sessionId はあえて渡さない: payload.sessionId は「拒否された（採用されなかった）
+              // 宛先」であり、タブが現在表示している sessionId とは一致しないのが通常
+              // （一致したら拒否される理由が無い）。渡すと shouldRouteToTab の sessionId
+              // 不一致判定でこのエラー自体が drop されてしまう。projectId だけで届ける（fail-open）。
+              cb?.onMessage?.({ role: 'system', content: `❌ ${msg.payload.error}` }, msg.payload.projectId);
               break;
             case 'web:pong':
               break;
@@ -338,12 +345,14 @@ export function useWebSocket(callbacks?: WebSocketCallbacks, options?: UseWebSoc
     };
   }, [connect]);
 
-  const sendCommand = useCallback((text: string, files?: Array<{ filename: string; content: string; mimeType: string; size?: number }>, projectId?: string) => {
+  const sendCommand = useCallback((text: string, files?: Array<{ filename: string; content: string; mimeType: string; size?: number }>, projectId?: string, sessionId?: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
 
+    // スレッド宛先バグ根治サイクル（2026-11-30）: sessionId は任意。省略時はペイロードに
+    // キー自体を含めない（旧サーバー・従来挙動とバイト単位で同一のまま）。
     wsRef.current.send(JSON.stringify({
       type: 'web:command',
-      payload: { text, files, ...(projectId ? { projectId } : {}) },
+      payload: { text, files, ...(projectId ? { projectId } : {}), ...(sessionId ? { sessionId } : {}) },
     }));
     return true;
   }, []);

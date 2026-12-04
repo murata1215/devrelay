@@ -180,6 +180,10 @@ export const messages = {
   'chat.showAgents': { en: 'Use `m` to show the agent list and get started', ja: '`m` でエージェント一覧を表示して開始できます' },
   'chat.keyboardHint': { en: 'Shift+Enter for a new line, Enter to send, Ctrl+V to paste an image', ja: 'Shift+Enter で改行、Enter で送信、Ctrl+V で画像貼り付け' },
   'chat.sendMessage': { en: 'Enter a message and send it', ja: 'メッセージを入力して送信してください' },
+  // スレッド宛先バグ根治サイクル（2026-11-30）: 左のハイライトと窓の中身が食い違っている間だけ出る
+  // 送信拒否の案内（send-target-rules.ts `decideSendTarget` の blocked）。入力は消さない。
+  'chat.sendBlockedDesync': { en: 'This thread’s view is out of sync. Please try sending again.', ja: 'このスレッドの表示が同期中です。もう一度送信してください。' },
+  'chat.sendBlockedLoading': { en: 'The thread is still loading. Please try again shortly.', ja: 'スレッドの読み込み中です。少し待ってから送信してください。' },
   'chat.send': { en: 'Send', ja: '送信' },
   'chat.autoApprove': { en: 'Auto-approve', ja: '自動承認' },
   'chat.disableAsk': { en: 'Disable Ask', ja: 'Ask無効' },
@@ -190,6 +194,11 @@ export const messages = {
   'chat.sandboxOff': { en: 'Sandbox: OFF', ja: 'Sandbox: OFF' },
   'chat.sandboxOffline': { en: 'Sandbox: the agent is offline', ja: 'Sandbox: この Agent はオフラインです' },
   'chat.sandboxUnsupported': { en: 'Sandbox: this agent does not support it', ja: 'Sandbox: この Agent は対応していません' },
+  // 要約スイッチサイクル（2026-11-28）: 要約スイッチ（Project 単位）
+  'chat.replySummary': { en: 'Summary', ja: '要約' },
+  'chat.replySummaryOn': { en: 'Summary: ON (replies are summarized, full text in a detail link)', ja: '要約: ON（本文は要約、詳細リンクに全文）' },
+  'chat.replySummaryOff': { en: 'Summary: OFF (replies are shown in full)', ja: '要約: OFF（回答をそのまま表示）' },
+  'chat.replySummaryNoKey': { en: 'Summary: no AI provider key configured for it (Settings → AI Provider Settings → "Reply Summary")', ja: '要約: 要約用の AI プロバイダーが未設定です（設定画面「AI Provider Settings」の「返事の要約」で設定してください）' },
   'thread.panelTitle': { en: 'Threads', ja: 'スレッド' },
   'thread.new': { en: '+ New', ja: '＋ 新規' },
   'thread.creating': { en: 'Creating...', ja: '作成中...' },

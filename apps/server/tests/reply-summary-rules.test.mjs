@@ -12,6 +12,7 @@ import {
   buildReplySummaryUserPrompt,
   REPLY_SUMMARY_SYSTEM_PROMPT,
   DEFAULT_SUMMARY_MIN_CHARS,
+  decideReplySummaryGate,
 } from '../dist/services/reply-summary-rules.js';
 
 test('isReplySummaryEnabled: 既定（未設定）は true', () => {
@@ -80,4 +81,18 @@ test('REPLY_SUMMARY_SYSTEM_PROMPT: 人間が実行する手順を省略しない
 });
 test('REPLY_SUMMARY_SYSTEM_PROMPT: 表は使わない旨が書かれている（Discord/Telegram で崩れるため）', () => {
   assert.ok(REPLY_SUMMARY_SYSTEM_PROMPT.includes('表は使わない'));
+});
+
+// 要約スイッチサイクル（2026-11-28）: decideReplySummaryGate() は env と Project 設定の AND
+test('decideReplySummaryGate: 両方 true のときだけ true', () => {
+  assert.equal(decideReplySummaryGate({ envEnabled: true, projectEnabled: true }), true);
+});
+test('decideReplySummaryGate: env が OFF なら Project が ON でも false（既存キルスイッチが優先）', () => {
+  assert.equal(decideReplySummaryGate({ envEnabled: false, projectEnabled: true }), false);
+});
+test('decideReplySummaryGate: Project が OFF（既定）なら env が ON でも false', () => {
+  assert.equal(decideReplySummaryGate({ envEnabled: true, projectEnabled: false }), false);
+});
+test('decideReplySummaryGate: 両方 false は false', () => {
+  assert.equal(decideReplySummaryGate({ envEnabled: false, projectEnabled: false }), false);
 });

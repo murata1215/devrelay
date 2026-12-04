@@ -11,7 +11,7 @@ import { broadcastRestartingNotice, resolveRestartNoticeWaitMs } from '../servic
 import { isRestartGateEnabled } from '../services/restart-gate-rules.js';
 import { isUpdateBusyGuardEnabled, decideManualUpdate, buildBusyHoldApiMessage, formatBusyReason } from '../services/update-busy-rules.js';
 import { validateCapabilityConfigInput } from '../services/capability-config-rules.js';
-import { encrypt, decrypt, getUserSetting, SettingKeys } from '../services/user-settings.js';
+import { encrypt, decrypt, getUserSetting, SettingKeys, getApiKeyForReplySummary } from '../services/user-settings.js';
 import { createSession, resolveScopeOptionsForSession, getProgressTrackerAgeMs, listProgressTrackers } from '../services/session-manager.js';
 import { switchChatToThread } from '../services/command-handler.js';
 import { evaluateProjectOwnership, evaluateSessionOwnership, evaluateThreadCreate, evaluateThreadSwitch } from '../services/thread-api-guard.js';
@@ -839,6 +839,52 @@ export async function apiRoutes(app: FastifyInstance) {
     });
 
     return { success: true, sandboxEnabled };
+  });
+
+  // ========================================
+  // 要約スイッチ（replySummaryEnabled）の取得・更新（要約スイッチサイクル、2026-11-28）
+  // Project 単位の設定。terminal-mode/sandbox と同形。既定 false（プロジェクトごとに ON にする）。
+  // OFF のときは AI 回答契約の前置・本文要約・詳細リンク発行のいずれも行わない
+  // （services/response-split.ts・services/agent-manager.ts 側のゲート参照）。
+  // ========================================
+  app.get('/api/projects/:projectId/reply-summary', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { replySummaryEnabled: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    // 鍵未設定のまま ON にしても何も起きないことがあるため、案内用に申告だけ返す（鍵の中身は返さない）。
+    const key = await getApiKeyForReplySummary(userId).catch(() => null);
+
+    return { replySummaryEnabled: project.replySummaryEnabled, keyConfigured: !!key };
+  });
+
+  app.put('/api/projects/:projectId/reply-summary', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const { replySummaryEnabled } = (request.body || {}) as { replySummaryEnabled?: boolean };
+
+    if (typeof replySummaryEnabled !== 'boolean') {
+      return reply.status(400).send({ error: 'replySummaryEnabled must be a boolean' });
+    }
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { id: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    await prisma.project.update({
+      where: { id: projectId },
+      data: { replySummaryEnabled },
+    });
+
+    return { success: true, replySummaryEnabled };
   });
 
   // ========================================

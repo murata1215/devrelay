@@ -1615,6 +1615,7 @@ export async function sendPromptToAgent(
   // これが無いと model 解決がツール判定できず常に claude 用キーを読んでしまう（#306 時点の潜在バグ）。
   let terminalMode = false;
   let sandboxEnabled = false;
+  let replySummaryEnabled = false;
   let resolvedAiTool: AiTool = aiTool ?? 'claude';
   let sessionAiToolForFallback: AiTool | undefined;
   let projectDefaultAiForFallback: AiTool | undefined;
@@ -1622,10 +1623,12 @@ export async function sendPromptToAgent(
   try {
     const session = await prisma.session.findUnique({
       where: { id: sessionId },
-      select: { aiTool: true, usageCase: true, project: { select: { terminalMode: true, sandboxEnabled: true, defaultAi: true } } },
+      select: { aiTool: true, usageCase: true, project: { select: { terminalMode: true, sandboxEnabled: true, replySummaryEnabled: true, defaultAi: true } } },
     });
     terminalMode = !!session?.project?.terminalMode;
     sandboxEnabled = !!session?.project?.sandboxEnabled;
+    // 要約スイッチサイクル（2026-11-28）: このクエリに相乗りさせ、新規 DB 問い合わせを増やさない。
+    replySummaryEnabled = !!session?.project?.replySummaryEnabled;
     backlogUsageCase = session?.usageCase ?? null;
     if (!aiTool && session?.aiTool) {
       resolvedAiTool = session.aiTool as AiTool;
@@ -1676,8 +1679,12 @@ export async function sendPromptToAgent(
   // 応答の書式サイクル（2026-11-23）: チャット本文を短く・結論先出しにするための暫定前置き
   // （サーバー側、Agent 更新 `u` 不要）。terminalMode / クロスユーザー ask（statePolicy あり）/
   // 引継ぎターンには付けない。既定 ON（DEVRELAY_BRIEF_REPLY=0 で無効化）。
+  // 要約スイッチサイクル（2026-11-28）: 本契約文は「本文用要約はサーバー側で別に作る」と
+  // 宣言する内容のため、プロジェクトの要約スイッチが OFF のときは送らない（要約しないのに
+  // 送ると実態と異なる指示になるため）。
   if (
     isBriefReplyEnabled(process.env.DEVRELAY_BRIEF_REPLY) &&
+    replySummaryEnabled &&
     shouldPrependBriefReplyLine({ terminalMode, hasStatePolicy: !!scopeOptions?.statePolicy, handoverTurn: !!scopeOptions?.handoverTurn })
   ) {
     promptToSend = `${BRIEF_REPLY_PROMPT_LINE}\n\n${promptToSend}`;

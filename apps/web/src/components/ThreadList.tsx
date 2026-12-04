@@ -136,9 +136,23 @@ export interface ThreadListProps {
   onRequestCreate?: (projectId: string) => void;
   /** `onRequestCreate` 使用時の作成中フラグ（呼び出し側が管理。classic の内部 `creating` の代わり） */
   createInFlight?: boolean;
+  /**
+   * スレッド宛先バグ根治サイクル（2026-11-30）: いまチャット窓が実際に表示しているスレッド
+   * （`Tab.historySessionId` 等）。`currentSessionId`（ハイライト）と食い違っている行をクリックした
+   * ときだけ再同期を許す（`decideThreadRowAction` 参照）。未指定なら従来どおりの判定
+   * （`/lite` の `readOnly` 経路は渡さないため挙動は不変）。
+   */
+  displayedSessionId?: string | null;
+  /**
+   * スレッド宛先バグ根治サイクル（2026-11-30）: サーバー switch を開始した瞬間（REST 応答を
+   * 待つ前）に呼ばれる。`web:session_info` が REST 応答より先に届くレースに対し、呼び出し側が
+   * 「ユーザー起点の切替である」と判定できるようにする（session-info-rules.ts の
+   * pendingSwitchSessionId）。未指定なら何もしない（後方互換）。
+   */
+  onSwitchStart?: (sessionId: string) => void;
 }
 
-export function ThreadList({ projectId, createProjectId, currentSessionId, onSelect, onCreate, refreshToken, collapsed, onToggleCollapse, readOnly = false, onLocalSelect, resolveProjectLabel, onRequestCreate, createInFlight = false }: ThreadListProps) {
+export function ThreadList({ projectId, createProjectId, currentSessionId, onSelect, onCreate, refreshToken, collapsed, onToggleCollapse, readOnly = false, onLocalSelect, resolveProjectLabel, onRequestCreate, createInFlight = false, displayedSessionId, onSwitchStart }: ThreadListProps) {
   /** 「＋新規」の作成先。`projectId` が無ければ `createProjectId` にフォールバックする（Lite シェル用）。
    * 一覧取得（横断表示かどうか）は生の `projectId` のまま判定するため、ここでは分けて扱う。 */
   const createTargetProjectId = resolveCreateTargetProjectId(projectId, createProjectId);
@@ -244,6 +258,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
     const action = decideThreadRowAction({
       sessionId: item.sessionId,
       currentSessionId,
+      displayedSessionId,
       readOnly,
       switching: switchingId !== null,
     });
@@ -253,6 +268,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
       return;
     }
     setSwitchingId(item.sessionId);
+    onSwitchStart?.(item.sessionId);
     try {
       const tabId = getTabId();
       const result = await sessionsApi.switchThread(item.sessionId, tabId);
@@ -262,7 +278,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
     } finally {
       setSwitchingId(null);
     }
-  }, [currentSessionId, switchingId, readOnly, onLocalSelect, onSelect]);
+  }, [currentSessionId, displayedSessionId, switchingId, readOnly, onLocalSelect, onSelect, onSwitchStart]);
 
   /** 改名開始 */
   const startRename = useCallback((e: MouseEvent, sessionId: string, currentTitle: string | null) => {

@@ -336,9 +336,38 @@ describe('ナレッジ画面の新規文字列はハードコード日本語ゼ�
 // LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
 // （予告バナーは classic のみ、Lite には置かない）。
 
+// 要約スイッチサイクル（2026-11-28）: 「Sandbox」トグルの隣に「要約」トグル（Project 単位、
+// replySummaryStateMap/handleToggleReplySummary/decideReplySummaryToggle）を追加したため、
+// 行数ピンを実測値（4683 → 4733）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き（要約トグルは classic のみ、
+// Lite には置かない。Sandbox スイッチと同じ扱い）。
+
+// 入力下書きのスレッド単位化サイクル（2026-11-30）: 添付ファイルのグローバル state
+// `pendingFiles` を Tab 単位（composer-draft-rules.ts の parkAndRestoreDraft 経由）へ移し、
+// スレッド切替時に下書き（テキスト＋添付）を退避・復元するようにしたため、
+// 行数ピンを実測値（4733 → 4830）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き（Lite は今回スコープ外）。
+
+// スレッド宛先バグ根治サイクル（2026-11-30）: 左のハイライトとチャット窓の中身・実際の送信先
+// スレッドが食い違う既存バグの根治（doc/devlog/2026-11-30_thread_target.md）。
+// `//connect` 5 箇所の生 sendCommand を `planAndExecuteProjectSwitch`/`executeProjectSwitchPlan`
+// へ一本化（project-connect-rules.ts）、`handleSend`/`handleCancelClick` に宛先 fail-closed 判定
+// （send-target-rules.ts）、`handleSessionInfo` に窓とハイライトの再同期判定（session-info-rules.ts）
+// を追加したため、行数ピンを実測値（4830 → 4959）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き（Lite は `switchThread` を送信前に必ず
+// 呼ぶ既存の規律で同じ問題を回避済みのため今回スコープ外）。
+
+// Pulse 覗き見タブバー広がりバグ根治サイクル（2026-12-02）: アクティブサーバー絞り込みの
+// 追従判定を `server-filter-rules.ts`（新規）へ切り出し、`followActiveServerForProject` に
+// `intent` 引数を追加・`visibleTabs` を `selectVisibleTabs` 経由に変更・プレビュー昇格4箇所
+// （promoteTab/★/リネーム/D&D）に追従呼び出しを追加したため、行数ピンを実測値
+// （4959 → 4999、countLines は split('\n').length のため末尾改行込みで wc -l + 1）に更新した。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
+// （絞り込み自体は classic 専用の概念で Lite に無いため）。
+
 describe('ChatPage.tsx / LitePage.tsx の構造ガード', () => {
   test('ChatPage.tsx の行数が変わっていない', () => {
-    assert.equal(countLines('src/pages/ChatPage.tsx'), 4683, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
+    assert.equal(countLines('src/pages/ChatPage.tsx'), 4999, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
   });
 
   test('LitePage.tsx の行数が変わっていない', () => {

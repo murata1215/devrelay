@@ -44,6 +44,15 @@ export function shouldSummarize(input: { length: number; minChars: number }): bo
   return input.length >= input.minChars;
 }
 
+/**
+ * 要約スイッチサイクル（2026-11-28）: 環境変数のキルスイッチと `Project.replySummaryEnabled`
+ * の両方が true のときだけ要約してよい（AND）。既定 `Project.replySummaryEnabled` は false なので、
+ * 画面でプロジェクトごとに ON にするまでは要約・詳細リンク発行のどちらも行わない。
+ */
+export function decideReplySummaryGate(input: { envEnabled: boolean; projectEnabled: boolean }): boolean {
+  return input.envEnabled && input.projectEnabled;
+}
+
 /** 要約 AI への指示文（システムプロンプト）。 */
 export const REPLY_SUMMARY_SYSTEM_PROMPT = `あなたは開発者向けチャットの「人間向け要約」を作る担当です。
 与えられた AI の返事から、人間が次に判断・実行するために必要なことだけを書き出してください。

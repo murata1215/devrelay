@@ -32,8 +32,17 @@ describe('response-split.ts: 配線', () => {
     const fnStart = source.indexOf('export async function resolveLiveDeliveryContent');
     const fnBody = source.slice(fnStart);
     assert.match(fnBody, /const original = cleanAiResponse\(rawContent\)/);
-    assert.match(fnBody, /generateReplySummary\(\{ messageId, sessionId, content: original \}\)/);
+    assert.match(fnBody, /generateReplySummary\(\{ messageId, sessionId, content: original, projectReplySummaryEnabled \}\)/);
     assert.ok(!fnBody.includes('splitAiResponse('), '本文の組み立てに AI 境界行を使わないこと');
+  });
+
+  // 要約スイッチサイクル（2026-11-28）: Project.replySummaryEnabled を読み、env と AND した結果でのみ
+  // generateReplySummary を呼ぶこと（既定 OFF のプロジェクトで要約・課金が発生しない保証）
+  test('要約スイッチ: decideReplySummaryGate の結果を見てから generateReplySummary を呼ぶ', () => {
+    const fnStart = source.indexOf('export async function resolveLiveDeliveryContent');
+    const fnBody = source.slice(fnStart);
+    assert.match(fnBody, /resolveProjectReplySummaryEnabled\(sessionId\)/);
+    assert.match(fnBody, /decideReplySummaryGate\(\{ envEnabled: isReplySummaryEnabled\(process\.env\.DEVRELAY_REPLY_SUMMARY\), projectEnabled: projectReplySummaryEnabled \}\)/);
   });
 
   test('保存済み要約と有効な共有リンクが揃った場合だけ、本文を要約に置き換える', () => {

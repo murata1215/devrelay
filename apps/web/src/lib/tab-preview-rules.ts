@@ -24,6 +24,9 @@ export interface PreviewTabLike {
   preview?: boolean;
   /** タブごとの下書き入力。空でなければ「使いかけ」とみなし差し替えでは消さない。 */
   inputText: string;
+  /** タブごとの下書き添付ファイル（2026-11-30、入力下書きのスレッド単位化）。
+   *  1件でもあれば「使いかけ」とみなし差し替えでは消さない（省略時は無しとみなす）。 */
+  pendingFiles?: readonly unknown[];
   /** 実行中（非 null）のプレビューは差し替えで閉じない（出力が消える事故を防ぐ）。 */
   progress: unknown | null;
   /** クロスユーザー Team の質問専用タブはプレビュー対象外（Pulse には元々出てこないが、
@@ -41,6 +44,7 @@ export function canReplacePreview(tab: PreviewTabLike | null | undefined): boole
   if (!tab.preview) return false;
   if (tab.pinned) return false;
   if (tab.inputText.trim() !== '') return false;
+  if ((tab.pendingFiles?.length ?? 0) > 0) return false;
   if (tab.progress != null) return false;
   if (tab.kind === 'cross') return false;
   return true;

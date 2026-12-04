@@ -44,6 +44,15 @@ describe('canReplacePreview', () => {
     assert.equal(canReplacePreview(tab('a', { preview: true, progress: {} })), false);
   });
 
+  test('下書き添付あり（テキストは空）は false（2026-11-30、画像だけ貼ったプレビューを誤って差し替えない）', () => {
+    assert.equal(canReplacePreview(tab('a', { preview: true, pendingFiles: [{}] })), false);
+  });
+
+  test('下書き添付が未指定・空配列は従来どおり true', () => {
+    assert.equal(canReplacePreview(tab('a', { preview: true })), true);
+    assert.equal(canReplacePreview(tab('a', { preview: true, pendingFiles: [] })), true);
+  });
+
   test("kind: 'cross' は false", () => {
     assert.equal(canReplacePreview(tab('a', { preview: true, kind: 'cross' })), false);
   });
@@ -101,6 +110,14 @@ describe('openPreviewTab', () => {
 
   test('差し替え不可（実行中）な既存プレビューも昇格して残る', () => {
     const tabs = [tab('prev', { preview: true, progress: { label: 'running' } })];
+    const result = openPreviewTab(tabs, tab('new', { preview: true }));
+    assert.deepEqual(result.tabs.map(t => t.projectId), ['prev', 'new']);
+    assert.equal(result.tabs.find(t => t.projectId === 'prev').preview, false);
+    assert.equal(result.promotedId, 'prev');
+  });
+
+  test('差し替え不可（下書き添付あり）な既存プレビューも昇格して残る（2026-11-30）', () => {
+    const tabs = [tab('prev', { preview: true, pendingFiles: [{}] })];
     const result = openPreviewTab(tabs, tab('new', { preview: true }));
     assert.deepEqual(result.tabs.map(t => t.projectId), ['prev', 'new']);
     assert.equal(result.tabs.find(t => t.projectId === 'prev').preview, false);

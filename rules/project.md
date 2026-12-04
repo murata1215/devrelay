@@ -98,6 +98,83 @@ WebUI classic（`ChatPage.tsx`）の進捗表示（「処理中...(NNNs)」）�
 
 ---
 
+## 入力下書き（テキスト＋添付）はスレッド単位・`sessionId` ではなく `draftSessionId` をキーにする（2026-11-30）
+
+WebUI classic（`ChatPage.tsx`）のチャット入力欄の下書き（打ちかけのテキスト・貼り付けた画像）は、
+スレッド（sessionId）を切り替えても消えずについてくる既存バグがあった。原因は保持単位が
+スレッド単位になっていなかったこと: 入力テキストは `Tab.inputText`（タブ=projectId 単位）、
+添付ファイルは ChatPage 全体で1つの**グローバル state**（`pendingFiles`）に置かれていた。
+
+この2つをスレッド単位の下書き（`Tab.pendingFiles` + `Tab.composerDrafts`）へ移すにあたり、
+**退避先のキーに `Tab.sessionId` を使ってはいけない**。`sessionId` はサーバー主導で書き換わることがある:
+
+- `POST /api/sessions/:id/switch`（`apps/server/src/routes/api.ts`）は `pushSessionInfoToChat()`
+  （WS push）を `reply.send()` より先に実行する。ブラウザは REST の応答を受けて切替処理
+  （`switchTabToThread()`）を呼ぶより前に `web:session_info` を受け取り、`Tab.sessionId` が
+  切替先へ書き換わっていることがある
+- `emitSessionInfoIfChanged`（`apps/server/src/platforms/web.ts`）は同一セッションを開いている
+  **他ブラウザタブにもファンアウト**する（自分が何もしなくても変わる）
+- `//connect`（タブ切替・再接続のたび）でも飛ぶ
+
+`sessionId` を退避キーに使うと、この到着順次第で「切替先の下書きを切替先に戻すだけの空振り」になり、
+下書きがスレッドについてきたまま＝**到着順依存の間欠バグ**になる。
+
+対策は `Tab` に `draftSessionId`（いま画面に見えている下書きが、どのスレッドのものか）を別途持ち、
+`sessionId` とは独立に動かすこと:
+- サーバー主導の `sessionId` 変更（`handleSessionInfo`）は**下書きを一切動かさない**
+  （初回の `null → 実値` だけを埋める）
+- ユーザー操作によるスレッド切替（`switchTabToThread`）だけが退避・復元を行い、
+  退避キーは常に `draftSessionId` から作る（`parkAndRestoreDraft()`、同一キーなら恒等を返すため
+  二重適用・到着順レースに耐える）
+- 実装は `apps/web/src/lib/composer-draft-rules.ts`（純関数、冒頭に上記の背景を記載）。
+  退避中の下書きにはメモリ暴走防止の上限（件数・バイト数）を設けている
+- Lite 画面（`LitePage.tsx` の `composerBody`）は今回対象外。同症状のテキストのみ残るが、
+  添付機能が無く実害が小さいこと・スレッド選択が URL 駆動の別 effect であることから見送った
+
+---
+
+## 宛先スレッドは「クライアントが見ているスレッドが正」・ずれていたら送信拒否（2026-11-30）
+
+WebUI classic で、左のスレッド一覧のハイライトと、チャット窓の中身と、実際に AI プロンプトが
+送られるスレッドの 3 つが食い違う既存バグがあった（詳細 `doc/devlog/2026-11-30_thread_target.md`）。
+真因は `web:command` の payload に宛先スレッドが一切含まれておらず、サーバーが
+`ChannelSession.currentSessionId`（ブラウザタブ単位で**1本のみ**）だけで宛先を決めていたこと。
+WebUI 側はプロジェクトタブごとに `Tab.sessionId` を持つのに、サーバー側は 1 本しか覚えられない
+この非対称が、`//connect`（プロジェクトタブ切替）のたびにユーザーの選択スレッドを無言で
+「最新 active」へ落とす・窓とハイライトが食い違ったまま放置される、の直接原因だった。
+
+対策方針は**「誤配送より送信拒否を優先する」**（fail-closed）:
+
+- クライアントが `web:command` の payload に `sessionId`（いま見ているスレッド）を宣言できる
+  ようにし（`packages/shared/src/types.ts`、省略時は従来どおり後方互換）、サーバーは
+  `apps/server/src/services/thread-target-guard.ts` でそれを検証してから実行する。
+  検証NG（存在しない・他人のもの・一時セッション・プロジェクト不一致）なら**推測で現行の
+  宛先へ送らず、`web:error` で拒否する**。`not-found`/`not-owner` は同一文言で返す（既存の
+  「他人のリソースは 404」規約のチャット版、他人のスレッドの存在を漏らさないため）
+- `status:'ended'` は拒否しない。一覧から選んで表示しているスレッドは「使う意思表示」であり、
+  `POST /api/sessions/:id/switch` が既にこの意味論で復活させている（整合性）
+- `//connect` の無言フォールバックは `decideConnectExplicit()` で構造的に到達不能にする:
+  `payload.sessionId` を接続先プロジェクトに対して検証し、検証を通った ID だけが
+  `handleProjectConnect()` の第3引数（既存の受け口）へ渡る。`machineId` まで検証することで
+  「検証を通った ID は必ず `decideConnectTarget()` の candidates かended候補に含まれる」が
+  保証され、無言フォールバックのロジック自体（`thread-routing.ts`）は一切変更不要になった
+- WebUI 側は宛先を 2 箇所から推測しない。ハイライト（`Tab.sessionId`）と窓の中身
+  （`Tab.historySessionId`）が食い違っている間は、送信も `//connect` も行わず
+  （`apps/web/src/lib/send-target-rules.ts`/`project-connect-rules.ts`）、`web:session_info`
+  受信時に本文を `loadHistory(..., 'replace')` で入れ直して自己修復する
+  （`apps/web/src/lib/session-info-rules.ts`）。入力下書きの不変条件（上記セクション）は
+  そのまま維持——`handleSessionInfo` は下書きを一切動かさない
+- プロジェクトタブ切替は、宛先スレッドが既知なら `//connect`（WS 文字列コマンド）ではなく
+  `POST /api/sessions/:id/switch`（REST、既存の所有者チェック・ended 復活・404 fail-closed）に
+  寄せる（`project-connect-rules.ts` の `decideProjectSwitchPlan()`）。宛先未確定・Agent 再接続時
+  （participant 再登録・`startAgentSession` が必要）は従来どおり `//connect` を使う
+
+キルスイッチはサーバー側 `DEVRELAY_WEB_COMMAND_TARGET`/`DEVRELAY_SESSION_INFO_SELF_ONLY`
+（既定 ON）、WebUI 側 `localStorage['devrelay-thread-target']`（`'0'` で OFF、再ビルド不要）。
+DB 変更・Agent 側変更なし。
+
+---
+
 ## Sites access log の除外条件は UA 完全一致で書く・roll 値は scan budget から逆算する（Phase 1-B B2-4, 2026-09-23）
 
 DevRelay Sites の自前ヘルスチェッカー（`health-checker.ts` の UA `DevRelay-Sites/1.0`）は

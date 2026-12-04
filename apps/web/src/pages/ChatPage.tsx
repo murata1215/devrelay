@@ -41,14 +41,47 @@ import {
 import { isAtBottom, decideHistoryRefresh, resolveRestoredScrollTop } from '../lib/chat-scroll-rules';
 import { reorderTabsById, resolveDropSide, type DropSide } from '../lib/tab-order-rules';
 import { openPreviewTab, promoteTabById, collectPersistedTabIds } from '../lib/tab-preview-rules';
+import { decideServerFollow, selectVisibleTabs, type SelectIntent } from '../lib/server-filter-rules';
+import { parkAndRestoreDraft, appendDraftFiles, removeDraftFile, DEFAULT_DRAFT_LIMITS, type ComposerDraft } from '../lib/composer-draft-rules';
 import { resolveTabClose, clampContextMenuPosition, type CloseScope } from '../lib/tab-close-rules';
 import { decideEnterAction } from '../lib/enter-send-rules';
 import { useEnterSendLock } from '../lib/useEnterSendLock';
 import { decideSandboxToggle, type SandboxToggleState } from '../lib/sandbox-toggle-rules';
+import { decideReplySummaryToggle, type ReplySummaryToggleState } from '../lib/reply-summary-toggle-rules';
 import { EnterLockToggle } from '../components/EnterLockToggle';
+import { decideProjectSwitchPlan, planAfterSwitchFailure, type ProjectSwitchPlan, type ProjectSwitchTrigger } from '../lib/project-connect-rules';
+import { decideSendTarget, sendBlockedMessageKey } from '../lib/send-target-rules';
+import { decideSessionInfoAction } from '../lib/session-info-rules';
 
 /** 1タブあたりの最大メッセージ保持数（超過分は古い方から除去） */
 const MAX_MESSAGES = 50;
+
+/**
+ * スレッド宛先バグ根治サイクル（2026-11-30）: WebUI 側キルスイッチ（localStorage）。
+ * `'0'` で OFF（本サイクル導入前と完全に同一の挙動に戻る）。再ビルド不要で切り替えられるよう
+ * サーバー側の環境変数キルスイッチとは別に localStorage で持つ（Vite の静的ビルドに
+ * 運用時フラグの前例が無いため）。
+ */
+function isThreadTargetFlagEnabled(): boolean {
+  try {
+    return localStorage.getItem('devrelay-thread-target') !== '0';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Pulse 覗き見タブバー広がりバグ根治（2026-12-02）: WebUI 側キルスイッチ（localStorage）。
+ * `'0'` で OFF（Pulse の覗き見でもアクティブサーバー絞り込みに追従する旧挙動に戻る）。
+ * 上記 `isThreadTargetFlagEnabled` と同じ流儀（再ビルド不要）。
+ */
+function isServerFilterKeepEnabled(): boolean {
+  try {
+    return localStorage.getItem('devrelay-server-filter-keep') !== '0';
+  } catch {
+    return true;
+  }
+}
 
 /** 添付ファイル型 */
 interface FileAttachment {
@@ -74,8 +107,22 @@ interface Tab {
   pinned: boolean;
   /** Claude の処理が完了した状態 */
   completed: boolean;
-  /** タブごとの入力テキスト（タブ切り替え時に保持） */
+  /** タブごとの入力テキスト（タブ切り替え時に保持。2026-11-30 以降はスレッド単位の下書きの
+   *  うち「いま見えている分」を指す。スレッド切替時の退避・復元は composer-draft-rules.ts 参照）。 */
   inputText: string;
+  /** いま見えている下書きの添付ファイル（旧: ChatPage 全体のグローバル state `pendingFiles`。
+   *  2026-11-30: スレッドを切り替えても画像がついてくる既存バグの根治でタブ単位へ移動）。 */
+  pendingFiles: FileAttachment[];
+  /** このタブで開いていた「いま見えていない」他スレッドの退避下書き（sessionId → draft。
+   *  未確定スレッドのキーは ''、composer-draft-rules.ts の buildDraftKey で正規化する）。 */
+  composerDrafts?: Record<string, ComposerDraft>;
+  /** いま `inputText`/`pendingFiles` に見えている下書きが、どのスレッドのものか。
+   *  `sessionId` とは意図的に独立させている: `sessionId` はサーバー主導（`//connect` の
+   *  応答・他ブラウザからの切替のファンアウト・REST 応答より先に届く WS push）で
+   *  下書きと無関係に書き換わることがあるため、これをキーにすると到着順次第で
+   *  下書きの退避・復元が空振りになる（composer-draft-rules.ts 冒頭のコメント参照）。
+   *  `handleSessionInfo` はこのフィールドを一切動かさない（初回の null→実値のみ埋める）。 */
+  draftSessionId?: string | null;
   /** スレッド管理 サイクル3: 現在のスレッドのタイトル（未設定なら null） */
   title?: string | null;
   /** スレッド管理 サイクル3: 現在のスレッドの agentScopeId（既定スレッドなら undefined） */
@@ -2237,7 +2284,6 @@ export function ChatPage() {
   const { user } = useAuth();
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [pendingFiles, setPendingFiles] = useState<FileAttachment[]>([]);
   const [machineList, setMachineList] = useState<Machine[]>([]);
   /** クロスユーザー Team Phase C: 購読・借用プロジェクト一覧（Agents ツリー末尾用）。
    *  machineList とは独立した state・independent try/catch で持つ（Phase B の教訓:
@@ -2267,6 +2313,8 @@ export function ChatPage() {
   }, []);
   /** ライトボックス表示用の画像 URL */
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  /** 添付の上限超過を案内する1行（`appendDraftFiles` が rejected を返したときだけ出す。無音の破棄はしない） */
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
   /** Machine ごとの skipPermissions キャッシュ（machineId → boolean） */
   const [skipPermissionsMap, setSkipPermissionsMap] = useState<Record<string, boolean>>({});
   /** Machine ごとの disableAsk キャッシュ（machineId → boolean） */
@@ -2275,6 +2323,8 @@ export function ChatPage() {
   const [terminalModeMap, setTerminalModeMap] = useState<Record<string, boolean>>({});
   /** サイクルSB-1b: Project ごとの Sandbox 状態キャッシュ（projectId → SandboxToggleState） */
   const [sandboxStateMap, setSandboxStateMap] = useState<Record<string, SandboxToggleState>>({});
+  /** 要約スイッチサイクル（2026-11-28）: Project ごとの要約状態キャッシュ（projectId → ReplySummaryToggleState） */
+  const [replySummaryStateMap, setReplySummaryStateMap] = useState<Record<string, ReplySummaryToggleState>>({});
   /** セッション情報パネル再取得トリガー（将来の拡張用） */
   const [, setSessionRefreshCount] = useState(0);
   /** スレッド管理 サイクル3: ThreadList 再取得トリガー（session_info 受信時等にインクリメント） */
@@ -2385,6 +2435,11 @@ export function ChatPage() {
   }, [fallbackName]);
   /** タブ切り替え由来の //connect レスポンスを抑制するフラグ */
   const suppressConnectRef = useRef(false);
+  /** スレッド宛先バグ根治サイクル（2026-11-30）: ユーザー起点のスレッド切替（ThreadList 行クリック・
+   *  Pulse 選択）が REST 応答待ちの間、対象 sessionId を保持する。`handleSessionInfo` が
+   *  サーバー主導の「不意の変更」と区別するために参照する（session-info-rules.ts 参照）。
+   *  `switchTabToThread` 到達時にクリアする（その切替が完了した時点で役目を終えるため）。 */
+  const pendingSwitchSessionIdRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -2418,6 +2473,11 @@ export function ChatPage() {
     if (!tabsRef.current.some(t => t.projectId === projectId && t.preview)) return;
     setTabs(prev => promoteTabById(prev, projectId));
     persistTabOrder(promoteTabById(tabsRef.current, projectId));
+    // 2026-12-02: プレビュータブが通常タブへ昇格した瞬間＝「このタブを使う」と決めた瞬間に
+    // 初めて、アクティブサーバー（絞り込み）への追従を行う（followActiveServerForProject は
+    // このファイル後方で定義されるが、promoteTab の呼び出しは常に render 完了後のイベント
+    // ハンドラ経由のため、呼び出し時点では既に初期化済み）。
+    followActiveServerForProject(projectId, false, 'explicit');
   }, [persistTabOrder]);
   const activeServerIdRef = useRef(activeServerId);
   activeServerIdRef.current = activeServerId;
@@ -2796,15 +2856,35 @@ export function ChatPage() {
   const handleSessionInfo = useCallback((projectId: string, sessionId: string, title?: string, agentScopeId?: string) => {
     const tab = tabsRef.current.find(t => t.projectId === projectId);
     if (!tab) return;
-    const shouldLoadHistory = !tab.historyLoaded && !tab.loadingHistory;
+
+    // スレッド宛先バグ根治サイクル（2026-11-30）: 左のハイライト（tab.sessionId）と窓の中身
+    // （表示中の本文）を食い違わせない。`decideSessionInfoAction()` が「サーバー主導の不意の
+    // スレッド変更」を検知したときは adopt-and-replace を返し、本文を loadHistory('replace') で
+    // 入れ直す（doc/devlog/2026-11-30_thread_target.md 参照）。
+    // 下書き（inputText/pendingFiles/composerDrafts）は一切動かさない。sessionId はここで
+    // サーバー主導に書き換わるが、それとは独立に draftSessionId は「初回の null→実値」だけ
+    // 埋める（composer-draft-rules.ts 冒頭のコメント・Tab.draftSessionId の JSDoc 参照）。
+    const action = decideSessionInfoAction({
+      enabled: isThreadTargetFlagEnabled(),
+      tabSessionId: tab.sessionId,
+      incomingSessionId: sessionId,
+      historyLoaded: tab.historyLoaded,
+      loadingHistory: tab.loadingHistory,
+      historySessionId: tab.historySessionId,
+      pendingSwitchSessionId: pendingSwitchSessionIdRef.current,
+    });
 
     setTabs(prev => prev.map(t =>
-      t.projectId === projectId ? { ...t, sessionId, title: title ?? t.title, agentScopeId } : t
+      t.projectId === projectId
+        ? { ...t, sessionId, title: title ?? t.title, agentScopeId, draftSessionId: t.draftSessionId ?? sessionId }
+        : t
     ));
 
     // 副作用は setTabs の外（updater の外）で実行する
-    if (shouldLoadHistory) {
+    if (action.kind === 'adopt-and-load') {
       loadHistory(projectId, sessionId);
+    } else if (action.kind === 'adopt-and-replace') {
+      loadHistory(projectId, sessionId, 'replace');
     }
     // スレッド一覧パネルを再取得（新規スレッド作成・切替直後の反映用）
     setThreadRefreshToken(c => c + 1);
@@ -2816,11 +2896,35 @@ export function ChatPage() {
    * `suppressConnectRef` は `//connect` 経路専用のため、ここでは立てない（リスクF対策）。
    */
   const switchTabToThread = useCallback((projectId: string, sessionId: string, title: string | null) => {
-    setTabs(prev => prev.map(t =>
-      t.projectId === projectId
-        ? { ...t, ...buildThreadSwitchPatch(sessionId, title) }
-        : t
-    ));
+    const nowMs = Date.now(); // updater の外で確定する（純粋性のため、parkAndRestoreDraft に渡す）
+    // スレッド宛先バグ根治サイクル（2026-11-30）: この切替が完了した時点で pendingSwitchSessionId の
+    // 役目は終わる（ここが呼ばれた sessionId についてはクリアする。一致しない場合は他の切替が
+    // 進行中の可能性があるため触らない）。
+    if (pendingSwitchSessionIdRef.current === sessionId) {
+      pendingSwitchSessionIdRef.current = null;
+    }
+    setTabs(prev => prev.map(t => {
+      if (t.projectId !== projectId) return t;
+      // 下書きの退避・復元は draftSessionId（= いま見えている下書きの所属スレッド）を
+      // キーに行う。t.sessionId ではない（handleSessionInfo がサーバー主導で先に書き換えて
+      // いることがあり、t.sessionId をキーにすると退避・復元が空振りになる既存バグの再発防止）。
+      const moved = parkAndRestoreDraft({
+        drafts: t.composerDrafts ?? {},
+        draftSessionId: t.draftSessionId,
+        nextSessionId: sessionId,
+        currentText: t.inputText,
+        currentFiles: t.pendingFiles,
+        nowMs,
+      });
+      return {
+        ...t,
+        ...buildThreadSwitchPatch(sessionId, title),
+        inputText: moved.text,
+        pendingFiles: moved.files,
+        composerDrafts: moved.drafts,
+        draftSessionId: sessionId,
+      };
+    }));
     loadHistory(projectId, sessionId, 'replace');
     setThreadRefreshToken(c => c + 1);
   }, [loadHistory]);
@@ -2834,6 +2938,54 @@ export function ChatPage() {
   const handleThreadCreate = useCallback((result: ThreadCreateResult) => {
     switchTabToThread(result.projectId, result.sessionId, result.title);
   }, [switchTabToThread]);
+
+  /**
+   * スレッド宛先バグ根治サイクル（2026-11-30）: `decideProjectSwitchPlan()` の結果を実行する。
+   * `rest-switch`（宛先スレッドが一意に決まっている場合）は fire-and-forget の REST 呼び出し
+   * （`switchTabToThread` は呼ばない＝同一スレッドの再確認に過ぎず、ローカルの tab state
+   * （messages/progress 等）を不要に作り直さない）。404 のときだけ `//connect` にフォールバックする
+   * （削除済みスレッドを抱えたタブが participant 未登録のまま取り残されないため）。
+   * `ws-connect`/`none` はそれぞれ従来どおりの `//connect` 送信／何もしないに対応する。
+   * `sendConnectFn` を引数で受け取る（`sendCommand`/`sendCommandRef.current` のどちらの
+   * 呼び出し元からも使えるようにするため。クロージャで `sendCommand` を直接参照しない）。
+   */
+  const executeProjectSwitchPlan = useCallback((plan: ProjectSwitchPlan, sendConnectFn: (text: string) => void) => {
+    if (plan.kind === 'none') return;
+    if (plan.kind === 'ws-connect') {
+      suppressConnectRef.current = true;
+      sendConnectFn(`//connect ${plan.projectId}`);
+      return;
+    }
+    // rest-switch
+    sessionsApi.switchThread(plan.sessionId, getTabId()).catch((err) => {
+      const status = typeof (err as { status?: number })?.status === 'number' ? (err as { status: number }).status : null;
+      const fallback = planAfterSwitchFailure(plan, status);
+      if (fallback.kind === 'ws-connect') {
+        suppressConnectRef.current = true;
+        sendConnectFn(`//connect ${fallback.projectId}`);
+      }
+      // 'none'（switch-failed）: 再試行しない。次のユーザー操作（行クリック等）に委ねる。
+    });
+  }, []);
+
+  /** `decideProjectSwitchPlan` に渡す `tab` 引数を組み立てる（タブ未確定時は `projectId` のみで構築）。 */
+  const buildSwitchTabLike = useCallback((projectId: string, fallbackTab?: { sessionId?: string | null; kind?: 'own' | 'cross' }) => {
+    const found = tabsRef.current.find(t => t.projectId === projectId);
+    if (found) return { projectId: found.projectId, sessionId: found.sessionId, kind: found.kind };
+    return { projectId, sessionId: fallbackTab?.sessionId ?? null, kind: fallbackTab?.kind };
+  }, []);
+
+  /** 5 箇所の `//connect` 送出を一本化するための共通呼び出し（trigger ごとの判定は呼び出し側が指定）。 */
+  const planAndExecuteProjectSwitch = useCallback((
+    projectId: string,
+    trigger: ProjectSwitchTrigger,
+    sendConnectFn: (text: string) => void,
+    fallbackTab?: { sessionId?: string | null; kind?: 'own' | 'cross' },
+  ) => {
+    const tab = buildSwitchTabLike(projectId, fallbackTab);
+    const plan = decideProjectSwitchPlan({ enabled: isThreadTargetFlagEnabled(), tab, trigger });
+    executeProjectSwitchPlan(plan, sendConnectFn);
+  }, [buildSwitchTabLike, executeProjectSwitchPlan]);
 
   /** ツール承認リクエスト受信時のハンドラ */
   const handleToolApproval = useCallback((prompt: ToolApprovalPrompt) => {
@@ -2930,12 +3082,11 @@ export function ChatPage() {
 
     // クロスタブは //connect を送らない（その projectId は他人のマシンのもので、
     // 自分の machine token/userId のセッション再登録という概念自体が無いため）。
-    // 履歴は kind === 'cross' の分岐（loadHistory 内）が自前で再取得する。
-    if (shouldSendConnect(activeTab)) {
-      // アクティブタブの //connect を再送（セッション参加者として再登録）
-      suppressConnectRef.current = true;
-      sendCommandRef.current(`//connect ${activeId}`);
-    }
+    // 履歴は kind === 'cross' の分岐（loadHistory 内）が自前で再取得する
+    // （`decideProjectSwitchPlan` の cross-tab ガードが同じ結論を返す）。
+    // trigger:'reconnect' は participant 再登録・Agent 再確立が目的のため常に //connect を送る
+    // （sessionId が既知ならサーバー側の検証に通す形で同送し、無言フォールバックを防ぐ）。
+    planAndExecuteProjectSwitch(activeId, 'reconnect', (text) => sendCommandRef.current(text), { sessionId: activeTab?.sessionId, kind: activeTab?.kind });
 
     // WS が切れていた可能性があるため refresh は必須。ユーザーが上を読んでいた場合は
     // 最下部へは飛ばさず位置を保持する（decideHistoryRefresh の 'reconnect' 分岐）。
@@ -2949,7 +3100,7 @@ export function ChatPage() {
     if (decision.kind === 'refresh') {
       loadHistory(activeId, activeTab?.sessionId, 'refresh', decision.scroll);
     }
-  }, [loadHistory]);
+  }, [loadHistory, planAndExecuteProjectSwitch]);
 
   // スレッドタイトル自動命名（0033）: AI 応答の後にサーバーが裏で題名を付けるため、
   // 応答受信から少し待ってスレッド一覧を 1 回だけ取り直す（連続受信はまとめる）。
@@ -3228,24 +3379,29 @@ export function ChatPage() {
         if (restorable.length === 0) return;
         console.log(`[mount] restoring ${restorable.length} tabs:`, restorable.map(s => `${s.projectName}(${s.messageCount}msgs,${('projectId' in s ? s.projectId : '').substring(0, 8)})`));
 
-        const newTabs: Tab[] = restorable.map(s => ({
-          projectId: s.projectId,
-          projectName: s.projectName,
-          machineDisplayName: s.machineDisplayName,
-          customName: savedNames[s.projectId],
-          messages: [],
-          progress: null,
-          sessionId: 'sessionId' in s ? (s as any).sessionId : undefined,
-          historyLoaded: false,
-          hasMoreHistory: true,
-          loadingHistory: false,
-          pinned: pinnedIds.has(s.projectId),
-          completed: false,
-          inputText: '',
-          cancel: null,
-          kind: 'kind' in s ? s.kind : undefined,
-          crossMeta: 'crossMeta' in s ? s.crossMeta : undefined,
-        }));
+        const newTabs: Tab[] = restorable.map(s => {
+          const restoredSessionId = 'sessionId' in s ? (s as any).sessionId : undefined;
+          return {
+            projectId: s.projectId,
+            projectName: s.projectName,
+            machineDisplayName: s.machineDisplayName,
+            customName: savedNames[s.projectId],
+            messages: [],
+            progress: null,
+            sessionId: restoredSessionId,
+            historyLoaded: false,
+            hasMoreHistory: true,
+            loadingHistory: false,
+            pinned: pinnedIds.has(s.projectId),
+            completed: false,
+            inputText: '',
+            pendingFiles: [],
+            draftSessionId: restoredSessionId ?? null,
+            cancel: null,
+            kind: 'kind' in s ? s.kind : undefined,
+            crossMeta: 'crossMeta' in s ? s.crossMeta : undefined,
+          };
+        });
 
         setTabs(newTabs);
 
@@ -3264,17 +3420,16 @@ export function ChatPage() {
 
         // 最初のタブの履歴を読み込み + サーバーコンテキスト同期
         // クロスタブは //connect を送らない（他人のマシンの projectId のため、
-        // 自分のセッション再登録という概念自体が無い）。
-        if (shouldSendConnect(initialTab)) {
-          sendCommand(`//connect ${initialTab.projectId}`);
-          suppressConnectRef.current = true;
-        }
+        // 自分のセッション再登録という概念自体が無い。decideProjectSwitchPlan の cross-tab
+        // ガードが同じ結論を返す）。tabsRef はこの時点でまだ setTabs 前の値のため、
+        // fallbackTab に initialTab 自身を渡す（buildSwitchTabLike 参照）。
+        planAndExecuteProjectSwitch(initialTab.projectId, 'mount-restore', sendCommand, { sessionId: initialTab.sessionId, kind: initialTab.kind });
         loadHistory(initialTab.projectId, initialTab.sessionId ?? undefined);
       } catch {
         // 復元失敗は無視
       }
     })();
-  }, [sendCommand, loadHistory]);
+  }, [sendCommand, loadHistory, planAndExecuteProjectSwitch]);
 
   // アクティブタブ取得
   const activeTab = tabs.find(t => t.projectId === activeTabId) ?? null;
@@ -3326,10 +3481,17 @@ export function ChatPage() {
   const setInput = useCallback((text: string) => {
     // 入力欄に何か打った = 「このタブを使う」という意思表示（プレビュータブの昇格条件①）
     if (text.trim()) promoteTab(activeTabId);
-    setTabs(prev => prev.map(t =>
-      t.projectId === activeTabId ? { ...t, inputText: text } : t
-    ));
+    setTabs(prev => prev.map(t => {
+      if (t.projectId !== activeTabId) return t;
+      // 空→非空の遷移時に draftSessionId を確定させる（未確定のまま打ち始めた場合の帰属先）。
+      const draftSessionId = text.trim() && t.draftSessionId == null ? t.sessionId : t.draftSessionId;
+      return { ...t, inputText: text, draftSessionId };
+    }));
   }, [activeTabId, promoteTab]);
+
+  /** いま見えている下書きの添付ファイル（旧: ChatPage 全体のグローバル state。
+   *  2026-11-30: タブ（スレッド）単位の下書きへ移動、composer-draft-rules.ts 参照）。 */
+  const pendingFiles = activeTab?.pendingFiles ?? [];
 
   // アクティブタブの machineId を machineList から導出（DocPanel 用）
   const activeMachineId = (() => {
@@ -3379,6 +3541,18 @@ export function ChatPage() {
         headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
       }).then(r => r.json()).then(data => {
         setSandboxStateMap(prev => ({ ...prev, [activeTabId]: { sandboxEnabled: data.sandboxEnabled, supported: data.supported, reason: data.reason } }));
+      }).catch(() => {});
+    }
+  }, [activeTabId]);
+
+  // 要約スイッチサイクル（2026-11-28）: activeTabId 変更時に要約状態を取得（Project 単位、キャッシュがなければ）
+  useEffect(() => {
+    if (!activeTabId) return;
+    if (replySummaryStateMap[activeTabId] === undefined) {
+      fetch(apiUrl(`/projects/${activeTabId}/reply-summary`), {
+        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+      }).then(r => r.json()).then(data => {
+        setReplySummaryStateMap(prev => ({ ...prev, [activeTabId]: { replySummaryEnabled: data.replySummaryEnabled, keyConfigured: data.keyConfigured } }));
       }).catch(() => {});
     }
   }, [activeTabId]);
@@ -3453,6 +3627,27 @@ export function ChatPage() {
     } catch {
       // 失敗時（409 含む）はロールバック
       setSandboxStateMap(prev => ({ ...prev, [projectId]: current }));
+    }
+  };
+
+  /** 要約スイッチサイクル（2026-11-28）: 要約トグル（Project 単位）。鍵未設定でも押せる（案内は title で出す） */
+  const handleToggleReplySummary = async () => {
+    if (!activeTabId) return;
+    const projectId = activeTabId;
+    const current = replySummaryStateMap[projectId];
+    if (!current) return;
+    const newValue = !current.replySummaryEnabled;
+    setReplySummaryStateMap(prev => ({ ...prev, [projectId]: { ...current, replySummaryEnabled: newValue } }));
+    try {
+      const res = await fetch(apiUrl(`/projects/${projectId}/reply-summary`), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+        body: JSON.stringify({ replySummaryEnabled: newValue }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch {
+      // 失敗時はロールバック
+      setReplySummaryStateMap(prev => ({ ...prev, [projectId]: current }));
     }
   };
 
@@ -3686,8 +3881,12 @@ export function ChatPage() {
   }, [machineList]);
 
   /** アクティブサーバーへの自動登録（#370）・タブグループへの追従（#371）。
-   *  早期return・新規タブ判定より前に必ず呼ぶこと（ref から最新値を読み stale closure を回避）。 */
-  const followActiveServerForProject = useCallback((projectId: string, registerToActiveServer: boolean) => {
+   *  早期return・新規タブ判定より前に必ず呼ぶこと（ref から最新値を読み stale closure を回避）。
+   *  `intent`（2026-12-02）: 'preview'（Pulse の覗き見）では絞り込みの追従（switch/null化）を
+   *  一切行わない。Pulse はどのグループにも属さないプロジェクトを頻繁に覗くため、従来は
+   *  ここで絞り込みが解除され、`tab_order` に溜まった無関係な全タブが一斉に表示されていた
+   *  （`server-filter-rules.ts` 冒頭のコメント参照）。 */
+  const followActiveServerForProject = useCallback((projectId: string, registerToActiveServer: boolean, intent: SelectIntent = 'explicit') => {
     // アクティブサーバーがある場合はプロジェクトを自動登録。
     // 既にタブが開いている（★）場合やアクティブタブ自身のクリックでも登録されるよう、
     // 呼び出し元の早期return・新規タブ判定より前に必ず実行される想定。
@@ -3713,16 +3912,17 @@ export function ChatPage() {
     // 同一レンダー内ではまだ更新前の値のため、ここでの追従判定はスキップする
     // （今まさに追加したプロジェクトを「属していない」と誤判定してしまうため）。
     if (!(registerToActiveServer && currentServerId)) {
-      const srvId = activeServerIdRef.current;
-      if (srvId) {
-        const current = serversRef.current.find(s => s.id === srvId);
-        if (current && current.projectIds.length > 0 && !current.projectIds.includes(projectId)) {
-          const owner = serversRef.current.find(s => s.projectIds.includes(projectId));
-          const nextServerId = owner ? owner.id : null;
-          setActiveServerId(nextServerId);
-          activeServerIdRef.current = nextServerId;
-          settingsApi.saveActiveServer(nextServerId).catch(() => {});
-        }
+      const effectiveIntent: SelectIntent = isServerFilterKeepEnabled() ? intent : 'explicit';
+      const decision = decideServerFollow({
+        activeServerId: activeServerIdRef.current,
+        servers: serversRef.current,
+        projectId,
+        intent: effectiveIntent,
+      });
+      if (decision.action === 'switch') {
+        setActiveServerId(decision.serverId);
+        activeServerIdRef.current = decision.serverId;
+        settingsApi.saveActiveServer(decision.serverId).catch(() => {});
       }
     }
   }, []);
@@ -3754,6 +3954,8 @@ export function ChatPage() {
         pinned: false,
         completed: false,
         inputText: '',
+        pendingFiles: [],
+        draftSessionId: null,
         cancel: null,
       };
       const next = [...tabsRef.current, newTab];
@@ -3774,20 +3976,23 @@ export function ChatPage() {
     }
 
     // サーバーにコンテキスト切り替えを通知（Pulse のプレビュー選択中は切り替えない）。
+    // tabsRef はこの関数内の setTabs(next) 直後でまだ更新前のため、新規タブ作成時
+    // （existingTab が undefined）は fallbackTab に newTab 相当（sessionId:null）を渡す。
     if (!opts?.skipConnect) {
-      suppressConnectRef.current = true;
-      sendCommand(`//connect ${projectId}`);
+      planAndExecuteProjectSwitch(projectId, 'tab-select', sendCommand, existingTab ? undefined : { sessionId: null, kind: undefined });
     }
 
     // 既存タブでセッションIDがあり、履歴未読み込みなら読み込み開始
     if (existingTab?.sessionId && !existingTab.historyLoaded && !existingTab.loadingHistory) {
       loadHistory(projectId, existingTab.sessionId);
     }
-  }, [followActiveServerForProject, resolveProjectLabel, persistTabOrder, sendCommand, loadHistory]);
+  }, [followActiveServerForProject, resolveProjectLabel, persistTabOrder, sendCommand, loadHistory, planAndExecuteProjectSwitch]);
 
-  /** Pulse から会話を開くためのプレビュータブ。別の会話を選ぶまで通常タブには保存しない。 */
+  /** Pulse から会話を開くためのプレビュータブ。別の会話を選ぶまで通常タブには保存しない。
+   *  `'preview'` を渡すため、アクティブサーバーの絞り込みはここでは一切変わらない
+   *  （server-filter-rules.ts 参照。覗いただけでタブバーが広がる既存バグの根治）。 */
   const handleSelectPreviewProject = useCallback((projectId: string) => {
-    followActiveServerForProject(projectId, false);
+    followActiveServerForProject(projectId, false, 'preview');
     const { projectName, machineDisplayName } = resolveProjectLabel(projectId);
     const newTab: Tab = {
       projectId,
@@ -3803,6 +4008,8 @@ export function ChatPage() {
       pinned: false,
       completed: false,
       inputText: '',
+      pendingFiles: [],
+      draftSessionId: null,
       cancel: null,
       preview: true,
     };
@@ -3849,6 +4056,8 @@ export function ChatPage() {
         pinned: false,
         completed: false,
         inputText: '',
+        pendingFiles: [],
+        draftSessionId: null,
         cancel: null,
         kind: 'cross',
         crossMeta: { ownerLabel: meta.ownerLabel, teamName: meta.teamName, origin: meta.origin },
@@ -3870,6 +4079,10 @@ export function ChatPage() {
   /** Pulse の会話をプレビュータブで開き、対象スレッドへ切り替える。 */
   const handleConversationSelect = useCallback(async (item: ConversationFeedItem) => {
     handleSelectPreviewProject(item.projectId);
+    // スレッド宛先バグ根治サイクル（2026-11-30）: REST 応答より先に届きうる `web:session_info`
+    // （ChannelSession push、composer-draft-rules.ts 冒頭のコメント参照）を、ユーザー起点の
+    // 切替として handleSessionInfo に認識させる（session-info-rules.ts の pendingSwitchSessionId）。
+    pendingSwitchSessionIdRef.current = item.sessionId;
     try {
       const result = await sessionsApi.switchThread(item.sessionId, getTabId());
       switchTabToThread(result.projectId, result.sessionId, result.title);
@@ -3888,12 +4101,11 @@ export function ChatPage() {
     activeTabIdRef.current = nextId;
     if (!nextId || !nextTab) return;
     if (shouldSendConnect(nextTab)) {
-      suppressConnectRef.current = true;
-      sendCommand(`//connect ${nextId}`);
+      planAndExecuteProjectSwitch(nextId, 'after-close', sendCommand, { sessionId: nextTab.sessionId, kind: nextTab.kind });
     } else if (!nextTab.historyLoaded && !nextTab.loadingHistory) {
       loadHistory(nextId, undefined);
     }
-  }, [sendCommand, loadHistory]);
+  }, [sendCommand, loadHistory, planAndExecuteProjectSwitch]);
 
   /** タブを閉じる（ピン止めタブは閉じない）。一括クローズ（`handleCloseTabs`）と同じ
    *  `resolveTabClose` 判定・`activateTabAfterClose` 副作用を共有する。 */
@@ -3937,6 +4149,7 @@ export function ChatPage() {
   /** タブのピン止めを切り替え（サーバーにも永続化）。ピン止め＝「このタブを使う」の
    *  意思表示でもあるため、同時にプレビュー状態も解除する（昇格条件③）。 */
   const handleTogglePin = useCallback((projectId: string) => {
+    const wasPreview = tabsRef.current.find(t => t.projectId === projectId)?.preview === true;
     const updated = tabsRef.current.map(t =>
       t.projectId === projectId ? { ...t, pinned: !t.pinned, preview: false } : t
     );
@@ -3946,11 +4159,14 @@ export function ChatPage() {
     const pinnedIds = updated.filter(t => t.pinned).map(t => t.projectId);
     settingsApi.savePinnedTabs(pinnedIds).catch(() => {});
     persistTabOrder(updated);
+    // 2026-12-02: プレビュータブへの★＝昇格でもあるため、ここで初めてアクティブサーバーへ追従する
+    if (wasPreview) followActiveServerForProject(projectId, false, 'explicit');
   }, [persistTabOrder]);
 
   /** タブ名の変更（空文字の場合はリセット）。リネーム＝「このタブを使う」の意思表示でもある
    *  ため、同時にプレビュー状態も解除する（昇格条件④）。 */
   const handleRenameTab = useCallback((projectId: string, newName: string) => {
+    const wasPreview = tabsRef.current.find(t => t.projectId === projectId)?.preview === true;
     const updated = tabsRef.current.map(t =>
       t.projectId === projectId
         ? { ...t, customName: newName || undefined, preview: false }
@@ -3966,6 +4182,8 @@ export function ChatPage() {
     settingsApi.saveTabNames(names).catch(() => {});
     // プレビュー解除が tab_order に反映されるよう保存する
     persistTabOrder(updated);
+    // 2026-12-02: リネームもプレビュー昇格の一種のため、ここで初めてアクティブサーバーへ追従する
+    if (wasPreview) followActiveServerForProject(projectId, false, 'explicit');
   }, [persistTabOrder]);
 
   /** タブの並べ替え（ドラッグ&ドロップ）。
@@ -3978,9 +4196,12 @@ export function ChatPage() {
   const handleReorderTabs = useCallback((fromId: string, toId: string, side: DropSide) => {
     const reordered = reorderTabsById(tabsRef.current, fromId, toId, side);
     if (reordered === tabsRef.current) return;
+    const wasPreview = tabsRef.current.find(t => t.projectId === fromId)?.preview === true;
     const updated = promoteTabById(reordered, fromId);
     setTabs(updated);
     persistTabOrder(updated);
+    // 2026-12-02: D&D で動かした＝昇格でもあるため、ここで初めてアクティブサーバーへ追従する
+    if (wasPreview) followActiveServerForProject(fromId, false, 'explicit');
   }, [persistTabOrder]);
 
   // -----------------------------------------------------------------------
@@ -4020,15 +4241,14 @@ export function ChatPage() {
     // クロスタブは構造的に Server グループへ登録されない想定だが、念のため同じガードを通す
     // （#370 由来の汎用ハンドラ群のうち `//connect` を撃つ 5 箇所は全てガードする方針）。
     if (shouldSendConnect(nextTab)) {
-      suppressConnectRef.current = true;
-      sendCommand(`//connect ${nextTab.projectId}`);
+      planAndExecuteProjectSwitch(nextTab.projectId, 'server-select', sendCommand, { sessionId: nextTab.sessionId, kind: nextTab.kind });
       if (nextTab.sessionId && !nextTab.historyLoaded && !nextTab.loadingHistory) {
         loadHistory(nextTab.projectId, nextTab.sessionId);
       }
     } else if (!nextTab.historyLoaded && !nextTab.loadingHistory) {
       loadHistory(nextTab.projectId, undefined);
     }
-  }, [sendCommand, loadHistory]);
+  }, [sendCommand, loadHistory, planAndExecuteProjectSwitch]);
 
   /** サーバーを新規作成 */
   const handleCreateServer = useCallback((name: string) => {
@@ -4086,21 +4306,51 @@ export function ChatPage() {
   /** アクティブサーバー */
   const activeServer = servers.find(s => s.id === activeServerId) ?? null;
 
-  /** タブバーに表示するタブ（サーバーでフィルタ）。
+  /** タブバーに表示するタブ（サーバーでフィルタ）。判定本体は `selectVisibleTabs`（server-filter-rules.ts）。
    *  空のサーバー（projectIds が空）は絞り込み意図を持たないため、フィルタせず全タブを表示する
    *  （新規作成直後の空サーバーが自動選択されてタブバーが消え、D&D の唯一のドラッグ元を失う問題への対処、#369）。
-   *  アクティブタブの例外表示は行わない（他サーバーのタブが残る #369 のリグレッション、本修正で撤去）。
-   *  代わりに activeServerId / activeTabId の整合は handleSelectServer / handleSelectProject / マウント時復元の
+   *  絞り込み中でもプレビュータブ（Pulse の覗き見）1枚だけは例外的に表示する
+   *  （2026-12-02: 覗いただけでタブバーが広がるバグの対策として絞り込み追従自体を止めたため、
+   *  覗いたタブ自体が隠れないようにする側のケア。#369 の「他グループのタブが残る」退行は、
+   *  プレビューが不変条件として最大1枚である限り構造的に再発しない）。
+   *  activeServerId / activeTabId の整合は handleSelectServer / handleSelectProject / マウント時復元の
    *  3 経路で貼り替えることで担保する（#371）。 */
-  const visibleTabs = activeServerId && activeServer && activeServer.projectIds.length > 0
-    ? tabs.filter(t => activeServer.projectIds.includes(t.projectId))
-    : tabs;
+  const visibleTabs = selectVisibleTabs({
+    tabs,
+    activeServerProjectIds: activeServerId && activeServer ? activeServer.projectIds : null,
+    activeTabId,
+  });
 
-  /** ファイルを pendingFiles に追加（クロスタブは添付非対応。decideComposerCapabilities 参照） */
+  /** ファイルをアクティブタブの下書き添付に追加（クロスタブは添付非対応。decideComposerCapabilities 参照）。
+   *  2026-11-30: 下書きのスレッド単位化に伴い、グローバル state ではなく Tab.pendingFiles に書く。
+   *  `await` を挟むため、変換中にタブが切り替わっても正しいタブへ入るよう projectId を先に捕まえる
+   *  （sessionId まで厳密一致を求めると「切替中に貼った画像が黙って捨てられる」無言のデータ損失に
+   *  なるため、v1 は projectId 一致のみで妥協する）。 */
   const addFiles = async (fileList: File[]) => {
     if (!decideComposerCapabilities(activeTab).allowFiles) return;
+    const targetProjectId = activeTabId;
+    if (!targetProjectId) return;
     const attachments = await Promise.all(fileList.map(fileToAttachment));
-    setPendingFiles(prev => [...prev, ...attachments]);
+    let rejectedCount = 0;
+    let reason: 'count' | 'bytes' | undefined;
+    setTabs(prev => prev.map(t => {
+      if (t.projectId !== targetProjectId) return t;
+      const result = appendDraftFiles(t.pendingFiles, attachments);
+      rejectedCount = result.rejected.length;
+      reason = result.reason;
+      return { ...t, pendingFiles: result.files };
+    }));
+    if (rejectedCount > 0) {
+      setAttachNotice(
+        reason === 'count'
+          ? `添付は1件の下書きにつき最大${DEFAULT_DRAFT_LIMITS.maxFilesPerDraft}枚までです（${rejectedCount}件を追加できませんでした）`
+          : `添付の合計サイズが上限を超えるため、${rejectedCount}件を追加できませんでした`
+      );
+    } else {
+      setAttachNotice(null);
+    }
+    // 画像を貼るのも「このタブを使う」意思表示（プレビュータブの昇格条件）
+    promoteTab(targetProjectId);
   };
 
   const handleSend = () => {
@@ -4128,6 +4378,30 @@ export function ChatPage() {
       if (caseGuard === 'need-case') caseInputRef.current?.focus();
       return;
     }
+
+    // スレッド宛先バグ根治サイクル（2026-11-30）: 左のハイライト（tab.sessionId）と窓の中身
+    // （tab.historySessionId）が食い違っている間は、どちらかを推測して送らず拒否する
+    // （誤配送より送信拒否を優先。doc/devlog/2026-11-30_thread_target.md 参照）。
+    // クロスタブ（web:cross:ask、専用フレーム）は対象外（sessionId の概念自体が無い）。
+    let sendTargetSessionId: string | undefined;
+    if (!isCross) {
+      const sendTarget = decideSendTarget({
+        enabled: isThreadTargetFlagEnabled(),
+        tabSessionId: activeTab?.sessionId,
+        historySessionId: activeTab?.historySessionId,
+        loadingHistory: activeTab?.loadingHistory ?? false,
+      });
+      if (sendTarget.kind === 'blocked') {
+        setAttachNotice(t(sendBlockedMessageKey(sendTarget.reason)));
+        // 自己修復: 窓を現在のハイライト先スレッドの最新状態へ合わせ直す
+        if (activeTabId && activeTab?.sessionId) {
+          loadHistory(activeTabId, activeTab.sessionId, 'replace');
+        }
+        return;
+      }
+      sendTargetSessionId = sendTarget.sessionId;
+    }
+
     sendingRef.current = true;
     const sendText = text || pendingFiles.map(f => f.filename).join(', ');
 
@@ -4154,10 +4428,14 @@ export function ChatPage() {
       // 一切通らないため e/k/a/testflight/`//connect` 等は文字列として宛先に渡るだけになる。
       sendCrossAsk(activeTabId, sendText);
     } else {
-      sendCommand(sendText, hasFiles ? pendingFiles : undefined, activeTabId || undefined);
+      sendCommand(sendText, hasFiles ? pendingFiles : undefined, activeTabId || undefined, sendTargetSessionId);
     }
-    setInput('');
-    setPendingFiles([]);
+    // inputText/pendingFiles のクリアは1回の setTabs にまとめる（旧実装はグローバル添付 state の
+    // クリアと入力欄クリアの2回に分かれていたが、添付がタブ単位になったため統合する）。
+    setTabs(prev => prev.map(t =>
+      t.projectId === activeTabId ? { ...t, inputText: '', pendingFiles: [] } : t
+    ));
+    setAttachNotice(null);
     // 次フレームで送信ガードを解除
     requestAnimationFrame(() => { sendingRef.current = false; });
   };
@@ -4180,7 +4458,18 @@ export function ChatPage() {
       connected,
     });
     if (decision.send) {
-      const ok = sendCommand('k', undefined, activeTabId);
+      // スレッド宛先バグ根治サイクル（2026-11-30）: handleSend と同じ fail-closed 判定を通す。
+      const sendTarget = decideSendTarget({
+        enabled: isThreadTargetFlagEnabled(),
+        tabSessionId: activeTab.sessionId,
+        historySessionId: activeTab.historySessionId,
+        loadingHistory: activeTab.loadingHistory,
+      });
+      if (sendTarget.kind === 'blocked') {
+        setAttachNotice(t(sendBlockedMessageKey(sendTarget.reason)));
+        return;
+      }
+      const ok = sendCommand('k', undefined, activeTabId, sendTarget.sessionId);
       if (!ok) return; // WS 断で送れなかった場合は state を進めない
     }
     setTabs(prev => prev.map(t =>
@@ -4387,6 +4676,20 @@ export function ChatPage() {
                 </label>
               );
             })()}
+            {/* 要約スイッチサイクル（2026-11-28）: 要約トグルスイッチ（Project 単位）。常に押せる + title に状態/案内 */}
+            {activeTabId && replySummaryStateMap[activeTabId] !== undefined && (() => {
+              const replySummaryState = replySummaryStateMap[activeTabId];
+              const { titleKey } = decideReplySummaryToggle(replySummaryState);
+              return (
+                <label className="flex items-center gap-1 ml-1 cursor-pointer" title={t(titleKey)}>
+                  <span className={`text-xs ${replySummaryState.replySummaryEnabled ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.replySummary')}</span>
+                  <div className="relative" onClick={handleToggleReplySummary}>
+                    <div className={`w-8 h-4 rounded-full transition-colors ${replySummaryState.replySummaryEnabled ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
+                    <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${replySummaryState.replySummaryEnabled ? 'translate-x-4' : ''}`}></div>
+                  </div>
+                </label>
+              );
+            })()}
           </div>
           <div className="flex items-center gap-2">
           </div>
@@ -4422,6 +4725,8 @@ export function ChatPage() {
               <ThreadList
                 projectId={activeTab?.projectId}
                 currentSessionId={activeTab?.sessionId ?? null}
+                displayedSessionId={activeTab?.historySessionId ?? null}
+                onSwitchStart={(sessionId) => { pendingSwitchSessionIdRef.current = sessionId; }}
                 onSelect={handleThreadSelect}
                 onCreate={handleThreadCreate}
                 refreshToken={threadRefreshToken}
@@ -4550,10 +4855,21 @@ export function ChatPage() {
               <div ref={messagesEndRef} />
             </div>
 
+            {/* 添付の上限超過案内（無音で捨てない） */}
+            {attachNotice && (
+              <p className="px-4 pt-2 text-xs text-red-400 bg-[var(--bg-secondary)]">{attachNotice}</p>
+            )}
+
             {/* 添付プレビュー */}
             <AttachmentPreview
               files={pendingFiles}
-              onRemove={(i) => setPendingFiles(prev => prev.filter((_, idx) => idx !== i))}
+              onRemove={(i) => {
+                const targetProjectId = activeTabId;
+                if (!targetProjectId) return;
+                setTabs(prev => prev.map(t =>
+                  t.projectId === targetProjectId ? { ...t, pendingFiles: removeDraftFile(t.pendingFiles, i) } : t
+                ));
+              }}
               onImageClick={setLightboxImage}
             />
 

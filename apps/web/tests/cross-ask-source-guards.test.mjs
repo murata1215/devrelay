@@ -20,27 +20,41 @@ function readSource(relPath) {
   return readFileSync(path.join(webRoot, relPath), 'utf8');
 }
 
-describe('ChatPage.tsx: sendCommand(`//connect ...`) は既知の箇所数で、全て shouldSendConnect ガード配下にある', () => {
+describe('ChatPage.tsx: `//connect` 送出は planAndExecuteProjectSwitch() 経由に一本化されている（スレッド宛先バグ根治サイクル 2026-11-30）', () => {
   const source = readSource('src/pages/ChatPage.tsx');
 
-  // `//connect ` を含む sendCommand(Ref.current) 呼び出し行を全て抽出する。
-  const connectCallRegex = /send(?:Command|CommandRef\.current)\(`\/\/connect \$\{[^}]+\}`\)/g;
-  const matches = [...source.matchAll(connectCallRegex)];
+  // 旧実装（5 箇所の生 sendCommand('//connect ...')、各々 shouldSendConnect() で個別ガード）は
+  // decideProjectSwitchPlan()（project-connect-rules.ts、cross-tab ガードを内包）を介した
+  // planAndExecuteProjectSwitch() 1 本に統合された。生の //connect 呼び出しが復活していないか、
+  // 呼び出し元が全て新しい一本化経路を通っているかを固定する。
+  const rawConnectCallRegex = /send(?:Command|CommandRef\.current|ConnectFn)\(`\/\/connect \$\{[^}]+\}`\)/g;
+  const rawMatches = [...source.matchAll(rawConnectCallRegex)];
+  const planCallRegex = /planAndExecuteProjectSwitch\(/g;
+  const planMatches = [...source.matchAll(planCallRegex)];
 
-  test('既知の 5 箇所からちょうど 5 件ヒットする（増減したら本テストの更新が必要）', () => {
-    assert.equal(matches.length, 5, `expected 5 //connect call sites, found ${matches.length}`);
+  test('生の //connect 呼び出しは executeProjectSwitchPlan 内の2箇所（ws-connect 本流・404 フォールバック）のみ', () => {
+    assert.equal(rawMatches.length, 2, `expected 2 raw //connect call sites (inside executeProjectSwitchPlan), found ${rawMatches.length}`);
   });
 
-  test('各呼び出しの直前 400 文字以内に shouldSendConnect( への参照がある', () => {
-    for (const m of matches) {
-      const idx = m.index ?? 0;
-      const before = source.slice(Math.max(0, idx - 400), idx);
-      assert.match(
-        before,
-        /shouldSendConnect\(/,
-        `call site at offset ${idx} is not guarded by shouldSendConnect(): ...${before.slice(-120)}`,
-      );
+  test('生の //connect 呼び出しは両方とも executeProjectSwitchPlan の定義より後ろにある（定義元の一本化を維持）', () => {
+    const defIdx = source.indexOf('const executeProjectSwitchPlan = useCallback');
+    assert.ok(defIdx > 0, 'executeProjectSwitchPlan not found');
+    for (const m of rawMatches) {
+      assert.ok((m.index ?? 0) > defIdx, 'raw //connect call must be inside executeProjectSwitchPlan');
     }
+  });
+
+  test('旧5箇所（タブ選択・クローズ後・サーバー選択・マウント復元・再接続）が全て planAndExecuteProjectSwitch( を呼ぶ（ちょうど5件）', () => {
+    assert.equal(planMatches.length, 5, `expected 5 planAndExecuteProjectSwitch( call sites, found ${planMatches.length}`);
+  });
+
+  test('planAndExecuteProjectSwitch 内で decideProjectSwitchPlan の呼び出しが executeProjectSwitchPlan の呼び出しより前にある（cross-tab ガードが生 //connect 送出より先に効く）', () => {
+    const idx = source.indexOf('const planAndExecuteProjectSwitch = useCallback');
+    assert.ok(idx > 0, 'planAndExecuteProjectSwitch not found');
+    const body = source.slice(idx, idx + 800);
+    const decideIdx = body.indexOf('decideProjectSwitchPlan(');
+    const execIdx = body.indexOf('executeProjectSwitchPlan(');
+    assert.ok(decideIdx > 0 && execIdx > 0 && decideIdx < execIdx);
   });
 });
 
@@ -59,7 +73,9 @@ describe('ChatPage.tsx: クロスユーザー Team Phase C の配線', () => {
     assert.ok(idx > 0, 'handleSend not found');
     // 本家マージ（2026-11-21）: 会社側の案件必須ガード（decideCaseGuard）が handleSend の先頭に入り
     // sendCrossAsk の呼び出し位置が後ろにずれたため、検査範囲を 1500 → 2500 文字に広げた。
-    const body = source.slice(idx, idx + 2500);
+    // スレッド宛先バグ根治サイクル（2026-11-30）: handleSend に decideSendTarget() による
+    // fail-closed 判定が追加され、さらに後ろにずれたため 2500 → 3000 文字に広げた。
+    const body = source.slice(idx, idx + 3000);
     assert.match(body, /sendCrossAsk\(/);
   });
 

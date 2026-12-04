@@ -7,6 +7,10 @@
  *   （費用の持ち主を「各自の作業は各自の財布で」と明確にするため）。
  * - 失敗・鍵未設定はすべて握りつぶして null を返す（呼び出し側は元の本文を使う＝情報を落とさない）。
  * - 成功したら `Message.summary` に保存する（履歴 API 再取得時に再要約しないため）。
+ *
+ * 要約スイッチサイクル（2026-11-28）: `projectReplySummaryEnabled` が false なら呼び出し側の
+ * 判定ミスがあっても必ず null を返す（課金する AI 呼び出しの直前に置く最後の砦。
+ * `decideSandboxDispatch` と同じ fail-closed の考え方）。
  */
 
 import { prisma } from '../db/client.js';
@@ -26,9 +30,11 @@ let loggedNoKey = false;
  * @param input.messageId 要約を保存する対象の `Message.id`
  * @param input.sessionId セッションの持ち主（個人キー解決用）
  * @param input.content 要約対象の本文
- * @returns 要約文。鍵未設定・生成失敗・検証 NG のいずれかなら null（呼び出し側は元の本文を使う）
+ * @param input.projectReplySummaryEnabled `Project.replySummaryEnabled`（呼び出し側で解決済みの値をそのまま渡す。最後の砦）
+ * @returns 要約文。スイッチ OFF・鍵未設定・生成失敗・検証 NG のいずれかなら null（呼び出し側は元の本文を使う）
  */
-export async function generateReplySummary(input: { messageId: string; sessionId: string; content: string }): Promise<string | null> {
+export async function generateReplySummary(input: { messageId: string; sessionId: string; content: string; projectReplySummaryEnabled: boolean }): Promise<string | null> {
+  if (!input.projectReplySummaryEnabled) return null;
   try {
     const session = await prisma.session.findUnique({ where: { id: input.sessionId }, select: { userId: true } });
     if (!session) return null;

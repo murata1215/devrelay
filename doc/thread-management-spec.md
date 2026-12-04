@@ -80,6 +80,24 @@ plan ファイルの S1〜S8 を全て **sessionId キー**に直す。
   切替時に明示的にクリアする必要がある（`apps/web/src/lib/thread-switch-rules.ts` の
   `buildThreadSwitchPatch()` が担う）。この観点が抜けていたため、新規スレッド作成直後に
   前スレッドの実行中進捗がそのまま表示され続ける不具合が発生した
+- 受け入れ条件（2026-11-30 追記）: **同一タブでスレッドを切り替えたとき**、入力欄の打ちかけテキストと
+  貼り付けた添付ファイルが前スレッドのまま残らないこと（切替後は空になり、前スレッドへ戻ると復元される）。
+  `sessionId` はサーバー主導（`POST /api/sessions/:id/switch` の WS push が REST 応答より先に届く・
+  他ブラウザからの切替のファンアウト）で下書きと無関係に書き換わることがあるため、退避・復元のキーには
+  `sessionId` ではなく別持ちの `Tab.draftSessionId` を使う（`apps/web/src/lib/composer-draft-rules.ts` の
+  `parkAndRestoreDraft()` が担う。詳細は `rules/project.md` 「入力下書き」節参照）
+- 受け入れ条件（スレッド宛先バグ根治サイクル、2026-11-30 追記）: **左のスレッド一覧のハイライトと、
+  チャット窓の中身と、実際に AI プロンプトが送られるスレッドの 3 つが常に一致すること**。
+  従来は `web:command` の payload に宛先スレッドが一切含まれず、サーバーが `ChannelSession.currentSessionId`
+  （ブラウザタブ単位で1本のみ）だけで宛先を決めていたため、`//connect` の無言フォールバック
+  （`decideConnectTarget()` が候補に無い選択スレッドを「最新 active」へ落とす）や `handleSessionInfo`
+  の本文再読込漏れが重なると、ユーザーが見ていないスレッドへ AI プロンプトが送られる・窓とハイライトが
+  食い違ったまま放置される事故が起きていた。本サイクルで「クライアントが見ているスレッドが宛先の正。
+  ずれていたら推測で送らず拒否する」（fail-closed）方針に変更した
+  （`apps/server/src/services/thread-target-guard.ts` の宛先検証、`apps/web/src/lib/{project-connect-rules,
+  send-target-rules,session-info-rules}.ts`。キルスイッチ `DEVRELAY_WEB_COMMAND_TARGET`/
+  `DEVRELAY_SESSION_INFO_SELF_ONLY`（サーバー、既定ON）+ `devrelay-thread-target`（WebUI、localStorage）。
+  詳細 `doc/devlog/2026-11-30_thread_target.md`）
 
 ### 3.2 API（新規 / 変更）
 

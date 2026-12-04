@@ -12,13 +12,30 @@
  * 十分長い元文は常に個人の AI プロバイダー設定で要約し、共有ページには元文を出す。
  */
 
+import { prisma } from '../db/client.js';
 import { isEphemeralSessionId } from './thread-scope.js';
 import { isBriefReplyEnabled } from './brief-reply-rules.js';
 import { isResponseShareEnabled, isShareExpired, buildShareUrl, daysRemaining } from './response-share-rules.js';
 import { ensureShareToken, resolveShareTtlDaysForSession } from './response-share.js';
 import { cleanAiResponse } from './response-split-rules.js';
-import { isReplySummaryEnabled, resolveSummaryMinChars, shouldSummarize } from './reply-summary-rules.js';
+import { isReplySummaryEnabled, resolveSummaryMinChars, shouldSummarize, decideReplySummaryGate } from './reply-summary-rules.js';
 import { generateReplySummary } from './reply-summary.js';
+
+/**
+ * 要約スイッチサイクル（2026-11-28）: セッションが属するプロジェクトの `replySummaryEnabled` を読む。
+ * 既定 false（未確認・DB 失敗時も false。安全側＝要約せず元文をそのまま返す経路に倒す）。
+ */
+async function resolveProjectReplySummaryEnabled(sessionId: string): Promise<boolean> {
+  try {
+    const session = await prisma.session.findUnique({
+      where: { id: sessionId },
+      select: { project: { select: { replySummaryEnabled: true } } },
+    });
+    return !!session?.project?.replySummaryEnabled;
+  } catch {
+    return false;
+  }
+}
 
 export interface DeliveryContent {
   /** チャット/WebUI に表示する本文（詳細を分けられた場合は人間向け本文のみ）。 */
@@ -45,13 +62,15 @@ export async function resolveLiveDeliveryContent(
   const original = cleanAiResponse(rawContent);
   const ephemeral = isEphemeralSessionId(sessionId);
   const minChars = resolveSummaryMinChars(process.env.DEVRELAY_REPLY_SUMMARY_MIN_CHARS);
+  // 一時セッション・messageId 無しは従来どおり問い合わせ自体を省略する（不要な DB アクセスを増やさない）。
+  const projectReplySummaryEnabled = !ephemeral && !!messageId ? await resolveProjectReplySummaryEnabled(sessionId) : false;
   if (
-    isReplySummaryEnabled(process.env.DEVRELAY_REPLY_SUMMARY) &&
+    decideReplySummaryGate({ envEnabled: isReplySummaryEnabled(process.env.DEVRELAY_REPLY_SUMMARY), projectEnabled: projectReplySummaryEnabled }) &&
     messageId &&
     !ephemeral &&
     shouldSummarize({ length: original.length, minChars })
   ) {
-    const summary = await generateReplySummary({ messageId, sessionId, content: original });
+    const summary = await generateReplySummary({ messageId, sessionId, content: original, projectReplySummaryEnabled });
     if (summary) {
       if (isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE)) {
         try {
