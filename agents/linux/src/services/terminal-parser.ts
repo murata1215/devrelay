@@ -687,6 +687,11 @@ export function parseSessionJsonlUsage(projectPath: string, sessionId: string): 
       try {
         const entry = JSON.parse(line);
         if (entry.type !== 'assistant' || !entry.message) continue;
+        // 使用モデル誤判定根治サイクル（2026-12-03）: サブエージェント（Task）の応答は
+        // JSONL トランスクリプトに `isSidechain:true` として記録される。これを除外しないと
+        // JSONL の最後の行がたまたまサブエージェント（Haiku 等）の応答だった場合に、
+        // そのモデル名が `lastModel`（= usageData.model）として採用されてしまう。
+        if (entry.isSidechain === true) continue;
 
         const msg = entry.message;
         // モデル名を取得（assistant 行ごとに記録、最後のものを採用）

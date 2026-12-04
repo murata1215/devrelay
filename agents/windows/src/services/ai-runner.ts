@@ -474,8 +474,17 @@ export interface AiRunResult {
 // Active AI sessions: sessionId -> AiSession
 const activeSessions = new Map<string, AiSession>();
 
-/** AI出力コールバック。isComplete=true の場合、usageData に使用量データが含まれる */
-type OutputCallback = (output: string, isComplete: boolean, usageData?: AiUsageData, extractedSessionId?: string, stopReason?: string) => void;
+/**
+ * AI出力コールバック。isComplete=true の場合、usageData に使用量データが含まれる。
+ *
+ * 2026-12-02 根治: 第6引数 contextUsage は isComplete=true の成功完了時にのみ渡す想定の placeholder。
+ * Windows は Claude を spawn（stream-json 経由）で実行するため、output-parser.ts の修正により
+ * 正しいコンテキスト占有率を自前算出できなくなった（SDK の Query.getContextUsage() に相当する
+ * 手段が CLI 標準出力からは得られないため）。本フィールドは linux/macos との型パリティのために
+ * 残すが、Windows では常に undefined のまま（＝コンテキスト警告は Windows では当面表示されない。
+ * 壊れた指標を出し続けるより安全という判断。詳細 `doc/devlog/` 参照）。
+ */
+type OutputCallback = (output: string, isComplete: boolean, usageData?: AiUsageData, extractedSessionId?: string, stopReason?: string, contextUsage?: ContextUsage) => void;
 
 /**
  * Find the full path to claude command on Windows

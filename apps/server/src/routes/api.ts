@@ -47,7 +47,7 @@ import { resetCrossAskMemory, purgeCrossAskScopesForRevokedGrant } from '../serv
 import { requireSystemAdmin, type MinimalRequest } from '../services/system-admin.js';
 import archiver from 'archiver';
 import { DEFAULT_RULES_TEMPLATE } from '../services/agreement-template.js';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, DEFAULT_ALLOWED_TOOLS_WINDOWS, type AiTool, resolveMessageCost } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, DEFAULT_ALLOWED_TOOLS_WINDOWS, type AiTool, resolveMessageCost, resolveDisplayModel } from '@devrelay/shared';
 import {
   getLinkedPlatforms,
   validateAndConsumeLinkCode,
@@ -1747,7 +1747,11 @@ export async function apiRoutes(app: FastifyInstance) {
           const durationMs = data.durationMs ?? 0;
 
           usageInfo = {
-            model: data.model ?? null,
+            // 使用モデル誤判定根治サイクル（2026-12-03）: `data.model` は旧 Agent の「先頭キー」
+            // 方式で誤判定されている可能性があるため、`resolveDisplayModel()` で読み出し時に
+            // 補正する（DB の `usageData` 自体は書き換えない）。コスト計算（`resolveMessageCost`）
+            // には手を入れない方針のため、この補正は Model 表示にのみ影響する。
+            model: resolveDisplayModel(data),
             inputTokens,
             outputTokens,
             cacheReadTokens,
@@ -2571,10 +2575,18 @@ export async function apiRoutes(app: FastifyInstance) {
       const cacheReadTokens = data.usage?.cache_read_input_tokens ?? 0;
       const cacheCreationTokens = data.usage?.cache_creation_input_tokens ?? 0;
       const durationMs = data.durationMs ?? 0;
-      const model = data.model ?? null;
+      // 使用モデル誤判定根治サイクル（2026-12-03）: 旧 Agent の「先頭キー」方式で誤判定された
+      // 既存 DB 行を読み出し時に補正する（DB の usageData 自体は書き換えない）。
+      const model = resolveDisplayModel(data);
       // 料金可視化サイクル: Claude は SDK 実額（costUSD）、Devin は usageData.tool==='devin' かつ
       // 単価判明時のみ推定値（トークン×公開単価）。それ以外（単価不明・旧データ）は null のまま
       // 返す（$0.00 と誤解させないため。フロント側で「-」表示にする）。
+      // コスト計算は本サイクルの対象外とし、従来どおり usageData.model をそのまま解決させる
+      // （Model 表示の補正とは独立。理由: SDK の modelUsage がスレッド累計の可能性があり
+      // （sdk.d.ts の説明文参照）、補正後の model で costUSD を引き直すと金額が跳ね上がる
+      // 恐れがあるため。実機 DB 確認では同一スレッド内の costUSD は単調増加しておらず
+      // 累計ではなさそうだが、断定するにはより広いサンプルでの確認が要るため、金額は今回
+      // 一切変更しない方針にした）。
       const cost = resolveMessageCost(aiMsg.usageData as any);
 
       // 同一セッション内で AI メッセージの直前にある user メッセージを探す

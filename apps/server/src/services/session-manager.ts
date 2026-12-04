@@ -36,6 +36,7 @@ import { endReviewRun } from './review-run-state.js';
 import { resolveChatSessionId } from './thread-routing.js';
 import { inFlightTurns } from './in-flight-turns.js';
 import { isUpdateBusyGuardEnabled } from './update-busy-rules.js';
+import { isRearmRequireInFlightEnabled, shouldRearmTracker } from './late-output-rules.js';
 // import { sendLineMessage } from '../platforms/line.js';
 
 // Active sessions: sessionId -> Session participants
@@ -611,6 +612,11 @@ async function onProgressTimeout(sessionId: string): Promise<void> {
  * 定期実行時点でその時の `sessionParticipants` に配信される）。
  *
  * `DEVRELAY_PROGRESS_REARM=0` で無効化できる（従来どおり出力を捨てるだけに戻すキルスイッチ）。
+ *
+ * 追補（2026-12-02）: 「AI実行完了後に届いた、完了とは無関係の遅延出力」でゴーストの tracker が
+ * 作られてしまう事故が実機で発生したため、実行中ターン台帳（`inFlightTurns`）にこのセッションの
+ * エントリが無い（＝サーバー視点では既にターンが完了している）ときは再武装しない
+ * （`shouldRearmTracker()`、`DEVRELAY_REARM_REQUIRE_INFLIGHT=0` で無効化できる）。
  */
 export async function ensureTrackerForLateOutput(sessionId: string): Promise<ProgressTracker | null> {
   if (process.env.DEVRELAY_PROGRESS_REARM === '0') return null;
@@ -622,6 +628,17 @@ export async function ensureTrackerForLateOutput(sessionId: string): Promise<Pro
   // （上書きすると出力を取りこぼす可能性があるため）。
   const raced = progressTrackers.get(sessionId);
   if (raced) return raced;
+
+  const turnInFlight = tracker.machineId != null
+    && inFlightTurns.getStartedAt(tracker.machineId, sessionId) !== undefined;
+  if (!shouldRearmTracker({
+    requireInFlightEnabled: isRearmRequireInFlightEnabled(process.env.DEVRELAY_REARM_REQUIRE_INFLIGHT),
+    inFlightTurnsTracked: isUpdateBusyGuardEnabled(process.env.DEVRELAY_UPDATE_BUSY_GUARD),
+    turnInFlight,
+  })) {
+    console.log(`🔇 Not re-arming progress tracker for session ${sessionId} (no in-flight turn recorded, late output dropped)`);
+    return null;
+  }
 
   tracker.updateInterval = setInterval(() => {
     updateProgressMessages(sessionId);

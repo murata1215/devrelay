@@ -1019,28 +1019,29 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
 
   // #291-B: コンテキスト使用率が閾値超過なら1回だけ警告（x で履歴クリア誘導）。
   // 使用率が閾値未満に戻ったら（x 後など）フラグをリセットして再警告を許可する。
-  const maybeWarnContext = (usage?: ContextUsage): void => {
-    if (!usage) return;
+  //
+  // 2026-12-02 根治: 従来はここで sendMessage() を直接呼び、完了メッセージ（isComplete:true）の
+  // **後**に独立した isComplete:false の出力として送っていた。サーバー側は完了時点で進捗トラッカーを
+  // 破棄済みのため、この遅れた出力が `ensureTrackerForLateOutput()`（再起動耐性サイクル）によって
+  // ゴーストの進捗トラッカーとして再武装され、「処理中... N分経過」がハードタイムアウト
+  // （既定150分）まで延々と表示され続ける事故があった（実機で確認）。
+  // ここでは sendMessage を呼ばず文字列（空文字=警告なし）を返すだけにし、呼び出し側が
+  // **完了メッセージ本文に連結**する（新しいメッセージを一切作らない）。
+  const buildContextWarningSuffix = (usage?: ContextUsage): string => {
+    if (!usage) return '';
     if (isContextWarning(usage, CONTEXT_WARN_THRESHOLD)) {
-      if (sessionInfo.contextWarned) return; // 既に警告済みならスパム防止
+      if (sessionInfo.contextWarned) return ''; // 既に警告済みならスパム防止
       sessionInfo.contextWarned = true;
       const isHard = usage.percentage >= CONTEXT_HARD_THRESHOLD;
       const warnBody = isHard
         ? `⚠️ コンテキスト ${usage.percentage}%（上限間近）。次の指示で上限超過・応答劣化の恐れがあります。今すぐ \`x\` で履歴をクリアしてください（作業状況は CLAUDE.md に記録済みか確認）。`
         : `⚠️ コンテキスト ${usage.percentage}%。作業状況を CLAUDE.md に記録し、\`x\` で履歴クリアを推奨します。`;
-      sendMessage({
-        type: 'agent:ai:output',
-        payload: {
-          machineId: currentConfig!.machineId,
-          sessionId,
-          output: warnBody,
-          isComplete: false,
-        },
-      });
-      log.warn(`Context warning sent (${usage.percentage}%, hard=${isHard})`);
+      log.warn(`Context warning appended to completion (${usage.percentage}%, hard=${isHard})`);
+      return `\n\n${warnBody}`;
     } else if (usage.percentage < CONTEXT_WARN_THRESHOLD && sessionInfo.contextWarned) {
       sessionInfo.contextWarned = false;
     }
+    return '';
   };
 
   // プロンプトサイズの詳細ログ（原因特定用）
@@ -1142,7 +1143,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
       sessionInfo.aiTool,
       sessionInfo.claudeSessionId,
       currentConfig,
-      async (output, isComplete, usageData, extractedSessionId) => {
+      async (output, isComplete, usageData, extractedSessionId, _stopReason, contextUsage) => {
         // #276: ⏳ 始まりは進捗専用チャンク。サーバーへは流す（進捗ボックス表示 + タイムアウトリセット）が、
         // 最終保存メッセージ responseText には含めない（最終回答の汚染防止）。
         if (!output.startsWith('⏳')) {
@@ -1178,7 +1179,9 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
             payload: {
               machineId: currentConfig!.machineId,
               sessionId,
-              output: responseText + skippedOutputNotice,  // Send full accumulated response (+ skip notice for the user)
+              // #291-B: コンテキスト警告は完了後の別メッセージとして追送せず、同じ完了メッセージの
+              // 末尾に連結する（根治の詳細は buildContextWarningSuffix() の JSDoc 参照）。
+              output: responseText + skippedOutputNotice + buildContextWarningSuffix(contextUsage),  // Send full accumulated response (+ skip notice for the user)
               isComplete,
               files: files.length > 0 ? files : undefined,
               usageData,  // AI 使用量データ（DB 保存用）
@@ -1277,7 +1280,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
         sessionInfo.aiTool,
         sessionInfo.claudeSessionId,
         currentConfig,
-        async (output, isComplete, usageData, extractedSessionId) => {
+        async (output, isComplete, usageData, extractedSessionId, _stopReason, contextUsage) => {
           // #276: ⏳ 始まりは進捗専用チャンク（最終保存メッセージには含めない）。
           if (!output.startsWith('⏳')) {
             responseText += output;
@@ -1308,7 +1311,9 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
               payload: {
                 machineId: currentConfig!.machineId,
                 sessionId,
-                output: responseText + skippedOutputNotice,
+                // #291-B: コンテキスト警告は完了後の別メッセージとして追送せず、同じ完了メッセージの
+                // 末尾に連結する（通常経路と同じ理由）。
+                output: responseText + skippedOutputNotice + buildContextWarningSuffix(contextUsage),
                 isComplete,
                 files: files.length > 0 ? files : undefined,
                 usageData,  // AI 使用量データ（DB 保存用）
@@ -1357,8 +1362,6 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
         sessionInfo.claudeResumeSessionId = retryResult.extractedSessionId;
         log.info(`Updated Claude session ID (after retry): ${retryResult.extractedSessionId.substring(0, 8)}...`);
       }
-      // #291-B: retry 後のコンテキスト使用率を評価して警告
-      maybeWarnContext(retryResult.contextUsage);
       return;
     }
 
@@ -1367,8 +1370,6 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
       sessionInfo.claudeResumeSessionId = aiResult.extractedSessionId;
       log.info(`Updated Claude session ID: ${aiResult.extractedSessionId.substring(0, 8)}...`);
     }
-    // #291-B: 通常実行後のコンテキスト使用率を評価して警告
-    maybeWarnContext(aiResult.contextUsage);
   } catch (error) {
     // AI実行エラー（Claude Code未インストール、パス解決失敗等）をキャッチしてDiscord/Telegramに通知
     const errorMessage = error instanceof Error ? error.message : String(error);

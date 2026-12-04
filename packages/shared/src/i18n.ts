@@ -38,6 +38,24 @@ export const chatMessages = {
   },
   'common.sessionNotFound': { en: '❌ Session not found.', ja: '❌ セッションが見つかりません。' },
 
+  // --- スレッド宛先バグ根治サイクル（2026-11-30）: web:command/`//connect` の宛先スレッド検証 ---
+  // `not-found`/`not-owner` は同一文言（他人のスレッドの存在を漏らさないための既存 404 規約）。
+  // 絵文字を含めない: 本カタログの他キーと異なり、これらは `web:error`（apps/web の
+  // useWebSocket.ts が `❌ ${error}` の形で一律プレフィックスを付ける）専用のため、
+  // ここで付けると「❌ ❌ …」の二重表示になる。
+  'thread.targetNotFound': {
+    en: 'The destination thread was not found. Please select a thread from the list on the left.',
+    ja: '送信先のスレッドが見つかりません。左の一覧から選び直してください。',
+  },
+  'thread.targetUnavailable': {
+    en: 'You cannot send to this thread.',
+    ja: 'このスレッドには送信できません。',
+  },
+  'thread.targetProjectMismatch': {
+    en: 'The destination thread does not belong to this project. Please select a thread again.',
+    ja: '送信先スレッドがこのプロジェクトのものではありません。選び直してください。',
+  },
+
   // --- machine (m) ---
   'machine.notLinked': {
     en: '⚠️ Not linked to a WebUI account.\n\nGet a link code with `link` and enter it on the WebUI Settings page.',

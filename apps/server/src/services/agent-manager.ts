@@ -54,7 +54,7 @@ import { isBriefReplyEnabled, shouldPrependBriefReplyLine, BRIEF_REPLY_PROMPT_LI
 import { isThreadStateBadgeEnabled, hasPlanMarkerLine, stripPlanMarkerLine, PLAN_MARKER_PROMPT_LINE } from './thread-state-rules.js';
 import { decideSandboxDispatch } from './sandbox-dispatch-rules.js';
 import { pickAvailableAiTool } from './ai-tool-availability.js';
-import { isModelSelectableAiTool, isLanguage, DEFAULT_CHAT_LANGUAGE, tChat, type Language, UTILITY_MODEL_ANTHROPIC } from '@devrelay/shared';
+import { isModelSelectableAiTool, isLanguage, DEFAULT_CHAT_LANGUAGE, tChat, type Language, UTILITY_MODEL_ANTHROPIC, resolveDisplayModel } from '@devrelay/shared';
 import OpenAI from 'openai';
 import { generateToolRule } from './tool-format.js';
 import { processMessageFilesEmbedding } from './embedding-service.js';
@@ -1002,7 +1002,15 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
     }
 
     if (usageData) {
-      const models = usageData.modelUsage ? Object.keys(usageData.modelUsage).join(', ') : 'unknown';
+      // 使用モデル誤判定根治サイクル（2026-12-03）: 本体モデルを先頭に、
+      // modelUsage に混ざった他のモデル（タイトル生成の Haiku 等）も括弧書きで出す。
+      const mainModel = resolveDisplayModel(usageData);
+      const otherModels = usageData.modelUsage
+        ? Object.keys(usageData.modelUsage).filter((k) => k !== mainModel)
+        : [];
+      const models = mainModel
+        ? mainModel + (otherModels.length > 0 ? ` (+${otherModels.join(', ')})` : '')
+        : 'unknown';
       console.log(`💾 Usage data saved: duration=${usageData.durationMs}ms, models=${models}`);
     }
 

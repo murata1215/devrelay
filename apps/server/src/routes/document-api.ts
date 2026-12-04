@@ -23,7 +23,7 @@ import { executeCrossProjectQuery, executeCrossProjectExec, isAgentConnected, ca
 import { pickAvailableAiTool } from '../services/ai-tool-availability.js';
 import { getSessionParticipants, addParticipant } from '../services/session-manager.js';
 import type { AiTool, ManagementInfo } from '@devrelay/shared';
-import { SCAFFOLD_TEMPLATE_DEFS, getScaffoldTemplateDef, AI_TOOL_NAMES } from '@devrelay/shared';
+import { SCAFFOLD_TEMPLATE_DEFS, getScaffoldTemplateDef, AI_TOOL_NAMES, resolveDisplayModel } from '@devrelay/shared';
 import { decideCrossTarget, pickInflightCrossSession, buildCrossTargetRejectionMessage, resolveCrossSourceLabel, ASK_INFLIGHT_WINDOW_MS } from '../services/cross-query-guard.js';
 import { resolveCrossTeamAccess } from '../services/cross-team-authz.js';
 import { buildCrossTeamDenyLog, isCrossAskIsolationEnabled, isPlanGateCapabilityCheckEnabled } from '../services/cross-team-guard.js';
@@ -545,9 +545,12 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
     });
 
     const messages = rows.reverse().map((m) => {
-      // Message に model カラムは無いため usageData.modelUsage のキーから抽出（agent-manager.ts と同方式）
-      const usage = m.usageData as { modelUsage?: Record<string, unknown> } | null;
-      const model = usage?.modelUsage ? Object.keys(usage.modelUsage).join(', ') : undefined;
+      // Message に model カラムは無いため usageData から抽出。
+      // 使用モデル誤判定根治サイクル（2026-12-03）: 従来は modelUsage の全キーを `join(', ')`
+      // していたため、セッションタイトル生成（Haiku）等の内部呼び出しも本体モデルと並記されて
+      // いた。`resolveDisplayModel()`（本体モデル1件のみを選ぶ）に差し替える。
+      const usage = m.usageData as { model?: string; modelUsage?: Record<string, unknown> } | null;
+      const model = resolveDisplayModel(usage) ?? undefined;
       return {
         role: m.role === 'ai' ? 'assistant' : m.role,
         content: m.content,

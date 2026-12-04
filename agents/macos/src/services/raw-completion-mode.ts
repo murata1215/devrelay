@@ -89,6 +89,14 @@
  * (5) `persistSession: false` を追加し、raw 呼び出しがトランスクリプトを一切ディスクに書かない
  *     （`~/.claude/projects/<slug>/` にスラッグを作らない）ようにした。中立 cwd と組み合わせることで
  *     呼び出しごとのスラッグ増殖を構造的にゼロにする。
+ *
+ * 使用モデル誤判定根治サイクル（2026-12-03）: 上記 (1) は当時「raw 経路のみ」を対象に是正し、
+ * 非 raw 経路（plan/exec・CLI stream-json・terminal モード）は「従来どおり先頭キーのまま変更しない」
+ * と明記して据え置いていた（会話履歴画面の Model 列が Haiku 表示になる事故として再発）。
+ * 本サイクルで `resolveRawUsedModel()` を `ai-runner.ts` の rawMode/非rawMode 両方から呼ぶように統一し、
+ * `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` も plan/exec の env に展開した。CLI stream-json 経路
+ * （`output-parser.ts`）・terminal モード（`terminal-parser.ts`）には同じ思想の別関数
+ * （`pickMainModelFromUsage()`、`packages/shared/src/used-model-rules.ts`）を適用した。
  */
 
 /** raw-completion モードのターン数上限（1 ではなく 2。理由は本ファイル冒頭 JSDoc 参照） */

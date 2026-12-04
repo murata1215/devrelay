@@ -143,3 +143,10 @@ export {
   type OpencodeFailureKind,
   classifyOpencodeFailure,
 } from './opencode-args.js';
+// 使用モデル誤判定根治サイクル（2026-12-03）: `modelUsage` から本体モデルを選ぶ純関数
+// （同じ理由で明示的 named export）
+export {
+  pickMainModelFromUsage,
+  type UsedModelDisplayInput,
+  resolveDisplayModel,
+} from './used-model-rules.js';

@@ -1210,7 +1210,11 @@ export interface ToolApprovalPromptPayload {
 
 /** ブラウザ → サーバー */
 export type WebClientMessage =
-  | { type: 'web:command'; payload: { text: string; files?: FileAttachment[]; projectId?: string } }
+  // スレッド宛先バグ根治サイクル（2026-11-30）: sessionId は任意。未指定の旧クライアントは
+  // 従来どおりサーバーの ChannelSession.currentSessionId で宛先が決まる（完全後方互換）。
+  // 指定された場合は「クライアントが見ているスレッドが正」として検証・優先される
+  // （services/thread-target-guard.ts 参照）。
+  | { type: 'web:command'; payload: { text: string; files?: FileAttachment[]; projectId?: string; sessionId?: string } }
   | { type: 'web:tool:approval:response'; payload: { requestId: string; behavior: 'allow' | 'deny'; approveAll?: boolean; alwaysAllow?: boolean; answers?: Record<string, string> } }
   | { type: 'web:assist'; payload: VoiceAssistRequestPayload }
   | { type: 'web:ping' }
@@ -1235,7 +1239,10 @@ export type ServerToWebMessage =
   | { type: 'web:tool:approval'; payload: ToolApprovalPromptPayload }
   | { type: 'web:tool:approval:resolved'; payload: { requestId: string; behavior: 'allow' | 'deny'; projectId?: string } }
   | { type: 'web:tool:approval:auto'; payload: { toolName: string; toolInput: Record<string, unknown>; projectId?: string; status?: string; reason?: string } }
-  | { type: 'web:error'; payload: { error: string } }
+  // スレッド宛先バグ根治サイクル（2026-11-30）: projectId/sessionId は任意。送信拒否
+  // （例: 宛先スレッドが見つからない・他人のもの）を正しいタブに表示するために使う。
+  // 省略時は従来どおり現在アクティブなタブに表示する（fail-open）。
+  | { type: 'web:error'; payload: { error: string; projectId?: string; sessionId?: string } }
   | { type: 'web:assist:response'; payload: VoiceAssistResponsePayload }
   | { type: 'web:pong' }
   // 高辻ナレッジ サイクル4: ナレッジ回答（RAG）のストリーミング配信。answerId で複数の進行中

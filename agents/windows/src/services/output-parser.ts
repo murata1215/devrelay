@@ -4,6 +4,7 @@
  */
 
 import type { AiUsageData } from '@devrelay/shared';
+import { pickMainModelFromUsage } from '@devrelay/shared';
 
 export interface ContextUsage {
   used: number;
@@ -43,45 +44,30 @@ export function parseStreamJsonLine(line: string): ParsedResult {
       }
     }
 
-    // Extract context usage from result message
-    // Actual format from Claude Code:
-    // {
-    //   "type": "result",
-    //   "usage": { "input_tokens": 2, "cache_read_input_tokens": 18162, ... },
-    //   "modelUsage": { "claude-opus-4-5-20251101": { "contextWindow": 200000, ... } }
-    // }
-    // Note: modelUsage contains session totals (accumulates), usage contains current request info
+    // 2026-12-02 根治: 従来はここで `result` メッセージの `json.usage.cache_read_input_tokens` を
+    // `modelUsage[model].contextWindow` で割り、現在のコンテキスト占有率として扱っていた。
+    // しかし Claude Agent SDK のドキュメント上 `usage` は「MAIN AGENT LOOP ONLY、per-turn」＝
+    // 1ターン内で agentic loop が行った全 API 呼び出しの合計であり、ウィンドウの現在占有量
+    // ではない。ツール呼び出しを繰り返すターンでは 100% を大きく超える値になり
+    // （実機で 1171% を観測）、壊れた指標を警告として表示してしまっていた。
+    // Windows は claude を spawn（stream-json 経由）で実行するため、この汎用パーサが claude の
+    // 出力にも実際に適用される唯一の環境（linux/macos は claude を SDK 経由で動かすため元々
+    // 到達しない）。正しい値は SDK の `Query.getContextUsage()` 相当の手段が無いと得られず、
+    // CLI の標準出力だけからは導出できないため、ここでは result.contextUsage を一切設定しない
+    // （壊れた指標を出すよりは出さない方が安全という方針。#355 のループガード判定が
+    // contextUsage.percentage を使わない方針にしているのと同じ考え方）。
     if (json.type === 'result') {
-      // Get context window size from modelUsage
-      let contextWindow = 200000;
-      if (json.modelUsage) {
-        const modelInfo = Object.values(json.modelUsage)[0] as any;
-        if (modelInfo?.contextWindow) {
-          contextWindow = modelInfo.contextWindow;
-        }
-      }
-
-      // Get current context usage from usage field
-      // cache_read_input_tokens = tokens currently in context window (from cache)
-      if (json.usage) {
-        const cacheReadTokens = json.usage.cache_read_input_tokens || 0;
-        // Use cache_read only - this represents the actual context window usage
-        const usedTokens = cacheReadTokens;
-
-        result.contextUsage = {
-          used: usedTokens,
-          total: contextWindow,
-          percentage: Math.round((usedTokens / contextWindow) * 100)
-        };
-      }
-
       // usage, modelUsage, duration_ms をそのまま保存用に抽出
-      // model: modelUsage の最初のキーから使用モデル名を取得（例: "claude-opus-4-6"）
+      // 使用モデル誤判定根治サイクル（2026-12-03）: 以前は modelUsage の「最初のキー」を
+      // 使用モデルと決め打ちしていたが、SDK が毎ターン付随的に行うセッションタイトル生成
+      // （Haiku）等の内部呼び出しが先に列挙されると誤ったモデルを報告する事故があった
+      // （raw-completion 経路で 2026-09-20 に一度発見・是正済み、doc/changelog.md 参照）。
+      // `pickMainModelFromUsage()`（出力トークン数最大のキーを採用）に差し替える。
       result.usageData = {
         usage: json.usage,
         modelUsage: json.modelUsage,
         durationMs: json.duration_ms,
-        model: json.modelUsage ? Object.keys(json.modelUsage)[0] : undefined,
+        model: pickMainModelFromUsage(json.modelUsage),
       };
     }
 

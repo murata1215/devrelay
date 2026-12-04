@@ -8,10 +8,13 @@
 // この対策として `OutputCallback` の第4引数 `extractedSessionId` を追加し、コールバック内では
 // 必ずその引数を使うことにした（`aiResult`/`retryResult` 変数はコールバック外でのみ安全に参照できる）。
 //
-// テスト1・2は Linux 版と verbatim（同一内容）。テスト3は Linux 版より厳密化（第5引数 stopReason は
-// このサイクルでは未投入のため、緩めた正規表現ではなく4引数までの厳密一致にする）。
-// テスト4（stopReason の配線確認）は入れない。
-// TODO(サブサイクル D): stopReason 追加時に agents/linux/tests/output-callback-tdz.test.mjs で置換する。
+// テスト1・2は Linux 版と verbatim（同一内容）。
+//
+// 2026-12-02 根治: 第5・第6引数（_stopReason・contextUsage）を追加した。stopReason は
+// Windows では依然未使用のため `_stopReason`（未使用プレフィックス）のまま、contextUsage は
+// #291-B のコンテキスト警告を完了メッセージ本文に連結するための配線（linux/macos と同じ目的、
+// 詳細は buildContextWarningSuffix() の JSDoc 参照）。テスト3はこの6引数シグネチャに追従する。
+// テスト4（stopReason の配線確認）は Windows では stopReason 自体を使わないため引き続き入れない。
 //
 // 外部 import ゼロではないが（fs 読み込みのみ）、他の回帰テストと同じ流儀でソースを直接読んで
 // テキストパターンを検証する（ビルド成果物ではなく src を見る＝リファクタで消えないようにするため）。
@@ -37,7 +40,7 @@ test('output-callback-tdz: 完了 payload が aiResult.extractedSessionId / retr
   assert.equal(/aiSessionId:\s*retryResult\.extractedSessionId/.test(src), false, 'aiSessionId: retryResult.extractedSessionId が再発している（TDZ バグ）');
 });
 
-test('output-callback-tdz: OutputCallback のコールバック引数に extractedSessionId が定義されている（4引数まで厳密一致、第5引数 stopReason は D で投入予定）', async () => {
+test('output-callback-tdz: OutputCallback のコールバック引数に extractedSessionId が定義されている（第5・第6引数 _stopReason/contextUsage を含む）', async () => {
   const src = await readFile(CONNECTION_TS, 'utf-8');
-  assert.ok(/async \(output, isComplete, usageData, extractedSessionId\)/.test(src), 'コールバックシグネチャに extractedSessionId 第4引数が見当たらない');
+  assert.ok(/async \(output, isComplete, usageData, extractedSessionId, _stopReason, contextUsage\)/.test(src), 'コールバックシグネチャに extractedSessionId 第4引数 / _stopReason 第5引数 / contextUsage 第6引数が見当たらない');
 });

@@ -624,8 +624,16 @@ export function getActiveAiTurnCount(nowMs: number = Date.now()): number {
  * #377: 第5引数 stopReason は 'success' | 'max_turns' | 'error' | 'aborted'。Claude SDK 経路のみ実値が入り、
  * 他ツール（Devin/Codex/terminal mode）は常に undefined（サーバー側で 'success' に正規化される）。
  * optional のため既存の呼び出し箇所（第5引数を渡さない箇所）は無改修でコンパイルが通る。
+ *
+ * 2026-12-02 根治: 第6引数 contextUsage は isComplete=true の成功完了時にのみ渡す
+ * （Claude SDK 経路の `sendPromptToAiSdk` 内、result メッセージ処理と同一同期区間で確定済みの
+ * `result.contextUsage` をそのまま渡す）。connection.ts はこれを**同じ完了メッセージの本文**に
+ * 連結するために使う（#291-B のコンテキスト警告を、完了後の別メッセージとして追送しない設計に
+ * するための配線。追送すると、サーバー側の進捗トラッカー破棄後に届く「ゴースト出力」になり、
+ * 進捗トラッカーが誤って再武装されてしまう既存バグがあった）。optional のため他ツール・他経路は
+ * 無改修でコンパイルが通る。
  */
-type OutputCallback = (output: string, isComplete: boolean, usageData?: AiUsageData, extractedSessionId?: string, stopReason?: string) => void;
+type OutputCallback = (output: string, isComplete: boolean, usageData?: AiUsageData, extractedSessionId?: string, stopReason?: string, contextUsage?: ContextUsage) => void;
 
 export async function startAiSession(
   sessionId: string,
@@ -1121,8 +1129,10 @@ async function sendPromptToAiSdk(
   let fullOutput = '';
   // 完了シグナルを二重送信しないためのフラグ（result ハンドラで送信済みならループ後の送信をスキップ）
   let completionSent = false;
-  // Phase 1.4: raw-completion 専用。テキストを生成した最後の assistant メッセージの model を記録する
-  // （`resolveRawUsedModel()` の最優先入力。rawMode 以外では記録するだけで参照されない）。
+  // Phase 1.4 → 使用モデル誤判定根治サイクル（2026-12-03）で plan/exec にも展開。
+  // テキストを生成した最後の assistant メッセージの model を記録する
+  // （`resolveRawUsedModel()` の最優先入力。サブエージェント（Task）のテキストで本体モデル名を
+  // 上書きしないよう、記録時に `parent_tool_use_id` が null のメッセージのみを対象にする）。
   let lastTextAssistantModel: string | undefined;
   // sdk-prompt-stream: exec モードの canUseTool コールバックにこのターンで一度でも到達したかの観測フラグ
   // （診断用ログにのみ使用。Write/Edit 等が呼ばれたのに一度もログが出ない場合、
@@ -1176,6 +1186,12 @@ async function sendPromptToAiSdk(
       DEVRELAY: '1',
       DEVRELAY_SESSION_ID: sessionId,
       DEVRELAY_PROJECT: projectPath,
+      // 使用モデル誤判定根治サイクル（2026-12-03）: セッションタイトル生成（Haiku 内部呼び出し）を
+      // 止める公式 env。raw-completion 専用だった `RAW_ENV_OVERRIDES`（raw-completion-mode.ts）の
+      // 同名キーを plan/exec にも展開した。2.1.278 実測でこの env により `modelUsage` から
+      // タイトル生成キーが消えることを確認済み（Phase 1.4、doc/changelog.md 2026-09-20 参照）。
+      // DevRelay のスレッド自動命名（`Session.autoTitle`）とは無関係のため表示機能は減らない。
+      CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
     },
     // Claude SDK モデル指定（ユーザー設定 `l` コマンドで変更可能）
     model: options.model,
@@ -1820,10 +1836,15 @@ async function sendPromptToAiSdk(
               return result;
             }
             fullOutput += block.text;
-            // Phase 1.4: raw-completion 専用。このテキストを生成した assistant メッセージの model を
-            // 記録する（`m.message.model` は `BetaMessage.model`。rawMode 以外では記録するだけで
-            // `resolveRawUsedModel()` から参照されないため既存経路への影響は無い）。
-            lastTextAssistantModel = typeof m.message?.model === 'string' ? m.message.model : lastTextAssistantModel;
+            // 使用モデル誤判定根治サイクル（2026-12-03）: このテキストを生成した assistant
+            // メッセージの model を記録する（`m.message.model` は `BetaMessage.model`）。
+            // `m.parent_tool_use_id` が非 null のメッセージはサブエージェント（Task）が生成した
+            // ものなので除外する（SDK はサブエージェントの assistant メッセージも同じストリームに
+            // `parent_tool_use_id` 付きで流すため、無条件に上書きすると本体モデル名が
+            // サブエージェントのモデル名に書き換わってしまう）。
+            if (!m.parent_tool_use_id) {
+              lastTextAssistantModel = typeof m.message?.model === 'string' ? m.message.model : lastTextAssistantModel;
+            }
             console.log(`[claude/sdk] +${block.text.length} chars`);
             onOutput(block.text, false);
             // #355: 「進捗あり」の証拠として P1（テキスト出力）を loop-guard に通知する
@@ -1874,41 +1895,49 @@ async function sendPromptToAiSdk(
       if (m.type === 'result') {
         console.log(`[claude/sdk] ✅ Complete (${m.duration_ms}ms)`);
 
-        // コンテキスト使用量を計算
+        // コンテキスト使用量を取得する。
+        // 2026-12-02 根治: 従来は m.usage.cache_read_input_tokens を contextWindow で割って
+        // 「現在のコンテキスト占有率」として扱っていたが、SDK のドキュメント上 `usage` は
+        // 「MAIN AGENT LOOP ONLY、per-turn」＝1ターン内で agentic loop が行った全 API 呼び出しの
+        // 合計であり、ウィンドウの現在占有量ではない。ツール呼び出しを繰り返すターンでは
+        // 100% を大きく超える値になり（実機で 1171% を観測）、壊れた指標を警告文に出してしまっていた。
+        // SDK が公式に提供する `Query.getContextUsage()`（`/context` コマンドと同じ算出ロジック）を
+        // 使い、正しいウィンドウ占有率を取得する。`detail:'summary'` は追加のトークン数計算 API を
+        // 呼ばず、直近の usage とローカル推定のみで即座に返る（コスト・レイテンシともに無視できる）。
         if (m.usage) {
-          let contextWindow = 200000;
-          if (m.modelUsage) {
-            const modelInfo = Object.values(m.modelUsage)[0] as any;
-            if (modelInfo?.contextWindow) {
-              contextWindow = modelInfo.contextWindow;
+          try {
+            const ctxUsage = await sdkQuery.getContextUsage({ detail: 'summary' });
+            result.contextUsage = {
+              used: ctxUsage.totalTokens,
+              total: ctxUsage.rawMaxTokens,
+              percentage: ctxUsage.percentage,
+            };
+            console.log(`[claude/sdk] ${formatContextUsage(result.contextUsage)}`);
+            // #348: persistProjectState===false（一時セッション）なら projectPath 上には書かない
+            if (options.persistProjectState !== false) {
+              saveContextUsage(projectPath, result.contextUsage, options.agentScopeId).catch(err => {
+                console.error(`Failed to save context usage:`, err);
+              });
             }
-          }
-          const cacheReadTokens = m.usage.cache_read_input_tokens || 0;
-          result.contextUsage = {
-            used: cacheReadTokens,
-            total: contextWindow,
-            percentage: Math.round((cacheReadTokens / contextWindow) * 100),
-          };
-          console.log(`[claude/sdk] ${formatContextUsage(result.contextUsage)}`);
-          // #348: persistProjectState===false（一時セッション）なら projectPath 上には書かない
-          if (options.persistProjectState !== false) {
-            saveContextUsage(projectPath, result.contextUsage, options.agentScopeId).catch(err => {
-              console.error(`Failed to save context usage:`, err);
-            });
+          } catch (err) {
+            // 壊れた指標を出すよりは出さない方が安全（#355 のループガード判定が
+            // contextUsage.percentage を使わない方針にしているのと同じ考え方）。
+            console.warn(`[claude/sdk] getContextUsage() failed, skipping context display:`, (err as Error)?.message);
           }
         }
 
         // 使用量データ（DB 保存用）
-        // Phase 1.4: rawMode では `modelUsage` の先頭キー（セッションタイトル生成等の内部呼び出しを
-        // 誤って拾いうる、raw-completion-mode.ts 冒頭 JSDoc 参照）ではなく `resolveRawUsedModel()`
-        // に判定を委譲する。非 rawMode（plan/exec 既存経路）は従来どおり先頭キーのまま変更しない。
+        // Phase 1.4（raw-completion 限定）→ 使用モデル誤判定根治サイクル（2026-12-03）で
+        // plan/exec にも展開。`modelUsage` の先頭キー（セッションタイトル生成・サブエージェント・
+        // compaction 等の内部呼び出しを誤って拾いうる、raw-completion-mode.ts 冒頭 JSDoc 参照）
+        // ではなく `resolveRawUsedModel()` に判定を委譲する（rawMode・非 rawMode とも同じ優先順位:
+        // ①テキストを生成した最後の assistant メッセージの model → ②requestedModel と一致する
+        // modelUsage キー → ③outputTokens 最大のキー）。
         result.usageData = {
           usage: m.usage,
           modelUsage: m.modelUsage,
           durationMs: m.duration_ms,
-          model: options.rawMode
-            ? resolveRawUsedModel({ lastAssistantModel: lastTextAssistantModel, requestedModel: options.model, modelUsage: m.modelUsage })
-            : (m.modelUsage ? Object.keys(m.modelUsage)[0] : undefined),
+          model: resolveRawUsedModel({ lastAssistantModel: lastTextAssistantModel, requestedModel: options.model, modelUsage: m.modelUsage }),
           rateLimits: result.rateLimits,
         };
         console.log(`[claude/sdk] 💾 Usage data captured: duration=${m.duration_ms}ms`);
@@ -1972,9 +2001,9 @@ async function sendPromptToAiSdk(
         // 本文を取得できない（Phase 1.1 で判明した空レスポンスバグの根治点）。
         if (options.rawMode) result.rawOutput = fullOutput;
         if (fullOutput.length === 0) {
-          onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, stopReason);
+          onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, stopReason, result.contextUsage);
         } else {
-          onOutput('', true, result.usageData, result.extractedSessionId, stopReason);
+          onOutput('', true, result.usageData, result.extractedSessionId, stopReason, result.contextUsage);
         }
         completionSent = true;
         console.log(`[claude/sdk] 📨 Completion sent from result handler (fullOutput=${fullOutput.length} chars, stopReason=${stopReason})`);
@@ -2011,9 +2040,9 @@ async function sendPromptToAiSdk(
       await finalizeAutoCompactRotation();
       if (options.rawMode) result.rawOutput = fullOutput;
       if (fullOutput.length === 0) {
-        onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, 'success');
+        onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, 'success', result.contextUsage);
       } else {
-        onOutput('', true, result.usageData, result.extractedSessionId, 'success');
+        onOutput('', true, result.usageData, result.extractedSessionId, 'success', result.contextUsage);
       }
       completionSent = true;
       return result;

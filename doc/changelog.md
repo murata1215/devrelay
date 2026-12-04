@@ -6,6 +6,56 @@
 
 ## 実装済み機能
 
+### 使用モデル誤判定根治サイクル (2026-12-03)
+
+- ユーザー報告（会話履歴の Model 列がほぼ全行 `haiku-4-5-20251001` になっている）を受け調査。
+  真因は Claude Agent SDK の `modelUsage`（per-model 使用量マップ）に本体モデル以外に
+  セッションタイトル生成（Haiku）・サブエージェント（Task）・コンテキスト圧縮の使用量も
+  並ぶ仕様で、DevRelay が「その先頭キー」を使用モデルと決め打ちしていたこと
+  （Haiku が先に列挙されると Model 列が丸ごと Haiku 表示になる）
+- 同種の事故は 2026-09-20 に raw-completion 経路のみ一度是正済み（`resolveRawUsedModel()`）
+  だったが、当時は plan/exec・CLI stream-json・terminal モードを意図的に対象外にしていた
+  （「非 rawMode は従来どおり先頭キーのまま変更しない」と明記）。本サイクルでその据え置き分へ展開
+- 新規 `packages/shared/src/used-model-rules.ts`（純関数）: `pickMainModelFromUsage()`
+  （出力トークン数最大のキーを本体モデルとして採用）・`resolveDisplayModel()`（既存 DB 行の
+  表示補正、DB は書き換えない）
+- Agent 側（linux/macos）: `ai-runner.ts` で `resolveRawUsedModel()` を rawMode/非rawMode
+  両方から呼ぶよう統一、`lastTextAssistantModel` の記録を `parent_tool_use_id` が null の
+  メッセージに限定（サブエージェント混入防止）、plan/exec の SDK env にも
+  `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` を追加（タイトル生成 Haiku 呼び出し自体を抑止）
+- Agent 側（linux/macos/windows）: `output-parser.ts`（CLI stream-json 経路）を
+  `pickMainModelFromUsage()` に差し替え。`terminal-parser.ts`（linux のみ）は JSONL の
+  `isSidechain:true` 行（サブエージェント応答）を集計から除外
+- サーバー側: `GET /api/conversations`・`GET /api/sessions/:sessionId/usage`・
+  MCP 向け会話履歴（`document-api.ts`）の `model` フィールドを `resolveDisplayModel()` 経由に変更
+  （読み出し時の補正のみ、DB の `usageData` は無改変）
+- コスト計算（`resolveMessageCost()`）は今回の対象外（ユーザー承認）。Model 表示を直すと
+  `modelUsage` の参照キーが変わり金額が動くため、実装前に実機 DB で累計かどうかを確認した
+  （2 セッションのサンプルでは `costUSD`/`outputTokens` は単調増加しておらず、SDK 型定義の
+  "cumulative across turns" という注記とは裏腹に 1 ターン分の値だった）。ただしサンプルが
+  少ないため、金額は今回一切変更しない方針にした
+- DB 変更なし。`.ts` 変更のため `pnpm build` 実行・再起動案内あり。Agent 側反映は commit +
+  push 後、対象機で `u` が必要
+- テスト: `packages/shared/tests/used-model-rules.test.mjs`（新規12件）、
+  `agents/linux/tests/output-parser.test.mjs`（新規5件）、
+  `agents/linux/tests/terminal-parser-usage.test.mjs`（新規3件）。
+  `pnpm build` 全6workspace green。`apps/server` 2516件中2514 pass（残り2件は本サイクル前から
+  存在する別サイクル分の未追跡ファイル起因で無関係）。`agents/linux` 1879件中1876 pass・
+  `agents/macos` 932件中928 pass（残りはいずれも既知の flaky、本変更ファイルと無関係と確認）、
+  `agents/windows` 233件全pass
+- 詳細 `doc/devlog/2026-12-03_used_model_resolution.md`
+
+### ゴースト進捗トラッカー根治+コンテキスト使用率の誤算出修正 (2026-12-02)
+
+- ユーザー報告「会話は1ターンしか行っていない新規スレッドなのに"処理中... 27分経過"が止まらず、コンテキスト使用率1171%という明らかにおかしい値で警告が出続ける」を受け調査。実機ログで2つの独立したバグが重なっていたことを確認
+- バグ1: Agent 側（`connection.ts`）の `#291-B` コンテキスト警告ロジックが、AI 応答の完了通知（`isComplete:true`）を送った**後**に、警告文を `isComplete:false` の別メッセージとして追送していた。サーバーは完了時点で進捗トラッカーを破棄済みのため、この遅延出力が `ensureTrackerForLateOutput()`（再起動耐性サイクル既定ON）によってゴーストの進捗トラッカーとして再武装され、二度と完了が来ないままハードタイムアウト（既定150分）まで表示が残り続けた
+- バグ2: コンテキスト使用率の算出式そのものが壊れていた。SDK/stream-json の `usage` はドキュメント上「ターン内の全API呼び出しの合計」であり現在のウィンドウ占有量ではないが、`cache_read_input_tokens / contextWindow * 100` として扱っていたため軽く100%を超える値（実測1171%）になっていた
+- 根治1（サーバー）: `apps/server/src/services/late-output-rules.ts`（新規、純関数）を新設し、`ensureTrackerForLateOutput()` が再武装する前に実行中ターン台帳（`inFlightTurns`）にエントリがあるか確認するようにした（`DEVRELAY_REARM_REQUIRE_INFLIGHT`、既定ON）。無ければ再武装せず出力を捨てる
+- 根治2（Agent、linux/macos/windows共通）: `connection.ts` の警告ロジックを `buildContextWarningSuffix()`（文字列を返すだけ）に変更し、完了メッセージ本文へ連結する設計に変更（新しいメッセージを作らない）
+- 根治3（Agent、linux/macos、Claude SDK経路）: `ai-runner.ts` の自前計算を SDK 公式 `Query.getContextUsage({ detail: 'summary' })` に置換。Windows（claude を spawn で実行する経路のみ到達していた）は CLI 標準出力から同等の値を得る手段が無いため、壊れた値を見せ続けるよりは安全という判断でコンテキスト警告自体を削除
+- DB 変更なし、サーバーAPI・WSプロトコルの型変更なし。テスト: `late-output-rules.test.mjs`（10件）・`late-output-wiring.test.mjs`（4件）新規、`agents/*` の `output-callback-tdz.test.mjs` をコールバックシグネチャ変更に合わせて更新。`pnpm build` 全体 green
+- 詳細 `doc/devlog/2026-12-02_phantom_progress_and_context_metric.md`
+
 ### Pulse覗き見タブバー広がりバグ根治 (2026-12-02)
 
 - 既存バグ根治: 右レール「会話履歴」（Pulse）から別グループのプロジェクトを1件クリックして覗いただけで、チャットタブバーの絞り込み（右レール Servers で選んだタブグループ）が解除され、タブバーが2行表示から4行表示に広がる
