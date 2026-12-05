@@ -1,0 +1,122 @@
+# 会社リポジトリ（TISA）への取り込み注意
+
+本家（`git@github.com:murata1215/devrelay.git`）の変更を会社リポジトリへ取り込む人（人間・AI どちらも）が
+読む文書。取り込み単位ごとに節を作り、**新しい順に上へ積む**運用にする。
+
+DB 変更の一般的な手順（`git merge` → `SCHEMA.sha256` の衝突解決 → `pnpm build` → テスト →
+`db:status` → psql 適用 → 再起動）は `doc/db-changes-tisa.md` を参照（ここでは重複させない）。
+DB 変更台帳そのものの規約は `doc/db-changes.md`。
+
+## 毎回の共通チェックリスト
+
+取り込み単位に関わらず毎回効くもの。
+
+1. 取り込み元のコミット範囲を記録する（`git log origin/main` で確認したハッシュ）
+2. 衝突しやすいファイルと解決方針（原則「両方の変更を残す」）:
+   - `apps/server/db/changes/SCHEMA.sha256`（1列目はマージ後の実測値 `sha256sum apps/server/prisma/schema.prisma | cut -c1-16`、2列目は本家 `INDEX.tsv` の最大番号のファイル名のまま）
+   - `apps/server/db/changes/INDEX.tsv`（本家行・TISA 行の両方を残す。append-only）
+   - `apps/server/prisma/schema.prisma`
+   - `CLAUDE.md`（環境変数表・詳細ドキュメントリンクが両系列で増えていく）
+   - `doc/changelog.md`・`doc/devlog/INDEX.md`（新しい順に積む運用。本家・TISA 双方のエントリを残す）
+   - `apps/web/tsconfig.test.json`（新規 `src/lib/*.ts` の `include` 追加で競合しやすい）
+   - `apps/web/src/i18n/messages.ts`（キー追加が同じ箇所に集中しやすい）
+3. `apps/web/src/pages/ChatPage.tsx` の行数ピン（`apps/web/tests/knowledge-source-guards.test.mjs` の
+   `countLines('src/pages/ChatPage.tsx')`）は会社側の実測値に合わせて更新する。`countLines` は
+   `content.split('\n').length` なので **`wc -l` の値 + 1**。過去に更新漏れ事故あり（commit `e917b46`）
+4. `pnpm build` → 各ワークスペースで `node --test tests/`。`agents/macos` を並列実行すると
+   Node test runner の既知 flaky（`Unable to deserialize cloned data due to invalid or unsupported version.`）
+   が出ることがある。失敗したファイルは単体実行（`node --test tests/<file>.test.mjs`）で再確認し、
+   単体で通れば無関係と判断してよい
+5. `pnpm --filter @devrelay/server db:status` で未適用の DB 変更を確認し、表示された順
+   （本家 → TISA）で psql 適用（アプリと同じロール、`postgres` 等の superuser では流さない）。
+   適用後は `information_schema.columns` で列の存在を検証する
+6. サーバー再起動（`DEVRELAY_SERVICE_RESTART_CMD` に従う。会社サーバーは NSSM）
+7. `agents/*` に変更があれば、各 Agent マシンでチャットの `u`（実行中の会話があれば保留されるので
+   急ぐ場合は `u force`）
+8. 新しいキルスイッチの既定値を確認する（既定 ON で新しく動き出す機能があるか）
+
+---
+
+## 2026-12-04 取り込み（本家コミット `c3d816e` → `bf2e3e8`）
+
+未コミットだった6サイクル分（78ファイル）を2コミットに整理して push したもの。
+
+### ⚠️ 2コミットは必ずセットで取り込むこと（片方だけの cherry-pick は不可）
+
+コミット分割時の作業ミスにより、以下2ファイルが**本来はコミット1（`c3d816e`）側の変更**なのに
+誤ってコミット2（`bf2e3e8`）に含まれている:
+
+- `packages/shared/src/types.ts`（`web:command` payload の `sessionId` 追加、`web:error` payload の
+  `projectId`/`sessionId` 追加 — いずれもスレッド宛先バグ根治サイクルの型）
+- `packages/shared/src/i18n.ts`（`thread.targetNotFound` 等3キー — 同サイクルのエラー文言）
+
+`c3d816e` 単体だと `apps/server/src/platforms/web.ts` が参照する `payload.sessionId` が
+`types.ts` に存在せず **型エラーでビルドが通らない**。`bf2e3e8` まで含めれば（＝2コミットを
+まとめて取り込めば）最終状態は完全で、`pnpm build` 全6ワークスペース green・主要パッケージの
+テストも green であることを確認済み。**2コミットを1セットとして扱うこと。**
+
+### 入っている6サイクルの一覧
+
+| サイクル | 日付 | 詳細 |
+|---|---|---|
+| 要約スイッチサイクル | 2026-11-28 | `doc/devlog/2026-11-28_reply_summary_toggle.md` |
+| 入力下書きのスレッド単位化 | 2026-11-30 | `doc/changelog.md` 内に記載（devlog なし） |
+| スレッド宛先バグ根治サイクル | 2026-11-30 | `doc/devlog/2026-11-30_thread_target.md` |
+| Pulse覗き見タブバー広がりバグ根治 | 2026-12-02 | `doc/devlog/2026-12-02_pulse_server_filter.md` |
+| ゴースト進捗トラッカー根治+コンテキスト使用率の誤算出修正 | 2026-12-02 | `doc/devlog/2026-12-02_phantom_progress_and_context_metric.md` |
+| 使用モデル誤判定根治サイクル | 2026-12-03 | `doc/devlog/2026-12-03_used_model_resolution.md` |
+
+### DB 変更: `0040_project_reply_summary_enabled.sql`
+
+`Project.replySummaryEnabled`（boolean、既定 `false`）を追加。適用コマンド（Windows の psql、
+`doc/db-changes-tisa.md` と同じ方式）:
+
+```bash
+export DATABASE_URL="$(sed -n 's/^DATABASE_URL="\{0,1\}\(.*[^"]\)"\{0,1\}$/\1/p' apps/server/.env | tail -1 | sed 's/?.*$//')"
+export PGCLIENTENCODING=UTF8
+"/c/Program Files/PostgreSQL/18/bin/psql" "$DATABASE_URL" -1 -v ON_ERROR_STOP=1 -f apps/server/db/changes/0040_project_reply_summary_enabled.sql
+```
+
+適用後の検証:
+
+```sql
+SELECT column_name, data_type, column_default, is_nullable
+  FROM information_schema.columns
+ WHERE table_name = 'Project' AND column_name = 'replySummaryEnabled';
+-- replySummaryEnabled | boolean | false | NO が1行返ればOK
+
+SELECT name FROM "DbChange" WHERE name LIKE '0040%';
+-- 0040_project_reply_summary_enabled.sql が返ればOK（適用済み）
+```
+
+### Agent 側の変更あり
+
+`agents/{linux,macos,windows}` に変更がある（ゴースト進捗根治・使用モデル誤判定根治サイクル分）。
+取り込み後、各 Agent マシンでチャットの `u` を実行すること。
+
+### 挙動が変わる点（会社の人への周知が必要）
+
+- **Windows Agent はコンテキスト警告が出なくなる。** 壊れた指標（実機で1171%等の異常値）を
+  表示し続けるより安全という判断による意図的な削除。Windows Agent が主力の環境では事前周知を推奨
+- 会話履歴の Model 列の表示が変わる（読み出し時の補正のみ、DB は書き換えない）。
+  **金額は変わらない**＝ Usage 画面（TISA0002 由来）のコスト集計に影響しない
+- 要約スイッチは `Project.replySummaryEnabled` 既定 `false` なので、何もしなければ従来どおり
+  全文表示が続く。`DEVRELAY_RESPONSE_SHARE` も既定 `0` のため公開リンクも発行されない
+- スレッド宛先が fail-closed 化（左のハイライトと窓の中身がズレている瞬間は、推測で送らず
+  送信を拒否して案内を出す、という新しい挙動が増える）
+- Pulse（会話履歴レール）の覗き見でタブバーの絞り込みが変わらなくなる
+
+### 新しい環境変数（いずれも既定 ON、`.env` 編集は不要）
+
+`DEVRELAY_WEB_COMMAND_TARGET`・`DEVRELAY_SESSION_INFO_SELF_ONLY`・`DEVRELAY_REARM_REQUIRE_INFLIGHT`。
+詳細は `CLAUDE.md` の環境変数表を参照。
+
+### 問題が出たときの戻し方
+
+| 症状 | 戻し方 |
+|---|---|
+| 要約機能で問題 | プロジェクトの「要約」トグルを OFF（既定 OFF なので通常は未発生）。組織全体で止めるなら `DEVRELAY_REPLY_SUMMARY=0` |
+| スレッド宛先の fail-closed が過敏 | `DEVRELAY_WEB_COMMAND_TARGET=0` / `DEVRELAY_SESSION_INFO_SELF_ONLY=0`。WebUI だけ戻すならブラウザで `localStorage.setItem('devrelay-thread-target','0')` |
+| Pulse の絞り込み変更が不要 | ブラウザで `localStorage.setItem('devrelay-server-filter-keep','0')` |
+| ゴースト進捗根治のロールバック | `DEVRELAY_REARM_REQUIRE_INFLIGHT=0` |
+| 入力下書き・使用モデル表示の変更 | 専用キルスイッチなし。戻す場合は `git revert` |

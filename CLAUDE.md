@@ -207,3 +207,4 @@ WebUI 側キルスイッチ（再ビルド不要、ブラウザの開発者コ�
 - 設計・アーキテクチャ: `rules/project.md`
 - マイグレーションガイド: `doc/devrelay-claudemd-migration.md`
 - 会社 private リポジトリ clone 対応: `doc/company-repo-sync.md`
+- **会社リポジトリ（TISA）への取り込み注意**: `doc/merge-notes.md`（本家から pull するたびに読む。取り込み単位ごとの挙動変化・DB 適用・Agent `u` 必要性・キルスイッチの戻し方をまとめている）
