@@ -794,7 +794,7 @@ AI SDK/CLI モードで使うモデルを Plan/Exec 別に選択する仕組み�
 - **ask/teamexec/MCP 経由の model 欠落 (#306)**: 直接メッセージ・`x`(exec) は `command-handler.ts` が UserSettings から `model` を解決して渡すが、クロスプロジェクト経路（`ask`/`teamexec` → `agent-manager.ts` の `executeCrossProjectQuery`/`executeCrossProjectExec`）と MCP 経由（`mcp/tools.ts` の `submit_instruction`/`approve_implementation`）は呼び出し時に `model` 引数を渡していなかった。Agent 側 `ai-runner.ts` は `model: options.model` を無条件代入するため、`undefined` のまま送られると Claude SDK が UserSettings を無視して自前のデフォルトモデル（1M コンテキストβ対応アカウントでは `opus-4-6[1m]`）を選択していた。**設計判断（呼び出し元4箇所を直さず送信関数1点に既定値解決を集約）**: `sendPromptToAgent`/`execConversation` 自身が `model===undefined` の時だけ `getUserSetting(userId, CLAUDE_MODEL_PLAN/EXEC)` で補完する方式にした。呼び出し元ごとに引数を追加する方式だと将来の新経路（4例目以降）でまた同じ穴が空く（#86→#90, #293→#304 と同型の分散同期漏れ）。切り分けの教訓: モデル不一致は「累積トークン量」ではなく「送信経路（直接 or ask/teamexec/MCP）」で先に疑うべきだった — 累積トークンが少ない（111.7K）クロスプロジェクト実行でも `[1m]` になっていたことが決め手になった
 - **codex/gemini/devin への拡張 (#309)**: `AVAILABLE_MODELS`/`CLAUDE_MODEL_OPTIONS` を `packages/shared/src/constants.ts` の `AI_MODEL_CATALOG`（4 ツール × モデル候補）に統合し、server/web の重複定義を削除。UserSettings キーは `<tool>_model_<mode>` 規則（`codex_model_plan` 等）で `modelSettingKey`/`resolveModelForTool` ヘルパに集約。`sendPromptToAgent`/`execConversation` の #306 修正が claude 決め打ちだった潜在バグ（aiTool を見ず常に claude キーを読む）も同時修正。Agent 側フラグは各 CLI の実運用に合わせて分岐: **codex は `-c model="..."`**（`sandbox_mode` と同じ理由で `codex exec resume` に `-m` が無いため新規/resume 両方で `-c` に統一）、**gemini は `-m`**、**devin は `--model`**（fuzzy 名可）。`isUnsafeModelId`/`safeModelArg()` で危険文字（`"`/空白/`;`/`$`/バッククォート/改行）を二重サニタイズ。**Windows Electron GUI agent (`agents/windows`) は claude ですら `model` が配線されておらず**（macos/linux は #251 で対応済みだったが windows だけ漏れていた）、`SendPromptOptions`/`connection.ts` に `model` を新規追加して解消
 - **#309 が誘発した本番障害 (#310)**: web が `@devrelay/shared` に初めて依存した際、Vite の CJS 変換が pnpm workspace のシンボリックリンクに対応しておらず `app.devrelay.io` が全画面白画面になった。詳細は「shared パッケージ制約」節を参照
-- **Claude Fable 5.1 追加 (#353)**: `AI_MODEL_CATALOG.claude` の先頭に `claude-fable-5-1` を追加（2026-09-01 リリース、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）。依頼時の「公式ラインナップは Fable 5.1/Opus 5/Sonnet 5/Haiku 4.5 の4モデル」という前提は Anthropic の deprecation table 実測で誤りと判明（`claude-fable-5`/`claude-opus-4-8` もどちらも Active）だったため**削除は0件**（`l` はカタログ外 ID もそのまま指定できる設計のため、実在しないモデルを消す以外の理由で削除する積極的な動機がない）。Fable 5.1 の breaking changes 3点（`tool_choice` 強制エラー・旧モデルの thinking block 非対応・過去ターン編集で thinking block 無効化）はいずれも該当コード0件（DevRelay は `tool_choice`/`thinking`/`budget_tokens` を一切使わず、messages 配列も手編集しない）。副次発見として、カタログ**外**で要約/解析用に7箇所ハードコードされていた `'claude-haiku-4-5-20251001'`（`chat-provider.ts`/`build-summarizer.ts`/`conversation-summarizer.ts`/`natural-language-parser.ts`/`dev-report-generator.ts`/`agent-manager.ts`×2）を値そのままで `UTILITY_MODEL_ANTHROPIC` 定数（`packages/shared/src/constants.ts`）に集約——この7箇所は全て `temperature` を渡しており、Opus 4.7 以降は `temperature` で400エラーになるため、退役日が近い（≥2026-10-15、カタログ内最短）からといって安易に新モデルへ差し替えると一斉に壊れる。実際のモデル差し替えは本サイクルのスコープ外（値は無変更）。`command-handler.ts` の `handleModelList()`（`l`）にカタログ外 ID 警告を追加（保存値は書き換えない、表示のみ）。既定モデルはそもそも存在しない（`resolveModelForTool()` は未設定時 `undefined` を返し Agent が CLI 引数自体を省略）ため「既定を変えるか」は不要判断。Agent（3 OS）・DB・WebUI 個別コードは無変更（`SettingsPage.tsx` はカタログ import 経由で自動追従）。料金テーブル・Flutter UI は元々リポジトリに存在せず新設もしていない
+- **Claude Fable 5.1 追加 (#353)**: `AI_MODEL_CATALOG.claude` の先頭に `claude-fable-5-1` を追加（2026-09-01 リリース、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）。依頼時の「公式ラインナップは Fable 5.1/Opus 5/Sonnet 5/Haiku 4.5 の4モデル」という前提は Anthropic の deprecation table 実測で誤りと判明（`claude-fable-5`/`claude-opus-4-8` もどちらも Active）だったため**削除は0件**（`l` はカタログ外 ID もそのまま指定できる設計のため、実在しないモデルを消す以外の理由で削除する積極的な動機がない）。Fable 5.1 の breaking changes 3点（`tool_choice` 強制エラー・旧モデルの thinking block 非対応・過去ターン編集で thinking block 無効化）はいずれも該当コード0件（DevRelay は `tool_choice`/`thinking`/`budget_tokens` を一切使わず、messages 配列も手編集しない。**09-25 サイクルで raw-completion が任意の `effort` を受け付けるようになったが、`effort` は `thinking`/`budget_tokens` とは別軸の SDK パラメータであり本文言と矛盾しない。詳細は「raw-completion（ゲーム席用の素の completion API）」節参照**）。副次発見として、カタログ**外**で要約/解析用に7箇所ハードコードされていた `'claude-haiku-4-5-20251001'`（`chat-provider.ts`/`build-summarizer.ts`/`conversation-summarizer.ts`/`natural-language-parser.ts`/`dev-report-generator.ts`/`agent-manager.ts`×2）を値そのままで `UTILITY_MODEL_ANTHROPIC` 定数（`packages/shared/src/constants.ts`）に集約——この7箇所は全て `temperature` を渡しており、Opus 4.7 以降は `temperature` で400エラーになるため、退役日が近い（≥2026-10-15、カタログ内最短）からといって安易に新モデルへ差し替えると一斉に壊れる。実際のモデル差し替えは本サイクルのスコープ外（値は無変更）。`command-handler.ts` の `handleModelList()`（`l`）にカタログ外 ID 警告を追加（保存値は書き換えない、表示のみ）。既定モデルはそもそも存在しない（`resolveModelForTool()` は未設定時 `undefined` を返し Agent が CLI 引数自体を省略）ため「既定を変えるか」は不要判断。Agent（3 OS）・DB・WebUI 個別コードは無変更（`SettingsPage.tsx` はカタログ import 経由で自動追従）。料金テーブル・Flutter UI は元々リポジトリに存在せず新設もしていない
 - **Claude Opus 5.5 追加**: `AI_MODEL_CATALOG.claude` に `claude-opus-5-5` を `claude-fable-5-1` の直後に追加（2026-09-22 リリース、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=`medium`）。公式 Models overview では Opus 5.5 が「ほとんどのワークロードの既定候補」に格上げされ、Fable 5/Opus 5/Opus 4.8 が legacy 扱いに移ったが、**削除は0件**（#353 と同じ判断。legacy でも Active＝利用可能なため）。移行ガイドの breaking changes（`tool_choice` 強制エラー・`thinking`/`budget_tokens` 拒否・prefill 廃止）は #353 と同様すべて該当コード0件。**#353 と異なり、今回はカタログ追加だけでは機能しなかった**: 同梱 Claude Code 2.1.278（SDK `0.3.278`）は `claude-opus-5-5` を拒否する（実測: `API Error: 400 Claude Code 2.1.278 does not support this model; version 2.1.280 or newer is required`）ため、`@anthropic-ai/claude-agent-sdk` を `0.3.282`（同梱 CC 2.1.282）へバンプし、`agents/{linux,macos}/tests/sdk-version.test.mjs` の `MIN_CLAUDE_CODE_VERSION` を `2.1.251`→`2.1.280` に引き上げた（サイクル SDK-2 と同じ「ソース変更ゼロで吸収される」設計を確認）。副次修正として、raw-completion のモデル名解決（`findModelUsageKeyMatchingRequest()`／`resolveRawUsedModel()`、server・agents/linux・agents/macos の3箇所）が単純な前方一致だったため `claude-opus-5` 指定時に `claude-opus-5-5` へ誤マッチしうる問題を発見・修正——前方一致を `-YYYYMMDD` 形式の日付サフィックスのみに限定した（実害は表示のみで優先度1の `lastAssistantModel`/`usageData.model` が通常勝つため低頻度だが、Opus 5.5 登場で初めて顕在化する曖昧さのため同サイクルで修正）
 - Agent 側の `connectToServer()` で旧 WS を `removeAllListeners()` + `terminate()` でクリーンアップしてから新 WS を作成
 - Agent 側の close ハンドラで `thisWs` 参照をキャプチャし、既に新 WS に置き換えられていたら再接続をスキップ
@@ -805,6 +805,31 @@ AI SDK/CLI モードで使うモデルを Plan/Exec 別に選択する仕組み�
 - **pendingMessages の即座クリア**: WS 切断時に `pendingMessages.delete(chatId)` で即座にクリア。旧実装の 60 秒待機は stale キューのフラッシュによるメッセージ重複を引き起こしていた
 
 ---
+
+## raw-completion（ゲーム席用の素の completion API）
+
+`POST /api/agent/raw-completion`（`apps/server/src/routes/raw-completion-api.ts`）。DevRelay の前置き・
+Agreement・プランモード指示を一切付与しない専用チャネル。`ai`（`"claude"|"codex"`、省略時 `"claude"`）で
+経路を選択する（Phase 2、`raw-completion-ai.ts` の `decideRawAiGate()`）。
+
+- **effort（任意の思考量、09-25 サイクル）**: リクエストの `effort`（`"low"|"medium"|"high"|"xhigh"|"max"`）を
+  受け付け、Claude SDK `Options.effort` / Codex `-c model_reasoning_effort="<値>"` へそのまま渡す
+  （`raw-completion-ai.ts` の `resolveRawEffort()`/`decideRawEffortGate()`、Agent 側 `raw-completion-mode.ts`
+  の `buildRawSdkOverrides()`/`raw-codex-mode.ts` の `buildRawCodexArgs()`）。未指定なら payload にキー
+  自体を乗せず、既存呼び出し元の挙動は一切変わらない。未対応の旧 Agent は capability
+  `raw-completion-effort` 未申告として 400 で弾く（自動フォールバック禁止、codex ゲートと同じ設計）。
+  **`thinking`/`budget_tokens`（#353 の記述参照）は引き続き一切使わない** — `effort` は SDK の別軸の
+  パラメータであり、両者は無関係。
+  - Codex CLI はローカル検証せず値を API へ素通しする。実機プローブで確定した API 許容値は
+    `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`（`doc/changelog.md` #311 にあった「`ultra` も
+    選べる」という記述は実機で `invalid_enum_value` を確認し誤りと判明）。SDK の 5 値
+    （`low`/`medium`/`high`/`xhigh`/`max`）は全て API 許容値の部分集合のため恒等写像で渡せる。
+- **打ち切り時の abort（09-25 サイクル）**: Agent 側タイムアウト（`connection.ts` の `handleRawPrompt`）
+  発火時、504 相当の結果を送った直後に `cancelAiSession(sessionId)` を呼び、実行中の SDK query を
+  実際に abort する（`raw-completion-mode.ts` の `onRawTimeout()`）。従来は 504 を返した後も
+  `claude` サブプロセスが走り続け、サブスク枠を消費し続けていた。`activeSdkAborts`（`ai-runner.ts`）
+  は raw 経路も含め既に sessionId で登録済みのため、新しい配線は不要だった。Codex 経路
+  （`raw-codex-runner.ts`）は元々 SIGTERM→5秒→SIGKILL のエスカレーションを持つため変更していない。
 
 ## Phaser テンプレート対戦基盤
 

@@ -1,6 +1,7 @@
 /**
  * raw-completion（ゲーム席用の素の completion API、`POST /api/agent/raw-completion`）の
- * Phase 2: 呼び出しごとの AI 選択（`ai: "claude" | "codex"`）に関する純関数群。
+ * Phase 2: 呼び出しごとの AI 選択（`ai: "claude" | "codex"`）と、任意の思考量指定
+ * （`effort: "low"|"medium"|"high"|"xhigh"|"max"`）に関する純関数群。
  *
  * `raw-completion-guard.ts`（流量制御）・`raw-completion-response.ts`（レスポンス整形）と同じ
  * 単一責務の原則で分離する。外部 import ゼロ（#332 `permission-policy.ts` 等と同じ流儀）。
@@ -102,6 +103,69 @@ export function validateRawCodexModel(model: string | undefined, catalogIds: rea
   }
   if (!catalogIds.includes(model)) {
     return { ok: false, error: `Unknown Codex model: ${JSON.stringify(model)}` };
+  }
+  return { ok: true };
+}
+
+// -----------------------------------------------------------------------------
+// effort（思考量の任意指定）
+//
+// 09-25 サイクル: dangou-card から claude-opus-4-8/claude-sonnet-5 を呼ぶと thinking が
+// 9,000 トークン超まで伸び AGENT_TIMEOUT_RATIO(0.9) を超過して 504 になる問題への対策。
+// `ai==='claude'` は SDK `Options.effort` へ、`ai==='codex'` は `-c model_reasoning_effort=`
+// へそのまま渡す（`packages/shared` の `RawEffort`/`RAW_EFFORTS` と同一の 5 値）。
+// -----------------------------------------------------------------------------
+
+export type ResolveRawEffortResult =
+  | { ok: true; effort: string | undefined }
+  | { ok: false; error: string };
+
+/**
+ * リクエストボディの `effort` フィールドを解決する。
+ * 未指定・null・空文字は「指定なし」（`effort: undefined`）に解決する（後方互換、既存呼び出し元は
+ * `effort` を送らないため payload に一切キーが乗らず挙動不変）。許可値以外は 400 相当のエラーにする。
+ *
+ * @param rawEffortValue リクエストボディの `effort`（未検証）
+ * @param allowed 許可する値の一覧（呼び出し元が `packages/shared` の `RAW_EFFORTS` を渡す。
+ *   単一情報源を shared 側に保つため、本ファイルは shared を import しない）
+ */
+export function resolveRawEffort(rawEffortValue: unknown, allowed: readonly string[]): ResolveRawEffortResult {
+  if (rawEffortValue === undefined || rawEffortValue === null || rawEffortValue === '') {
+    return { ok: true, effort: undefined };
+  }
+  if (typeof rawEffortValue !== 'string' || !allowed.includes(rawEffortValue)) {
+    return { ok: false, error: `Invalid effort: ${JSON.stringify(rawEffortValue)} (must be one of ${allowed.join(', ')})` };
+  }
+  return { ok: true, effort: rawEffortValue };
+}
+
+/** `decideRawEffortGate` の入力 */
+export interface RawEffortGateInput {
+  /** 解決済みの `effort`（未指定なら `undefined`） */
+  effort: string | undefined;
+  /** 対象マシンが `raw-completion-effort` capability を申告しているか */
+  hasEffortCapability: boolean;
+}
+
+export type RawEffortGateDecision = { ok: true } | { ok: false; error: string };
+
+/**
+ * `effort` に応じた追加ゲートを判定する。
+ *
+ * `effort` 未指定なら何も追加しない（capability 不問で常に OK＝既存呼び出し元の挙動不変）。
+ * `effort` 指定時は対象 Agent が `raw-completion-effort` capability を申告していることを要求する
+ * （**自動フォールバック禁止**。未対応の旧 Agent は `payload.effort` を黙って無視しフル思考のまま
+ * 実行してしまい、対策のつもりが無言で効かないという事故になるため、capability 未申告なら
+ * 明示的に 400 で弾く。`decideRawAiGate` の codex ゲートと同じ設計判断）。
+ *
+ * @param input 判定に必要な入力
+ */
+export function decideRawEffortGate(input: RawEffortGateInput): RawEffortGateDecision {
+  if (input.effort === undefined) {
+    return { ok: true };
+  }
+  if (!input.hasEffortCapability) {
+    return { ok: false, error: "Target Agent does not support raw-completion effort parameter (run 'u' on the target machine to update)" };
   }
   return { ok: true };
 }

@@ -65,11 +65,11 @@ export const PROTOCOL_VERSION = 1;
  * 未申告の場合は送信せず拒否する（'cross-ask-isolation' と同じ fail-closed 方針。制限なしで
  * 実行してしまう事故を防ぐため）。
  */
-export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host';
+export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host';
 
 /** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源）。
  *  'sandbox-host' は実行時条件付きのため、ここには含めず各 Agent の接続処理側で個別に扱う。 */
-export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make'];
+export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make'];
 
 /**
  * 案C′（クロス ask のセッション継続）サイクルC1: 一時セッションの状態ポリシー。
@@ -953,6 +953,17 @@ export interface AiPromptPayload {
 // -----------------------------------------------------------------------------
 
 /**
+ * raw-completion がリクエストで受け付ける思考量（Claude SDK `Options.effort` / Codex
+ * `-c model_reasoning_effort=` へそのまま渡す）。SDK の `EffortLevel`（`sdk.d.ts`）と同一の 5 値。
+ * `thinking`/`maxThinkingTokens`（deprecated）は使わない — effort 1本に統一する設計判断
+ * （`rules/project.md` の raw-completion 節参照）。
+ */
+export type RawEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** `RawEffort` として許可する値の一覧（サーバー側検証・Agent 側テストへ注入する単一情報源） */
+export const RAW_EFFORTS: readonly RawEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
  * raw-completion の Server → Agent プロンプト送信ペイロード。
  * `sessionId` は `raw_` プレフィックス固定（`apps/server/src/services/raw-completion-guard.ts` の
  * `buildRawSessionId` で生成）。
@@ -976,6 +987,13 @@ export interface RawPromptPayload {
    * （`connection.ts` の `handleRawPrompt` が分岐。`ai-runner.ts` は 0 行変更）。
    */
   ai?: 'claude' | 'codex';
+  /**
+   * 思考量（省略時は何も指定しない＝従来どおりの挙動）。`ai==='claude'` なら SDK
+   * `Options.effort` へ、`ai==='codex'` なら `-c model_reasoning_effort="<値>"` へそのまま渡る。
+   * 未対応の旧 Agent は capability `raw-completion-effort` 未申告としてサーバー側で弾かれるため、
+   * この値が Agent に届く時点で対応済みであることが保証されている。
+   */
+  effort?: RawEffort;
   /**
    * Agent 側のタイムアウト予算（ミリ秒）。Server 側の `timeoutS` より短く設定し
    * （実装プランの「timeout の歪み」対策、目安 90%）、Agent の `finally` 応答が

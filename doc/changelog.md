@@ -2907,6 +2907,42 @@ thinking 常時、既定 effort=`medium`）の実在を確認した。
 
 詳細: [devlog](devlog/2026-09-25_123500.md)
 
+### raw-completion: effort 指定と Agent 側打ち切り時の abort (2026-09-25)
+
+dangou-card から `claude-opus-4-8`/`claude-sonnet-5` を raw-completion で呼ぶと thinking が
+9,000 トークン超まで伸び `AGENT_TIMEOUT_RATIO`(0.9) を超過して 504 になり、かつ 504 後も
+Claude Code が裏で最後まで走ってサブスク枠を空費する問題への対策。
+
+- **effort 指定**: `POST /api/agent/raw-completion` に任意の `effort`（`"low"|"medium"|"high"|"xhigh"|"max"`）
+  を追加。Claude SDK `Options.effort` / Codex `-c model_reasoning_effort="<値>"` へそのまま渡す
+  （`raw-completion-ai.ts` の `resolveRawEffort()`/`decideRawEffortGate()`、Agent 側
+  `raw-completion-mode.ts` の `buildRawSdkOverrides()`、`raw-codex-mode.ts` の `buildRawCodexArgs()`）。
+  未指定なら payload にキー自体を乗せず既定値・既存呼び出し元の挙動は不変。不正値は `400 invalidEffort`
+- **capability `raw-completion-effort`**: `effort` 指定時のみ Agent の capability 申告を要求し、
+  未対応の旧 Agent は 400 で弾く（自動フォールバック禁止、codex ゲートと同じ設計）
+- **Codex の effort 対応表（実機プローブ確定）**: Codex CLI はローカル検証せず値を API へ素通しする。
+  `-c model_reasoning_effort="<不正値>"` を実行し API の `invalid_enum_value` エラーから許容値を確定
+  — `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`。SDK の5値はこの部分集合のため恒等写像で渡す
+  （#311 にあった「`ultra` も選べる」という記述は実機で誤りと判明）
+- **打ち切り時 abort**: Agent 側タイムアウト（`connection.ts` の `handleRawPrompt`）発火時、504 相当の
+  結果を送った直後に `cancelAiSession(sessionId)` を呼び、実行中の SDK query を実際に abort する
+  （`raw-completion-mode.ts` の新設 `onRawTimeout()`）。`activeSdkAborts`（`ai-runner.ts`、#355）が
+  raw 経路も含め既に sessionId で登録済みだったため、新しい配線は不要だった。Codex 経路は元々
+  SIGTERM→5秒→SIGKILL のエスカレーションを持つため変更していない
+- linux/macos Agent 両方に同一実装（Windows は raw-completion 自体が未実装のため対象外）
+- テスト: server 12件追加（`resolveRawEffort`/`decideRawEffortGate`）、linux/macos 各 10 件追加
+  （`buildRawSdkOverrides` の effort 分岐・`onRawTimeout`・`buildRawCodexArgs` の effort 分岐）。
+  既存テスト全件 green（shared 50・server 688・linux 1036・macos 599+skip1・windows 132・web 512）
+- 実機 E2E（thinking トークン削減の実測）は本サイクルでは未実施（push 禁止のため Agent 側の反映
+  手段が無い）。反映・検証手順は devlog 参照
+- commit のみ、**push とデプロイはしていない**（本番サーバー上のため）。ビルド完了、
+  `apps/server`/Agent 変更のため反映には `pnpm build` 済みの内容の push → `pm2 restart devrelay-server`
+  → 対象 Agent で `u` が必要
+
+詳細は devlog（[2026-09-25](devlog/2026-09-25_082344.md)）参照。
+
+---
+
 ### DevRelay Sites Phase 1-B — 公開サイトのアクセスログ集計と全 34 host への展開 (2026-09-23)
 
 Phase 1-A の read-only discovery に続き、公開サイトの Caddy access log を実際に集計して

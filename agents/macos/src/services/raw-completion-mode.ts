@@ -90,6 +90,16 @@
  *     （`~/.claude/projects/<slug>/` にスラッグを作らない）ようにした。中立 cwd と組み合わせることで
  *     呼び出しごとのスラッグ増殖を構造的にゼロにする。
  *
+ * 09-25 サイクル（effort + 打ち切り時 abort）:
+ * (6) `buildRawSdkOverrides()` の第2引数に任意の `effort`（`RawEffort`）を追加した。指定時のみ
+ *     戻り値に `effort` キーを含める（`Object.assign` 先を汚さないため、未指定時はキー自体を
+ *     省く。`sdkOptions.effort` は SDK `Options.effort`（`sdk.d.ts`）にそのまま渡る）。
+ *     `thinking`/`maxThinkingTokens`（deprecated）は使わない — effort 1本に統一する設計判断。
+ * (7) `onRawTimeout()` を新設した。従来は Agent 側タイムアウトで `agent:raw:result` を
+ *     `stopReason:'timeout'` で送るだけで、実行中の SDK query（`claude` サブプロセス）はそのまま
+ *     走り続けていた（504 を返した後もサブスク枠を消費し続ける問題）。`onRawTimeout()` は
+ *     送信後に `cancel(sessionId)` を呼び、実行中の query を実際に打ち切る。
+ *
  * 使用モデル誤判定根治サイクル（2026-12-03）: 上記 (1) は当時「raw 経路のみ」を対象に是正し、
  * 非 raw 経路（plan/exec・CLI stream-json・terminal モード）は「従来どおり先頭キーのまま変更しない」
  * と明記して据え置いていた（会話履歴画面の Model 列が Haiku 表示になる事故として再発）。
@@ -98,6 +108,14 @@
  * （`output-parser.ts`）・terminal モード（`terminal-parser.ts`）には同じ思想の別関数
  * （`pickMainModelFromUsage()`、`packages/shared/src/used-model-rules.ts`）を適用した。
  */
+
+/**
+ * raw-completion が受け付ける思考量。`packages/shared` の `RawEffort`/`RAW_EFFORTS` と同一の 5 値だが、
+ * 本ファイルの「外部 import ゼロ」契約（ファイル冒頭 JSDoc）を優先し意図的にローカルで再定義する。
+ * 値集合がドリフトした場合は `ai-runner.ts` の呼び出し点（`options.rawEffort` は shared 由来の型を
+ * 経由する）で型エラーとして検出される想定（`pnpm build` で顕在化する）。
+ */
+export type RawEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /** raw-completion モードのターン数上限（1 ではなく 2。理由は本ファイル冒頭 JSDoc 参照） */
 export const RAW_MAX_TURNS = 2;
@@ -205,6 +223,12 @@ export interface RawSdkOverrides {
   settings: RawSettingsOverride;
   /** Phase 1.4: トランスクリプトをディスクに書かない（`~/.claude/projects/<slug>/` を作らない） */
   persistSession: false;
+  /**
+   * 09-25: 任意の思考量（SDK `Options.effort` へそのまま渡る）。`effort` 引数が指定された場合のみ
+   * このキーが存在する（`Object.assign` の性質上、未指定時に `effort: undefined` を含めると
+   * 既存の `sdkOptions.effort`（通常は unset）を意図せず上書きしてしまうため、キー自体を省く）。
+   */
+  effort?: RawEffort;
 }
 
 /**
@@ -213,8 +237,10 @@ export interface RawSdkOverrides {
  * SDK オプションの組み立てロジック自体は本ファイルに閉じ込める（テスト容易性のため）。
  *
  * @param systemPrompt 完全置換する system prompt（リクエストの `system` フィールドをそのまま渡すこと）
+ * @param effort 任意の思考量（未指定なら戻り値に `effort` キーを含めない＝既定値・既存呼び出し元の
+ *   挙動を一切変えない。09-25 サイクル参照）
  */
-export function buildRawSdkOverrides(systemPrompt: string): RawSdkOverrides {
+export function buildRawSdkOverrides(systemPrompt: string, effort?: RawEffort): RawSdkOverrides {
   return {
     systemPrompt,
     settingSources: [],
@@ -226,7 +252,53 @@ export function buildRawSdkOverrides(systemPrompt: string): RawSdkOverrides {
     maxTurns: RAW_MAX_TURNS,
     settings: { autoMemoryEnabled: false, autoMemoryDirectory: RAW_AUTO_MEMORY_DIR },
     persistSession: false,
+    ...(effort ? { effort } : {}),
   };
+}
+
+/** `onRawTimeout()` の入力 */
+export interface RawTimeoutInput {
+  /** タイムアウトしたセッション ID（`RawPromptPayload.sessionId`） */
+  sessionId: string;
+  /**
+   * `agent:raw:result` を送る関数（`connection.ts` の `send`、`sent` ラッチ込み）。
+   * 呼び出し元がクロージャで用意した関数を渡す想定（本関数はメッセージの中身を作らない）。
+   */
+  send: () => void;
+  /**
+   * 実行中の SDK query を実際に打ち切る関数（`ai-runner.ts` の `cancelAiSession`）。
+   * `sessionId` に対応する query が既に完了済み・存在しない場合は `false` を返す想定
+   * （`cancelAiSession` の既存契約どおり。本関数はその戻り値を検査せずログに残すだけで throw しない）。
+   */
+  cancel: (sessionId: string) => boolean;
+}
+
+/**
+ * Agent 側タイムアウト発火時の後処理（09-25 サイクル、打ち切り時 abort）。
+ *
+ * 従来は `connection.ts` の `setTimeout` コールバックが `send()`（504 相当の `agent:raw:result`）を
+ * 呼ぶだけで、実行中の `claude` サブプロセスはそのまま走り続けていた（504 を返した後もサブスク枠を
+ * 消費し続ける問題）。本関数は send の直後に `cancel(sessionId)` を呼び、実際に打ち切る。
+ *
+ * 順序を「send → cancel」に固定する意図: HTTP 応答（`send` 経由で `agent:raw:result` → サーバーが
+ * 504 を返す）を `cancel()`（`AbortController.abort()` が同期的に例外を投げうる SDK 内部処理を
+ * 誘発する）で遅らせないため。`sent` ラッチ（`connection.ts`）により、この後 SDK 側から届く結果・
+ * 例外は既に破棄される契約になっているため、`cancel` の戻り値・例外の有無は結果に影響しない。
+ *
+ * @param input `RawTimeoutInput`
+ */
+export function onRawTimeout(input: RawTimeoutInput): void {
+  input.send();
+  let cancelled = false;
+  try {
+    cancelled = input.cancel(input.sessionId);
+  } catch (err) {
+    console.warn(`⚠️ raw-completion: timeout 後の cancelAiSession 呼び出しで例外 (session=${input.sessionId}):`, err);
+    return;
+  }
+  if (cancelled) {
+    console.log(`⛔ raw-completion: timeout により SDK query を abort しました (session=${input.sessionId})`);
+  }
 }
 
 /**
