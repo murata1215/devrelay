@@ -188,6 +188,9 @@ export const messages = {
   'chat.autoApprove': { en: 'Auto-approve', ja: '自動承認' },
   'chat.disableAsk': { en: 'Disable Ask', ja: 'Ask無効' },
   'chat.terminal': { en: 'Terminal', ja: '端末' },
+  // プロジェクト設定サイクル（2026-12-05）: 端末トグルの title 用（Agent Settings モーダルへ移設）
+  'chat.terminalOn': { en: 'Terminal: ON (launches claude --continue via PTY)', ja: '端末: ON（PTY経由で claude --continue を起動）' },
+  'chat.terminalOff': { en: 'Terminal: OFF', ja: '端末: OFF' },
   // サイクルSB-1b: Sandbox スイッチ（Project 単位）
   'chat.sandbox': { en: 'Sandbox', ja: 'Sandbox' },
   'chat.sandboxOn': { en: 'Sandbox: ON', ja: 'Sandbox: ON' },
@@ -199,6 +202,13 @@ export const messages = {
   'chat.replySummaryOn': { en: 'Summary: ON (replies are summarized, full text in a detail link)', ja: '要約: ON（本文は要約、詳細リンクに全文）' },
   'chat.replySummaryOff': { en: 'Summary: OFF (replies are shown in full)', ja: '要約: OFF（回答をそのまま表示）' },
   'chat.replySummaryNoKey': { en: 'Summary: no AI provider key configured for it (Settings → AI Provider Settings → "Reply Summary")', ja: '要約: 要約用の AI プロバイダーが未設定です（設定画面「AI Provider Settings」の「返事の要約」で設定してください）' },
+  // プロジェクト設定サイクル（2026-12-05）: チャットヘッダーから Agent Settings モーダルへの導線
+  'chat.openAgentSettings': { en: 'Open agent settings', ja: 'エージェント設定を開く' },
+  // プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダルの「プロジェクト設定」セクション
+  'agentSettings.projectSection': { en: 'Project Settings', ja: 'プロジェクト設定' },
+  'agentSettings.projectSectionHint': { en: 'Configure these per project on this agent.', ja: 'このエージェントのプロジェクトごとに設定します。' },
+  'agentSettings.projectColumn': { en: 'Project', ja: 'プロジェクト' },
+  'agentSettings.noProjects': { en: 'No projects found on this agent yet.', ja: 'このエージェントにはまだプロジェクトがありません。' },
   'thread.panelTitle': { en: 'Threads', ja: 'スレッド' },
   'thread.new': { en: '+ New', ja: '＋ 新規' },
   'thread.creating': { en: 'Creating...', ja: '作成中...' },

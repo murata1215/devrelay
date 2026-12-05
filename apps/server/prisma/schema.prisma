@@ -48,6 +48,8 @@ model Organization {
   allowedIpRanges  String?             // IP アクセス制限（#285）: 許可 CIDR の JSON 配列文字列。null/空配列=制限なし
   aiModelDefaults  String?             // 組織AIデフォルト（#372）: <tool>_model_<mode> キーの JSON マップ文字列。null=未設定
   usageSignageToken String?  @unique  // Usage サイクル: ログイン不要のサイネージ URL の鍵。null=サイネージ無効
+  usageCaseMode    String?             // 案件タグ組織設定サイクル（2026-12-05）: 'hidden' / 'optional' / 'required'。
+                                        // null=未設定（環境変数 DEVRELAY_USAGE_CASE_MODE → 旧 DEVRELAY_USAGE_CASE_REQUIRED へフォールバック）
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 

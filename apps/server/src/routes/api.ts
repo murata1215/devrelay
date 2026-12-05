@@ -531,6 +531,54 @@ export async function apiRoutes(app: FastifyInstance) {
     return { success: true, disableAsk };
   });
 
+  // ========================================
+  // プロジェクト設定サイクル（2026-12-05）: 端末/Sandbox/要約を Agent Settings モーダルへ集約するための
+  // 一括取得ルート。個別 GET（/projects/:id/terminal-mode 等）をプロジェクト数 × 3 回呼ぶのを避ける
+  // ためだけの読み取り専用集約で、書き込みは既存の PUT 3本（terminal-mode/sandbox/reply-summary）を
+  // そのまま使う（新しい書き込み経路は作らない）。認可は他の /api/machines/:id/* と同じ
+  // （machine.userId === request.user.id）。
+  // ========================================
+  app.get('/api/machines/:id/project-settings', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { id } = request.params as { id: string };
+
+    const machine = await prisma.machine.findFirst({
+      where: { id, userId, deletedAt: null },
+      select: {
+        id: true,
+        projects: {
+          where: { deletedAt: null },
+          select: {
+            id: true,
+            name: true,
+            displayName: true,
+            terminalMode: true,
+            sandboxEnabled: true,
+            replySummaryEnabled: true,
+          },
+          orderBy: { name: 'asc' },
+        },
+      },
+    });
+    if (!machine) return reply.status(404).send({ error: 'Machine not found' });
+
+    // Sandbox の対応可否はマシン単位で一度だけ判定（既存 GET /projects/:id/sandbox と同じ判定関数）
+    const online = isAgentConnected(machine.id);
+    const sandboxSupported = online && agentHasCapability(machine.id, 'sandbox-host');
+    const sandboxReason: 'ok' | 'offline' | 'unsupported' = !online ? 'offline' : !sandboxSupported ? 'unsupported' : 'ok';
+
+    // 要約の鍵設定有無はユーザー単位で一度だけ判定（既存 GET /projects/:id/reply-summary と同じ）
+    const key = await getApiKeyForReplySummary(userId).catch(() => null);
+
+    return {
+      sandboxSupported,
+      sandboxReason,
+      replySummaryKeyConfigured: !!key,
+      projects: machine.projects,
+    };
+  });
+
   // 個別 Agent 再起動（WebSocket 経由で Agent にリスタート指示を送信）
   app.post('/api/machines/:id/restart', async (request, reply) => {
     // @ts-ignore

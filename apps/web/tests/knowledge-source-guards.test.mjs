@@ -371,9 +371,18 @@ describe('ナレッジ画面の新規文字列はハードコード日本語ゼ�
 // ChatPage.tsx に追加したため、行数ピンを実測値（4999 → 5098）に更新した。
 // LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き。
 
+// プロジェクト設定サイクル（2026-12-05）: チャットヘッダーに常時表示していた「端末/Sandbox/要約」
+// トグル3本（sandboxStateMap/replySummaryStateMap/terminalModeMap と対応する useEffect・
+// handleToggleTerminalMode/handleToggleSandbox/handleToggleReplySummary）を撤去し、
+// Agent Settings モーダル（MachinesPage.tsx）の「プロジェクト設定」セクションへ移設した。
+// 代わりにヘッダー右側へ ⚙ ボタン（/machines?settings=<machineId> への遷移）を1つ追加したため、
+// 行数ピンを実測値（5098 → 4976）に更新した。自動承認/Ask無効（Machine 単位）は変更していない。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
+// （端末/Sandbox/要約トグルは元々 classic 専用で Lite には無かったため、Lite 側の変更は発生しない）。
+
 describe('ChatPage.tsx / LitePage.tsx の構造ガード', () => {
   test('ChatPage.tsx の行数が変わっていない', () => {
-    assert.equal(countLines('src/pages/ChatPage.tsx'), 5098, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
+    assert.equal(countLines('src/pages/ChatPage.tsx'), 4976, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
   });
 
   test('LitePage.tsx の行数が変わっていない', () => {

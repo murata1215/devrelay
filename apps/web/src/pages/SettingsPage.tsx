@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { settings, platforms, services, agreementTemplate, allowedTools, tokens as tokensApi, org as orgApi, type LinkedPlatform, type ServiceStatus, type AgreementTemplateResponse, type AllowedToolsResponse, type OrgMember, type OrgActivity, type OrgRole, type OrgAuditLogEntry, type OrgAiModelDefaults, type PersonalAccessTokenInfo } from '../lib/api';
+import { settings, platforms, services, agreementTemplate, allowedTools, tokens as tokensApi, org as orgApi, type LinkedPlatform, type ServiceStatus, type AgreementTemplateResponse, type AllowedToolsResponse, type OrgMember, type OrgActivity, type OrgRole, type OrgAuditLogEntry, type OrgAiModelDefaults, type PersonalAccessTokenInfo, type UsageCaseMode } from '../lib/api';
 // #310: vite.config.ts の resolve.alias で @devrelay/shared を
 // packages/shared/src/index.ts（TS ソース）に直接向けているため、
 // 通常の named import で問題ない（CJS interop が発生しないため）。
@@ -188,6 +188,10 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
   const [ipRanges, setIpRanges] = useState<string[]>([]);
   const [currentIp, setCurrentIp] = useState('');
   const [newIpRange, setNewIpRange] = useState('');
+  // 案件タグ組織設定（2026-12-05）: orgMode は組織の明示設定（null=サーバー既定に従う）、
+  // effectiveMode は実際に適用される値（組織設定 → 環境変数 → 既定 optional）
+  const [usageCaseOrgMode, setUsageCaseOrgMode] = useState<UsageCaseMode | null>(null);
+  const [usageCaseEffectiveMode, setUsageCaseEffectiveMode] = useState<UsageCaseMode>('optional');
   // ロゴプレビュー用のキャッシュバスター
   const [logoBust, setLogoBust] = useState(Date.now());
 
@@ -200,6 +204,7 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
     orgApi.activity().then((r) => setActivity(r.activity)).catch(() => { /* ignore */ });
     orgApi.auditLog().then((r) => setAuditLogs(r.logs)).catch(() => { /* ignore */ });
     orgApi.getIpRanges().then((r) => { setIpRanges(r.allowedIpRanges); setCurrentIp(r.currentIp); }).catch(() => { /* ignore */ });
+    orgApi.getUsageCase().then((r) => { setUsageCaseOrgMode(r.orgMode); setUsageCaseEffectiveMode(r.mode); }).catch(() => { /* ignore */ });
   }, [isAdmin, organization?.orgCode]);
 
   const flash = (message: string, isError = false) => {
@@ -413,6 +418,19 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
     persistIpRanges(ipRanges.filter((r) => r !== range));
   };
 
+  /** 案件タグの組織設定を変更する（2026-12-05）。null で「サーバー既定に従う」に戻す */
+  const handleSetUsageCaseMode = async (mode: UsageCaseMode | null) => {
+    setBusy(true);
+    try {
+      const r = await orgApi.setUsageCase(mode);
+      setUsageCaseOrgMode(r.orgMode);
+      setUsageCaseEffectiveMode(r.mode);
+      flash('案件タグの設定を更新しました');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '保存に失敗しました', true);
+    } finally { setBusy(false); }
+  };
+
   const inputCls = 'w-full px-3 py-2 bg-[var(--bg-base)] border border-[var(--border-color)] rounded text-[var(--text-primary)] text-sm';
   const btnPrimary = 'px-4 py-2 bg-[var(--accent-blue)] text-white rounded text-sm font-medium disabled:opacity-50';
 
@@ -538,6 +556,41 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddIpRange(); } }}
               />
               <button onClick={handleAddIpRange} disabled={busy || !newIpRange.trim()} className={btnPrimary}>追加</button>
+            </div>
+          </div>
+
+          {/* 案件タグ（2026-12-05）: チャット入力欄の上の「🏷 案件」欄の扱いを組織単位で選ぶ */}
+          <div>
+            <label className="block text-sm font-medium text-[var(--text-secondary)] mb-2">案件タグ</label>
+            <p className="text-xs text-[var(--text-faint)] mb-2">
+              チャット入力欄の上の「🏷 案件」欄（コスト集計用のタグ）を、この組織でどう扱うか選べます。<br />
+              現在の実際の適用値: <strong className="text-[var(--text-secondary)]">
+                {usageCaseEffectiveMode === 'hidden' ? '使わない' : usageCaseEffectiveMode === 'required' ? '必須' : '任意'}
+              </strong>
+              {usageCaseOrgMode === null && <span>（サーバー既定に従っています）</span>}
+            </p>
+            <div className="space-y-1.5">
+              {([
+                { value: null, label: 'サーバー既定に従う', desc: '組織での指定なし。サーバーの環境変数設定（未設定なら「任意」）に従います' },
+                { value: 'hidden' as const, label: '使わない', desc: '「🏷 案件」欄自体を表示しません' },
+                { value: 'optional' as const, label: '任意', desc: '欄を表示しますが、空のままでも送信できます' },
+                { value: 'required' as const, label: '必須', desc: '欄を表示し、案件が空のスレッドでは AI への送信を止めます（コマンドは止めません）' },
+              ]).map((opt) => (
+                <label key={opt.label} className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="usage-case-mode"
+                    className="mt-1"
+                    checked={usageCaseOrgMode === opt.value}
+                    disabled={busy}
+                    onChange={() => handleSetUsageCaseMode(opt.value)}
+                  />
+                  <span>
+                    <span className="text-sm text-[var(--text-primary)]">{opt.label}</span>
+                    <span className="block text-xs text-[var(--text-faint)]">{opt.desc}</span>
+                  </span>
+                </label>
+              ))}
             </div>
           </div>
 

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
-import { usage as usageApi } from '../lib/api';
+import { usage as usageApi, type UsageCaseMode } from '../lib/api';
 import { BacklogIssueBadge, BacklogPickButton } from './BacklogIssuePicker';
 
 /**
  * Usage 案件必須サイクル（2026-11-19）: チャット入力欄の上に出す「🏷 案件」欄。
  * スレッド（Session）の案件（`Session.usageCase`、コスト集計専用）をその場で表示・変更する。
  * ChatPage と Lite の両方で使う。
+ *
+ * 案件タグ組織設定サイクル（2026-12-05）: `mode` が 'hidden' の組織では欄自体を出さない
+ * （`decideUsageCaseMode()` の結果。サーバー側で組織設定・環境変数の優先順位を解決済み）。
  */
 
 export interface ThreadCaseState {
@@ -13,14 +16,16 @@ export interface ThreadCaseState {
   loaded: boolean;
   caseName: string | null;
   options: string[];
-  /** DEVRELAY_USAGE_CASE_REQUIRED=1 のとき true（案件が空なら AI プロンプトを送らせない） */
+  /** mode === 'required' のとき true（案件が空なら AI プロンプトを送らせない） */
   required: boolean;
+  /** 案件タグの扱い（'hidden' / 'optional' / 'required'）。組織設定・環境変数から決まる */
+  mode: UsageCaseMode;
   editable: boolean;
   /** Usage 機能が無効（API 404）など、案件欄を出さないとき true */
   unavailable: boolean;
 }
 
-const INITIAL: ThreadCaseState = { loaded: false, caseName: null, options: [], required: false, editable: false, unavailable: false };
+const INITIAL: ThreadCaseState = { loaded: false, caseName: null, options: [], required: false, mode: 'optional', editable: false, unavailable: false };
 
 /**
  * sessionId が変わるたびに案件を取り直す。save は保存して状態を更新する。
@@ -43,7 +48,7 @@ export function useThreadCase(sessionId: string | null | undefined, opts: { allo
     const req = ++reqRef.current;
     if (!sessionId) {
       if (!allowPending) {
-        setState((s) => ({ ...INITIAL, required: s.required, options: s.options }));
+        setState((s) => ({ ...INITIAL, required: s.required, mode: s.mode, options: s.options }));
         return;
       }
       setState((s) => ({ ...s, loaded: false, caseName: null }));
@@ -51,7 +56,7 @@ export function useThreadCase(sessionId: string | null | undefined, opts: { allo
         .getCaseSettings()
         .then((r) => {
           if (req !== reqRef.current) return;
-          setState({ loaded: true, caseName: null, options: r.options, required: r.required, editable: true, unavailable: false });
+          setState({ loaded: true, caseName: null, options: r.options, required: r.required, mode: r.mode, editable: true, unavailable: false });
         })
         .catch(() => {
           if (req !== reqRef.current) return;
@@ -64,7 +69,7 @@ export function useThreadCase(sessionId: string | null | undefined, opts: { allo
       .getCase(sessionId)
       .then((r) => {
         if (req !== reqRef.current) return;
-        setState({ loaded: true, caseName: r.caseName, options: r.options, required: r.required, editable: r.editable, unavailable: false });
+        setState({ loaded: true, caseName: r.caseName, options: r.options, required: r.required, mode: r.mode, editable: r.editable, unavailable: false });
       })
       .catch(() => {
         if (req !== reqRef.current) return;
@@ -151,7 +156,7 @@ export function CaseTagBar({
     setErr('');
   }, [state.caseName, state.loaded]);
 
-  if (state.unavailable) return null;
+  if (state.unavailable || state.mode === 'hidden') return null;
 
   const commit = () => saveValue(text.replace(/[\s　]+/g, ' ').trim() || null);
 

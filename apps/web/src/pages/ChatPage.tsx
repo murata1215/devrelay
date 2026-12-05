@@ -1,6 +1,7 @@
 import { apiUrl } from '../lib/base';
 import { outputFileBaseName } from '@devrelay/shared';
 import { useState, useRef, useEffect, useCallback, useMemo, memo, Fragment, type KeyboardEvent, type ClipboardEvent } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useWebSocket, type ChatMessage, type ProgressInfo, type ToolApprovalPrompt, type ToolApprovalResolved, type ToolApprovalAuto } from '../hooks/useWebSocket';
 import { machines as machinesApi, sessions as sessionsApi, projects as projectsApi, settings as settingsApi, agentDocuments, getToken, type Machine, type AgentDocMeta, type ChatServer } from '../lib/api';
 import { useAuth } from '../contexts/AuthContext';
@@ -46,8 +47,6 @@ import { parkAndRestoreDraft, appendDraftFiles, removeDraftFile, DEFAULT_DRAFT_L
 import { resolveTabClose, clampContextMenuPosition, type CloseScope } from '../lib/tab-close-rules';
 import { decideEnterAction } from '../lib/enter-send-rules';
 import { useEnterSendLock } from '../lib/useEnterSendLock';
-import { decideSandboxToggle, type SandboxToggleState } from '../lib/sandbox-toggle-rules';
-import { decideReplySummaryToggle, type ReplySummaryToggleState } from '../lib/reply-summary-toggle-rules';
 import { EnterLockToggle } from '../components/EnterLockToggle';
 import { decideProjectSwitchPlan, planAfterSwitchFailure, type ProjectSwitchPlan, type ProjectSwitchTrigger } from '../lib/project-connect-rules';
 import { decideSendTarget, sendBlockedMessageKey } from '../lib/send-target-rules';
@@ -2303,6 +2302,7 @@ function DocPanel({ machineId, projectId, approvalHistory, tabSettings }: { mach
 export function ChatPage() {
   const { t } = useLanguage();
   const { user } = useAuth();
+  const navigate = useNavigate();
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [machineList, setMachineList] = useState<Machine[]>([]);
@@ -2340,12 +2340,6 @@ export function ChatPage() {
   const [skipPermissionsMap, setSkipPermissionsMap] = useState<Record<string, boolean>>({});
   /** Machine ごとの disableAsk キャッシュ（machineId → boolean） */
   const [disableAskMap, setDisableAskMap] = useState<Record<string, boolean>>({});
-  /** Project ごとの terminalMode キャッシュ（projectId → boolean） */
-  const [terminalModeMap, setTerminalModeMap] = useState<Record<string, boolean>>({});
-  /** サイクルSB-1b: Project ごとの Sandbox 状態キャッシュ（projectId → SandboxToggleState） */
-  const [sandboxStateMap, setSandboxStateMap] = useState<Record<string, SandboxToggleState>>({});
-  /** 要約スイッチサイクル（2026-11-28）: Project ごとの要約状態キャッシュ（projectId → ReplySummaryToggleState） */
-  const [replySummaryStateMap, setReplySummaryStateMap] = useState<Record<string, ReplySummaryToggleState>>({});
   /** セッション情報パネル再取得トリガー（将来の拡張用） */
   const [, setSessionRefreshCount] = useState(0);
   /** スレッド管理 サイクル3: ThreadList 再取得トリガー（session_info 受信時等にインクリメント） */
@@ -3620,42 +3614,6 @@ export function ChatPage() {
     }
   }, [activeMachineId]);
 
-  // activeTabId（=projectId）変更時に terminalMode を取得（Project 単位、キャッシュがなければ）
-  useEffect(() => {
-    if (!activeTabId) return;
-    if (terminalModeMap[activeTabId] === undefined) {
-      fetch(apiUrl(`/projects/${activeTabId}/terminal-mode`), {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
-      }).then(r => r.json()).then(data => {
-        setTerminalModeMap(prev => ({ ...prev, [activeTabId]: data.terminalMode }));
-      }).catch(() => {});
-    }
-  }, [activeTabId]);
-
-  // サイクルSB-1b: activeTabId 変更時に Sandbox 状態を取得（Project 単位、キャッシュがなければ）
-  useEffect(() => {
-    if (!activeTabId) return;
-    if (sandboxStateMap[activeTabId] === undefined) {
-      fetch(apiUrl(`/projects/${activeTabId}/sandbox`), {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
-      }).then(r => r.json()).then(data => {
-        setSandboxStateMap(prev => ({ ...prev, [activeTabId]: { sandboxEnabled: data.sandboxEnabled, supported: data.supported, reason: data.reason } }));
-      }).catch(() => {});
-    }
-  }, [activeTabId]);
-
-  // 要約スイッチサイクル（2026-11-28）: activeTabId 変更時に要約状態を取得（Project 単位、キャッシュがなければ）
-  useEffect(() => {
-    if (!activeTabId) return;
-    if (replySummaryStateMap[activeTabId] === undefined) {
-      fetch(apiUrl(`/projects/${activeTabId}/reply-summary`), {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
-      }).then(r => r.json()).then(data => {
-        setReplySummaryStateMap(prev => ({ ...prev, [activeTabId]: { replySummaryEnabled: data.replySummaryEnabled, keyConfigured: data.keyConfigured } }));
-      }).catch(() => {});
-    }
-  }, [activeTabId]);
-
   /** Skip Permissions トグル（チャットヘッダーの ⚡ ボタン用） */
   const handleToggleSkipPermissions = async () => {
     if (!activeMachineId) return;
@@ -3691,65 +3649,6 @@ export function ChatPage() {
   };
 
   /** 端末インタフェースモードトグル（Project 単位） */
-  const handleToggleTerminalMode = async () => {
-    if (!activeTabId) return;
-    const projectId = activeTabId;
-    const newValue = !terminalModeMap[projectId];
-    setTerminalModeMap(prev => ({ ...prev, [projectId]: newValue }));
-    try {
-      await fetch(apiUrl(`/projects/${projectId}/terminal-mode`), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
-        body: JSON.stringify({ terminalMode: newValue }),
-      });
-    } catch {
-      // 失敗時はロールバック
-      setTerminalModeMap(prev => ({ ...prev, [projectId]: !newValue }));
-    }
-  };
-
-  /** サイクルSB-1b: Sandbox トグル（Project 単位）。押せない状態（decideSandboxToggle）なら送らない */
-  const handleToggleSandbox = async () => {
-    if (!activeTabId) return;
-    const projectId = activeTabId;
-    const current = sandboxStateMap[projectId];
-    if (!current || !decideSandboxToggle(current).clickable) return;
-    const newValue = !current.sandboxEnabled;
-    setSandboxStateMap(prev => ({ ...prev, [projectId]: { ...current, sandboxEnabled: newValue } }));
-    try {
-      const res = await fetch(apiUrl(`/projects/${projectId}/sandbox`), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
-        body: JSON.stringify({ sandboxEnabled: newValue }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    } catch {
-      // 失敗時（409 含む）はロールバック
-      setSandboxStateMap(prev => ({ ...prev, [projectId]: current }));
-    }
-  };
-
-  /** 要約スイッチサイクル（2026-11-28）: 要約トグル（Project 単位）。鍵未設定でも押せる（案内は title で出す） */
-  const handleToggleReplySummary = async () => {
-    if (!activeTabId) return;
-    const projectId = activeTabId;
-    const current = replySummaryStateMap[projectId];
-    if (!current) return;
-    const newValue = !current.replySummaryEnabled;
-    setReplySummaryStateMap(prev => ({ ...prev, [projectId]: { ...current, replySummaryEnabled: newValue } }));
-    try {
-      const res = await fetch(apiUrl(`/projects/${projectId}/reply-summary`), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
-        body: JSON.stringify({ replySummaryEnabled: newValue }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    } catch {
-      // 失敗時はロールバック
-      setReplySummaryStateMap(prev => ({ ...prev, [projectId]: current }));
-    }
-  };
-
   // メッセージ追加時に自動スクロール（上スクロール読み込み中・タブ切替時は抑制）
   const shouldAutoScrollRef = useRef(true);
   /** handleSend の二重送信防止フラグ */
@@ -4751,46 +4650,25 @@ export function ChatPage() {
                 </div>
               </label>
             )}
-            {/* 端末インタフェースモードトグルスイッチ（Project 単位） */}
-            {activeTabId && terminalModeMap[activeTabId] !== undefined && (
-              <label className="flex items-center gap-1 cursor-pointer ml-1" title={`Terminal Mode: ${terminalModeMap[activeTabId] ? 'ON' : 'OFF'} (PTY経由で claude --continue を起動)`}>
-                <span className={`text-xs ${terminalModeMap[activeTabId] ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.terminal')}</span>
-                <div className="relative" onClick={handleToggleTerminalMode}>
-                  <div className={`w-8 h-4 rounded-full transition-colors ${terminalModeMap[activeTabId] ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
-                  <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${terminalModeMap[activeTabId] ? 'translate-x-4' : ''}`}></div>
-                </div>
-              </label>
-            )}
-            {/* サイクルSB-1b: Sandbox トグルスイッチ（Project 単位）。非対応時は押せない表示 + title に理由 */}
-            {activeTabId && sandboxStateMap[activeTabId] !== undefined && (() => {
-              const sandboxState = sandboxStateMap[activeTabId];
-              const { clickable, titleKey } = decideSandboxToggle(sandboxState);
-              return (
-                <label className={`flex items-center gap-1 ml-1 ${clickable ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`} title={t(titleKey)}>
-                  <span className={`text-xs ${sandboxState.sandboxEnabled ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.sandbox')}</span>
-                  <div className="relative" onClick={clickable ? handleToggleSandbox : undefined}>
-                    <div className={`w-8 h-4 rounded-full transition-colors ${sandboxState.sandboxEnabled ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
-                    <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${sandboxState.sandboxEnabled ? 'translate-x-4' : ''}`}></div>
-                  </div>
-                </label>
-              );
-            })()}
-            {/* 要約スイッチサイクル（2026-11-28）: 要約トグルスイッチ（Project 単位）。常に押せる + title に状態/案内 */}
-            {activeTabId && replySummaryStateMap[activeTabId] !== undefined && (() => {
-              const replySummaryState = replySummaryStateMap[activeTabId];
-              const { titleKey } = decideReplySummaryToggle(replySummaryState);
-              return (
-                <label className="flex items-center gap-1 ml-1 cursor-pointer" title={t(titleKey)}>
-                  <span className={`text-xs ${replySummaryState.replySummaryEnabled ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.replySummary')}</span>
-                  <div className="relative" onClick={handleToggleReplySummary}>
-                    <div className={`w-8 h-4 rounded-full transition-colors ${replySummaryState.replySummaryEnabled ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
-                    <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${replySummaryState.replySummaryEnabled ? 'translate-x-4' : ''}`}></div>
-                  </div>
-                </label>
-              );
-            })()}
           </div>
           <div className="flex items-center gap-2">
+            {/*
+              プロジェクト設定サイクル（2026-12-05）: 端末/Sandbox/要約（Project 単位）は常時表示の
+              トグルをやめ、Agent Settings モーダル（/machines）の「プロジェクト設定」セクションへ
+              移設した。自動承認/Ask無効（Machine 単位、上の2トグル）は変更していない。
+            */}
+            {activeMachineId && (
+              <button
+                onClick={() => navigate(`/machines?settings=${activeMachineId}`)}
+                title={t('chat.openAgentSettings')}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1"
+              >
+                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.324.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.24-.438.613-.431.992a6.759 6.759 0 0 1 0 .255c-.007.378.138.75.43.99l1.005.828c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.992a6.932 6.932 0 0 1 0-.255c.007-.378-.138-.75-.43-.99l-1.004-.828a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.087.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" />
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
+                </svg>
+              </button>
+            )}
           </div>
         </div>
 

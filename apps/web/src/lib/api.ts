@@ -216,6 +216,23 @@ export interface MachineCreateResponse {
   createdAt: string;
 }
 
+/** プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダルの「プロジェクト設定」セクション用。 */
+export interface MachineProjectSettingsItem {
+  id: string;
+  name: string;
+  displayName?: string | null;
+  terminalMode: boolean;
+  sandboxEnabled: boolean;
+  replySummaryEnabled: boolean;
+}
+
+export interface MachineProjectSettings {
+  sandboxSupported: boolean;
+  sandboxReason: 'ok' | 'offline' | 'unsupported';
+  replySummaryKeyConfigured: boolean;
+  projects: MachineProjectSettingsItem[];
+}
+
 export const machines = {
   async list(): Promise<Machine[]> {
     return request('GET', '/machines');
@@ -278,6 +295,14 @@ export const machines = {
   async syncCapability(id: string): Promise<{ success: boolean; message: string }> {
     return request('POST', `/machines/${id}/capability-sync`, {});
   },
+
+  /**
+   * プロジェクト設定サイクル（2026-12-05）: このマシンに属する全プロジェクトの
+   * 端末/Sandbox/要約をまとめて取得する（読み取り専用。個別 GET をプロジェクト数分呼ぶのを避ける）。
+   */
+  async getProjectSettings(id: string): Promise<MachineProjectSettings> {
+    return request('GET', `/machines/${id}/project-settings`);
+  },
 };
 
 export const projects = {
@@ -316,6 +341,21 @@ export const projects = {
     if (opts?.limit) params.set('limit', String(opts.limit));
     const q = params.toString() ? `?${params.toString()}` : '';
     return request('GET', `/projects/${projectId}/approvals${q}`);
+  },
+
+  /** プロジェクト設定サイクル（2026-12-05）: 端末インタフェースモードを更新（Agent Settings モーダル用） */
+  async setTerminalMode(projectId: string, terminalMode: boolean): Promise<{ success: boolean; terminalMode: boolean }> {
+    return request('PUT', `/projects/${projectId}/terminal-mode`, { terminalMode });
+  },
+
+  /** プロジェクト設定サイクル（2026-12-05）: Sandbox 実行対象を更新（非対応なら 409） */
+  async setSandboxEnabled(projectId: string, sandboxEnabled: boolean): Promise<{ success: boolean; sandboxEnabled: boolean }> {
+    return request('PUT', `/projects/${projectId}/sandbox`, { sandboxEnabled });
+  },
+
+  /** プロジェクト設定サイクル（2026-12-05）: 要約スイッチを更新 */
+  async setReplySummaryEnabled(projectId: string, replySummaryEnabled: boolean): Promise<{ success: boolean; replySummaryEnabled: boolean }> {
+    return request('PUT', `/projects/${projectId}/reply-summary`, { replySummaryEnabled });
   },
 
   /** エージェントにプロジェクト概要を聞いて保存 */
@@ -613,6 +653,9 @@ export const conversations = {
 };
 
 // Usage（コスト集計）API
+/** 案件タグ組織設定サイクル（2026-12-05）: 案件タグの扱い（表示の有無・必須の有無）。 */
+export type UsageCaseMode = 'hidden' | 'optional' | 'required';
+
 export interface UsageMember {
   userId: string;
   userName: string;
@@ -643,12 +686,12 @@ export const usage = {
   async setGroup(userId: string, group: string | null): Promise<{ userId: string; group: string | null }> {
     return request('PUT', `/usage/groups/${encodeURIComponent(userId)}`, { group });
   },
-  /** スレッド未作成でも使える設定（必須か・候補） */
-  async getCaseSettings(): Promise<{ options: string[]; required: boolean }> {
+  /** スレッド未作成でも使える設定（必須か・候補）。mode は案件タグ組織設定サイクル（2026-12-05）で追加 */
+  async getCaseSettings(): Promise<{ options: string[]; required: boolean; mode: UsageCaseMode }> {
     return request('GET', '/usage/case-settings');
   },
-  /** チャット入力欄の上の案件欄用（required = DEVRELAY_USAGE_CASE_REQUIRED=1） */
-  async getCase(sessionId: string): Promise<{ sessionId: string; caseName: string | null; options: string[]; required: boolean; editable: boolean }> {
+  /** チャット入力欄の上の案件欄用（required = mode === 'required'） */
+  async getCase(sessionId: string): Promise<{ sessionId: string; caseName: string | null; options: string[]; required: boolean; mode: UsageCaseMode; editable: boolean }> {
     return request('GET', `/usage/sessions/${encodeURIComponent(sessionId)}/case`);
   },
   async setCase(sessionId: string, caseName: string | null): Promise<{ sessionId: string; caseName: string | null }> {
@@ -1502,6 +1545,16 @@ export const org = {
     aiModelDefaults: OrgAiModelDefaults,
   ): Promise<{ ok: boolean; aiModelDefaults: OrgAiModelDefaults; providerControlEnabled: boolean }> {
     return request('PUT', '/org/ai-defaults', { aiModelDefaults });
+  },
+
+  /** 案件タグ組織設定取得（メンバー全員が閲覧可、2026-12-05）。orgMode が null なら「サーバー既定に従う」 */
+  async getUsageCase(): Promise<{ orgMode: UsageCaseMode | null; mode: UsageCaseMode; role: OrgRole }> {
+    return request('GET', '/org/usage-case');
+  },
+
+  /** 案件タグ組織設定変更（admin のみ、2026-12-05）。mode に null を渡すと未設定（サーバー既定）に戻す */
+  async setUsageCase(mode: UsageCaseMode | null): Promise<{ ok: boolean; orgMode: UsageCaseMode | null; mode: UsageCaseMode }> {
+    return request('PUT', '/org/usage-case', { mode });
   },
 };
 

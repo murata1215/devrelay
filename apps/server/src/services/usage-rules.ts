@@ -51,7 +51,41 @@ export function usageThreadTitle(title: string | null, firstUserMessage: string 
 /**
  * Usage 案件必須サイクル: WebUI のチャットで「案件が空のスレッドでは AI プロンプトを送らせない」か
  * （`DEVRELAY_USAGE_CASE_REQUIRED`、既定 OFF。`'1'` のときだけ ON。他環境の挙動を変えないため既定は OFF）。
+ * 案件タグ組織設定サイクル（2026-12-05）以降は `decideUsageCaseMode()` の後方互換フォールバック段としてのみ使う
+ * （この関数自体は変更していない）。
  */
 export function isUsageCaseRequired(raw: string | undefined): boolean {
   return raw === '1';
+}
+
+/** 案件タグの扱い（表示の有無・必須の有無）を表す3値。 */
+export type UsageCaseMode = 'hidden' | 'optional' | 'required';
+
+const USAGE_CASE_MODES: readonly UsageCaseMode[] = ['hidden', 'optional', 'required'];
+
+/** 入力値が3値のいずれかに一致するか（型ガード）。 */
+function isValidUsageCaseMode(raw: string | null | undefined): raw is UsageCaseMode {
+  return typeof raw === 'string' && (USAGE_CASE_MODES as readonly string[]).includes(raw);
+}
+
+/**
+ * 案件タグ組織設定サイクル（2026-12-05）: 案件タグの扱いを決める優先順位（単一情報源）。
+ *
+ * 1. 組織設定 `Organization.usageCaseMode`（'hidden' / 'optional' / 'required'）があればそれ
+ * 2. 環境変数 `DEVRELAY_USAGE_CASE_MODE`（同じ3値。組織未所属・組織側未設定のときの既定）
+ * 3. 旧環境変数 `DEVRELAY_USAGE_CASE_REQUIRED=1` → 'required' として読み替え（後方互換。会社環境が
+ *    既にこちらを使っているため、組織設定を導入しても挙動を変えない）
+ * 4. どれにも当たらなければ 'optional'（＝本サイクル導入前と完全に同じ既定挙動）
+ *
+ * 不正な値（想定外の文字列）はその段を無視して次の段へ進む（fail-open。「使えなくなる」事故を避ける）。
+ */
+export function decideUsageCaseMode(input: {
+  orgMode: string | null | undefined;
+  envMode: string | undefined;
+  legacyRequired: string | undefined;
+}): UsageCaseMode {
+  if (isValidUsageCaseMode(input.orgMode)) return input.orgMode;
+  if (isValidUsageCaseMode(input.envMode)) return input.envMode;
+  if (isUsageCaseRequired(input.legacyRequired)) return 'required';
+  return 'optional';
 }

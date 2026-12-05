@@ -51,3 +51,4 @@
 0038	2026-11-26	-	0038_team_member_reviewer.sql	TeamMember.isReviewer 追加 + Team ごとにレビュー担当は1人	-
 0039	2026-11-26	-	0039_session_origin.sql	Session.origin 追加（interactive / mcp のスレッド作成元を保存）	-
 0040	2026-11-28	-	0040_project_reply_summary_enabled.sql	Project.replySummaryEnabled 追加（AI回答契約＝本文要約＋詳細リンクをプロジェクト単位でON/OFFするスイッチ。既定false）	-
+0041	2026-12-05	-	0041_organization_usage_case_mode.sql	Organization.usageCaseMode 追加（案件タグ（hidden/optional/required）を組織単位で選べるようにする。既定 null=未設定で環境変数へフォールバック）	-

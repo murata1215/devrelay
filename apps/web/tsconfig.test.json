@@ -52,6 +52,7 @@
     "src/lib/enter-send-rules.ts",
     "src/lib/sandbox-toggle-rules.ts",
     "src/lib/reply-summary-toggle-rules.ts",
+    "src/lib/project-settings-rules.ts",
     "src/lib/project-connect-rules.ts",
     "src/lib/send-target-rules.ts",
     "src/lib/session-info-rules.ts",

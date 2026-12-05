@@ -6,6 +6,38 @@
 
 ## 実装済み機能
 
+### 案件タグ組織設定サイクル (2026-12-05)
+
+- ユーザー指摘（チャット入力欄の上の「🏷 案件」欄を出すか出さないかを設定で分けたい、組織設定に
+  入れられるか）を受け、`Organization.usageCaseMode`（DB 0041、`String?`、null=未設定）を追加
+- 優先順位は 組織設定 → 新環境変数 `DEVRELAY_USAGE_CASE_MODE` → 旧環境変数
+  `DEVRELAY_USAGE_CASE_REQUIRED=1`（'required' 読み替え、後方互換） → 既定 'optional'。
+  判定は純関数 `decideUsageCaseMode()`（`services/usage-rules.ts`）に一本化
+- 設定画面の組織タブ（admin のみ）に「案件タグ」カードを追加（ラジオ4択: サーバー既定に従う／
+  使わない／任意／必須）。API は `GET/PUT /api/org/usage-case`（GET はメンバー全員、PUT は admin）
+- `CaseTagBar` が `mode === 'hidden'` のとき自分で `null` を返して消えるため、
+  `ChatPage.tsx`/`LitePage.tsx` は無改造（行数ピンのトリップワイヤも更新不要）
+- 組織未所属ユーザーには組織設定が届かず、環境変数側（新→旧→既定）がそのまま効く
+- 詳細 `doc/devlog/2026-12-05_usage_case_org_setting.md`
+
+### プロジェクト設定サイクル (2026-12-05)
+
+- ユーザー指摘（チャットヘッダーに常時並ぶ5トグル「自動承認/Ask無効/端末/Sandbox/要約」の
+  デザインが雑）を受け、プロジェクト単位の3つ（端末/Sandbox/要約）を Agent Settings モーダル
+  （`MachinesPage.tsx`）の新設「プロジェクト設定」セクションへ移設。マシン単位の2つ（自動承認/
+  Ask無効）は既存トグルのまま変更していない
+- 新規 `GET /api/machines/:id/project-settings`（読み取り専用の一括取得ルート。個別 GET を
+  プロジェクト数 × 3 回呼ぶのを避けるためだけの集約。判定ロジックは既存の `GET /projects/:id/sandbox`・
+  `GET /projects/:id/reply-summary` と同じ関数を再利用、新規ロジックなし。書き込みは既存 PUT 3本を
+  そのまま使う）
+- 新規 `apps/web/src/lib/project-settings-rules.ts`（純関数、既存 `decideSandboxToggle()`/
+  `decideReplySummaryToggle()` を再利用）
+- `ChatPage.tsx` から端末/Sandbox/要約の3トグル（state・取得 `useEffect`・ハンドラ）を削除し、
+  ヘッダー右側に ⚙ ボタン（`/machines?settings=<machineId>` への遷移、該当マシンの Agent Settings
+  モーダルを自動で開く）に差し替え
+- DB 変更なし（端末/Sandbox/要約は元々 `@default(false)`）
+- 詳細 `doc/devlog/2026-12-05_project_settings_in_agent_modal.md`
+
 ### ゴースト進捗ボックス根治サイクル (2026-12-03)
 
 - ユーザー報告（MCP `ask_project` 経由のスレッドで、回答は完了しているのに WebUI の

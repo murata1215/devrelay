@@ -20,6 +20,7 @@ import {
   isValidOrgAiDefaultValue,
   isOrgProviderControlEnabled,
 } from '../services/org-ai-defaults.js';
+import { decideUsageCaseMode, type UsageCaseMode } from '../services/usage-rules.js';
 
 /**
  * エンタープライズモード（組織）API。
@@ -435,6 +436,68 @@ export async function organizationRoutes(app: FastifyInstance) {
     });
 
     return { ok: true, aiModelDefaults: map, providerControlEnabled };
+  });
+
+  // ========================================
+  // GET /api/org/usage-case — 案件タグ組織設定の取得（メンバー全員が閲覧可、2026-12-05）
+  // 自分のチャット画面でどう見えるかに直結するため admin 限定にしない（ai-defaults と同じ理由）。
+  // ========================================
+  app.get('/api/org/usage-case', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id as string;
+    const membership = await getMembership(userId);
+    if (!membership) {
+      return reply.status(404).send({ error: '組織に所属していません' });
+    }
+
+    const mode = decideUsageCaseMode({
+      orgMode: membership.organization.usageCaseMode,
+      envMode: process.env.DEVRELAY_USAGE_CASE_MODE,
+      legacyRequired: process.env.DEVRELAY_USAGE_CASE_REQUIRED,
+    });
+    return {
+      // 組織で明示設定されているか（null なら「サーバー既定（環境変数）に従う」の意味）
+      orgMode: (membership.organization.usageCaseMode as UsageCaseMode | null) ?? null,
+      mode,
+      role: membership.role,
+    };
+  });
+
+  // ========================================
+  // PUT /api/org/usage-case — 案件タグ組織設定の変更（admin のみ、2026-12-05）
+  // body: { mode: 'hidden' | 'optional' | 'required' | null }（null/空文字で未設定に戻す＝環境変数に従う）
+  // ========================================
+  app.put('/api/org/usage-case', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id as string;
+    const membership = await requireOrgAdmin(userId, reply);
+    if (!membership) return;
+
+    const body = request.body as { mode?: unknown } | undefined;
+    const raw = body?.mode;
+    let next: UsageCaseMode | null;
+    if (raw === null || raw === undefined || raw === '') {
+      next = null;
+    } else if (raw === 'hidden' || raw === 'optional' || raw === 'required') {
+      next = raw;
+    } else {
+      return reply.status(400).send({ error: 'mode は hidden / optional / required / null のいずれかで指定してください' });
+    }
+
+    // 監査: 誰がどう変えたか（DB 変更の対象外の操作ログ。console.log のみ）
+    console.log(`🔧 案件タグ組織設定更新: org=${membership.organizationId} by user=${userId} mode=${next ?? '(未設定に戻す)'}`);
+
+    await prisma.organization.update({
+      where: { id: membership.organizationId },
+      data: { usageCaseMode: next },
+    });
+
+    const mode = decideUsageCaseMode({
+      orgMode: next,
+      envMode: process.env.DEVRELAY_USAGE_CASE_MODE,
+      legacyRequired: process.env.DEVRELAY_USAGE_CASE_REQUIRED,
+    });
+    return { ok: true, orgMode: next, mode };
   });
 
   // ========================================

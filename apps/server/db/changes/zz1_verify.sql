@@ -76,6 +76,7 @@ WITH expected(table_name, column_name) AS (
   ('Organization', 'updatedAt'),
   ('Organization', 'allowedIpRanges'),
   ('Organization', 'aiModelDefaults'),
+  ('Organization', 'usageCaseMode'),
   ('OrganizationMember', 'id'),
   ('OrganizationMember', 'organizationId'),
   ('OrganizationMember', 'userId'),
