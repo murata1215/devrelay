@@ -366,6 +366,9 @@ export function UsagePage() {
           <p className="text-xs text-[var(--text-muted)]">
             Devin のフルシート利用者は、定額に含まれる分も含めた使用量の金額です（Devin の請求画面のオンデマンドコストとは一致しません）
           </p>
+          <p className="text-xs text-[var(--text-muted)]">
+            Claude Code はサブスク契約のため、ここには含みません（Devin の従量課金分のみ）
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button

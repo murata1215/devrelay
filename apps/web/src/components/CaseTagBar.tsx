@@ -139,25 +139,41 @@ export function CaseTagBar({
   onSave: (next: string | null) => Promise<void>;
   /** 送信を止めたとき赤枠で強調する */
   highlight: boolean;
-  inputRef?: RefObject<HTMLInputElement | null>;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
   disabled?: boolean;
 }) {
   const [text, setText] = useState(state.caseName ?? '');
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
   const [saved, setSaved] = useState(false);
+  // 候補一覧（datalist の代わりに自前で描画。理由は下記 textarea 化のコメント参照）
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(-1);
+  const wrapRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setText(state.caseName ?? '');
     setErr('');
   }, [state.caseName, state.loaded]);
 
+  // 候補の外側をクリックしたら閉じる
+  useEffect(() => {
+    if (!suggestOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setSuggestOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [suggestOpen]);
+
   if (state.unavailable) return null;
 
   const commit = () => saveValue(text.replace(/[\s　]+/g, ' ').trim() || null);
 
-  /** 入力欄の確定・Backlog の課題選択・✕（案件から外す）で共通の保存処理 */
+  /** 入力欄の確定・候補選択・Backlog の課題選択・✕（案件から外す）で共通の保存処理 */
   async function saveValue(next: string | null) {
     setText(next ?? '');
+    setSuggestOpen(false);
+    setActiveIdx(-1);
     if (next === (state.caseName ?? null)) return;
     setSaving(true);
     setErr('');
@@ -172,54 +188,112 @@ export function CaseTagBar({
       setSaving(false);
     }
   }
-  const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
+
+  const filtered = state.options.filter((o) => !text.trim() || o.toLowerCase().includes(text.trim().toLowerCase())).slice(0, 8);
+
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'ArrowDown' && suggestOpen && filtered.length > 0) {
       e.preventDefault();
-      (e.target as HTMLInputElement).blur();
+      setActiveIdx((i) => (i + 1) % filtered.length);
+      return;
+    }
+    if (e.key === 'ArrowUp' && suggestOpen && filtered.length > 0) {
+      e.preventDefault();
+      setActiveIdx((i) => (i <= 0 ? filtered.length - 1 : i - 1));
+      return;
+    }
+    if (e.key === 'Enter') {
+      // IME（日本語入力）の変換確定 Enter では保存・候補選択をしない
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      if (suggestOpen && activeIdx >= 0 && activeIdx < filtered.length) {
+        void saveValue(filtered[activeIdx]);
+        return;
+      }
+      (e.target as HTMLTextAreaElement).blur();
     }
     if (e.key === 'Escape') {
+      if (suggestOpen) {
+        setSuggestOpen(false);
+        return;
+      }
       setText(state.caseName ?? '');
-      (e.target as HTMLInputElement).blur();
+      (e.target as HTMLTextAreaElement).blur();
     }
   };
 
   const empty = !state.caseName;
   const placeholder = !state.loaded ? '読み込み中…' : state.required ? '案件名を入力（必須）' : '案件名（任意・コスト集計用）';
-  const listId = 'chat-case-options';
 
   return (
-    <div className="flex flex-wrap items-center gap-2 mb-2 text-sm min-w-0">
+    <div className="flex flex-wrap items-center gap-1.5 md:gap-2 mb-1.5 md:mb-2 text-sm min-w-0">
       <span className="text-[var(--text-muted)] whitespace-nowrap" title="このスレッドの案件（Usage 画面のコスト集計に使います）">
         🏷 案件
       </span>
-      <datalist id={listId}>
-        {state.options.map((o) => (
-          <option key={o} value={o} />
-        ))}
-      </datalist>
-      <input
-        ref={inputRef}
-        value={text}
-        list={listId}
-        // ブラウザ（Edge/Chrome）がログイン ID 欄と誤認して保存済みパスワードを出さないように（2026-11-21）。
-        // datalist（自分の案件候補）は autoComplete="off" でも出る
-        type="text"
-        name="devrelay-usage-case"
-        autoComplete="off"
-        data-1p-ignore=""
-        data-lpignore="true"
-        data-bwignore=""
-        maxLength={40}
-        placeholder={placeholder}
-        disabled={disabled || saving || !state.loaded || !state.editable}
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-        onKeyDown={onKey}
-        title={state.editable ? 'Enter またはフォーカスを外すと保存（空欄で案件なしに戻す）' : '案件を変更できるのはスレッドの持ち主と管理者だけです'}
-        className={`w-56 px-2 py-1 rounded border bg-[var(--input-bg)] text-[var(--text-primary)] placeholder-[var(--text-faint)] focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 ${
-          highlight || (state.required && state.loaded && empty) ? 'border-red-500' : 'border-[var(--border-color)]'
-        }`}
-      />
+      <div ref={wrapRef} className="relative flex-1 min-w-0 max-w-56 md:flex-none md:w-56">
+        {/*
+          Chromium 系ブラウザ（Edge/Chrome）のパスワードマネージャーは <input> を見ると
+          autoComplete="off" 等の指定を無視してログイン ID 欄と誤認し保存済みパスワードを出す（2026-11-26 判明）。
+          <textarea> は自動入力の対象外になるため、1 行に固定して input の代わりに使う。
+          datalist が使えなくなるので、案件候補のドロップダウンは自前で描画する（下の filtered 一覧）。
+        */}
+        <textarea
+          ref={inputRef}
+          value={text}
+          rows={1}
+          wrap="off"
+          name="devrelay-usage-case-note"
+          autoComplete="off"
+          data-1p-ignore=""
+          data-lpignore="true"
+          data-bwignore=""
+          maxLength={40}
+          placeholder={placeholder}
+          disabled={disabled || saving || !state.loaded || !state.editable}
+          onChange={(e) => {
+            setText(e.target.value.replace(/[\r\n]+/g, ''));
+            setSuggestOpen(true);
+            setActiveIdx(-1);
+          }}
+          onFocus={() => setSuggestOpen(true)}
+          onBlur={commit}
+          onKeyDown={onKey}
+          title={state.editable ? 'Enter またはフォーカスを外すと保存（空欄で案件なしに戻す）' : '案件を変更できるのはスレッドの持ち主と管理者だけです'}
+          // スマホ（md 未満）は固定幅をやめて残り幅に合わせ、文字を 16px にする
+          // （iOS Safari は 16px 未満の入力欄にフォーカスすると画面を勝手に拡大するため）。PC は従来どおり w-56・text-sm
+          className={`block w-full resize-none overflow-hidden whitespace-nowrap text-base md:text-sm leading-5 px-2 py-0.5 md:py-1 pr-6 rounded border bg-[var(--input-bg)] text-[var(--text-primary)] placeholder-[var(--text-faint)] focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60 ${
+            highlight || (state.required && state.loaded && empty) ? 'border-red-500' : 'border-[var(--border-color)]'
+          }`}
+        />
+        {state.options.length > 0 && !disabled && !saving && state.loaded && state.editable && (
+          <button
+            type="button"
+            tabIndex={-1}
+            title="案件の候補を表示"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setSuggestOpen((v) => !v)}
+            className="absolute right-0 top-0 bottom-0 px-1.5 text-[var(--text-faint)] hover:text-[var(--text-muted)]"
+          >
+            ▼
+          </button>
+        )}
+        {suggestOpen && filtered.length > 0 && !disabled && (
+          <ul className="absolute z-20 left-0 right-0 mt-0.5 max-h-48 overflow-y-auto rounded border border-[var(--border-color)] bg-[var(--input-bg)] shadow-lg text-sm">
+            {filtered.map((o, i) => (
+              <li
+                key={o}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void saveValue(o);
+                }}
+                className={`px-2 py-1 cursor-pointer truncate ${i === activeIdx ? 'bg-blue-500 text-white' : 'hover:bg-[var(--bg-hover)]'}`}
+              >
+                {o}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
       {state.editable && state.loaded && (
         <BacklogPickButton
           disabled={disabled || saving}

@@ -55,3 +55,13 @@ export function usageThreadTitle(title: string | null, firstUserMessage: string 
 export function isUsageCaseRequired(raw: string | undefined): boolean {
   return raw === '1';
 }
+
+/**
+ * 利用料サブスク除外サイクル（2026-11-26）: 利用料集計（Usage 画面・サイネージ）から
+ * Claude のサブスク分（従量課金の印が無いターン）を除外するか
+ * （`DEVRELAY_USAGE_EXCLUDE_SUBSCRIPTION`、既定 ON。`'0'` のときだけ従来どおり
+ * 全ターン合算に戻すキルスイッチ）。判定自体は shared の `isBillableUsage()`。
+ */
+export function isUsageSubscriptionExcluded(raw: string | undefined): boolean {
+  return raw !== '0';
+}

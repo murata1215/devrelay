@@ -8,6 +8,7 @@ import {
   parseSignageInnerAxis,
   usageDisplayName,
   usageThreadTitle,
+  isUsageSubscriptionExcluded,
 } from '../dist/services/usage-rules.js';
 
 test('isUsageEnabled: 既定 ON、"0" のときだけ OFF', () => {
@@ -44,4 +45,11 @@ test('usageThreadTitle: タイトル優先、無ければ先頭発言 + 開始�
   assert.equal(usageThreadTitle(null, '  ログ画面の\n不具合を直して ', started), 'ログ画面の 不具合を直して (11/04)');
   assert.equal(usageThreadTitle('', null, started), '(無題) 11/04');
   assert.ok(usageThreadTitle(null, 'あ'.repeat(50), started).includes('…'));
+});
+
+test('isUsageSubscriptionExcluded: 既定 ON（サブスク除外）、"0" のときだけ従来どおり全合算', () => {
+  assert.equal(isUsageSubscriptionExcluded(undefined), true);
+  assert.equal(isUsageSubscriptionExcluded('1'), true);
+  assert.equal(isUsageSubscriptionExcluded(''), true);
+  assert.equal(isUsageSubscriptionExcluded('0'), false);
 });

@@ -9,8 +9,8 @@
 
 import { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
-import { resolveMessageCost, jstMonthRange, type UsageThreadRow } from '@devrelay/shared';
-import { usageDisplayName, usageThreadTitle, USAGE_ROWS_CACHE_MS } from './usage-rules.js';
+import { resolveMessageCost, isBillableUsage, jstMonthRange, type UsageThreadRow } from '@devrelay/shared';
+import { usageDisplayName, usageThreadTitle, USAGE_ROWS_CACHE_MS, isUsageSubscriptionExcluded } from './usage-rules.js';
 
 /** 閲覧者から見た集計対象（組織所属なら組織全員）。 */
 export interface UsageScope {
@@ -73,27 +73,59 @@ async function buildUsageRows(userIds: string[], monthKey: string): Promise<Usag
   const { start, end } = jstMonthRange(monthKey);
 
   // 1. 期間内の AI 応答（= ターン）を取得し、スレッドごとに金額を合計する
+  // 2026-11-26: `modelUsage[model].costUSD` はセッション累計のため、1 ターン分の実費は
+  // 「このターン − 同一セッション内で直前の AI ターン」の差分で求める（`resolveMessageCost()` 参照）。
+  // 差分計算のため日時昇順で取得する
   const messages = await prisma.message.findMany({
     where: {
       role: 'ai',
       createdAt: { gte: start, lt: end },
       session: { userId: { in: userIds } },
     },
+    orderBy: { createdAt: 'asc' },
     select: { sessionId: true, createdAt: true, usageData: true },
   });
   if (messages.length === 0) return [];
 
+  // 月をまたぐスレッドの先頭ターンでも正しく差分を取れるよう、月初より前の直近 AI ターンの
+  // usageData を「前月までの累計」としてセッションごとに 1 件だけ取得しておく
+  const monthSessionIds = [...new Set(messages.map((m) => m.sessionId))];
+  const baselineRows = monthSessionIds.length > 0
+    ? await prisma.$queryRaw<Array<{ sessionId: string; usageData: unknown }>>`
+        SELECT DISTINCT ON ("sessionId") "sessionId", "usageData"
+        FROM "Message"
+        WHERE "sessionId" IN (${Prisma.join(monthSessionIds)}) AND role = 'ai'
+          AND "createdAt" < ${start} AND "usageData" IS NOT NULL
+        ORDER BY "sessionId", "createdAt" DESC
+      `
+    : [];
+  const lastUsageBySession = new Map<string, any>();
+  for (const b of baselineRows) lastUsageBySession.set(b.sessionId, b.usageData);
+
+  // 2026-11-26: 既定でサブスク分（Claude の従量課金の印が無いターン）を利用料の合計から除外する
+  // （`isBillableUsage()`、Devin は常に含む）。キルスイッチ ON（`DEVRELAY_USAGE_EXCLUDE_SUBSCRIPTION=0`）
+  // のときは従来どおり全ターンを合算する。除外されたターンは「金額不明」にはカウントしない
+  // （サブスクで $0 と分かっているので unknown とは区別する）。差分計算の基準（lastUsageBySession）は
+  // 除外対象でも更新する（累計の連続性を保つため）。
+  const excludeSubscription = isUsageSubscriptionExcluded(process.env.DEVRELAY_USAGE_EXCLUDE_SUBSCRIPTION);
   const perSession = new Map<string, { costUsd: number; turns: number; unknownTurns: number; lastAt: Date }>();
   for (const m of messages) {
-    const cost = resolveMessageCost(m.usageData as any);
+    const cost = resolveMessageCost(m.usageData as any, lastUsageBySession.get(m.sessionId) ?? null);
+    const billable = !excludeSubscription || isBillableUsage(m.usageData as any);
+    if (m.usageData) lastUsageBySession.set(m.sessionId, m.usageData);
     let s = perSession.get(m.sessionId);
     if (!s) {
       s = { costUsd: 0, turns: 0, unknownTurns: 0, lastAt: m.createdAt };
       perSession.set(m.sessionId, s);
     }
     s.turns += 1;
-    if (cost.usd === null) s.unknownTurns += 1;
-    else s.costUsd += cost.usd;
+    if (!billable) {
+      // サブスク扱い: 金額不明ではなく $0 として確定
+    } else if (cost.usd === null) {
+      s.unknownTurns += 1;
+    } else {
+      s.costUsd += cost.usd;
+    }
     if (m.createdAt > s.lastAt) s.lastAt = m.createdAt;
   }
 
