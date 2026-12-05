@@ -4,8 +4,8 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure } from '@devrelay/shared';
-import type { AiTool, AiUsageData, Language, GeminiCapabilities, GeminiDegradeReason, GeminiSessionDegradeReason } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure, buildOpencodeArgs, buildOpencodePermissionEnv, parseOpencodeEventLine, summarizeOpencodeToolUse, OPENCODE_USAGE_ZERO, accumulateOpencodeUsage, buildOpencodeUsageData, classifyOpencodeFailure } from '@devrelay/shared';
+import type { AiTool, AiUsageData, Language, GeminiCapabilities, GeminiDegradeReason, GeminiSessionDegradeReason, OpencodeUsageTotals } from '@devrelay/shared';
 import type { AgentConfig } from './config.js';
 import { getBinDir } from './config.js';
 import { parseStreamJsonLine, formatContextUsage, isContextWarning, getContextWarningMessage, type ContextUsage } from './output-parser.js';
@@ -15,7 +15,7 @@ import { buildDevinCapabilityDetail, formatDevinFlagList, isDevinBannerLine, isD
 import { buildAtifDigest, resolveAtifTurnUsage, summarizeAtifEntry, endedWithoutAnswer, extractRejectionEvidence, sliceStepsFromOffset, type AtifStepSummary } from './devin-atif.js';
 import { isNoisyChangedPath, DEFAULT_FILE_WATCH_NOTICE_LIMIT } from './devin-file-watch.js';
 import { parseDevinSessionList, pickDevinSessionId, type DevinSessionEntry } from './devin-session-pick.js';
-import { saveClaudeSessionId, clearClaudeSessionId, saveContextUsage, loadDevinSessionId, saveDevinSessionId, clearDevinSessionId, loadDevinModel, saveDevinModel, clearDevinModel, loadDevinAtifStepOffset, loadDevinAtifUsageOffset, saveDevinAtifStepOffset, clearDevinAtifStepOffset, loadDevinPermissionMode, saveDevinPermissionMode, clearDevinPermissionMode, loadCodexSessionId, saveCodexSessionId, clearCodexSessionId, listDevinSessionOwners } from './session-store.js';
+import { saveClaudeSessionId, clearClaudeSessionId, saveContextUsage, loadDevinSessionId, saveDevinSessionId, clearDevinSessionId, loadDevinModel, saveDevinModel, clearDevinModel, loadDevinAtifStepOffset, loadDevinAtifUsageOffset, saveDevinAtifStepOffset, clearDevinAtifStepOffset, loadDevinPermissionMode, saveDevinPermissionMode, clearDevinPermissionMode, loadCodexSessionId, saveCodexSessionId, clearCodexSessionId, listDevinSessionOwners, loadOpencodeSessionId, saveOpencodeSessionId, clearOpencodeSessionId } from './session-store.js';
 import { getServerSkipPermissions, reportClaudeAuthExpiredFromRuntime, reportClaudeAuthOkFromRuntime } from './connection.js';
 import { resolveLoopGuardConfig, createLoopGuardState, observeLoopGuardEvent, checkWallClock } from './sdk-loop-guard.js';
 import { resolveSdkMaxTurns, mapResultSubtypeToStopReason } from './sdk-stop-reason.js';
@@ -34,7 +34,7 @@ import { getClaudeExecutableFallback, logClaudeExecutableStatus } from './sdk-ex
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { CanUseTool, PermissionResult, HookJSONOutput } from '@anthropic-ai/claude-agent-sdk';
 // raw-completion（ゲーム席用の素の completion API）: SDK オプション上書き・deny 判定の純関数群
-import { buildRawSdkOverrides, buildRawEnv, isRawToolDenied, buildRawDenyMessage, resolveRawUsedModel } from './raw-completion-mode.js';
+import { buildRawSdkOverrides, buildRawEnv, isRawToolDenied, buildRawDenyMessage, resolveRawUsedModel, type RawEffort } from './raw-completion-mode.js';
 import { isTurnStale } from './update-guard-rules.js';
 // サイクルS2a: クロス ask スコープ（isolated/resumable-scoped）の読める範囲・使えるツール制限。
 // SDK オプション上書き・deny 判定の純関数群（外部 import ゼロ）+ fs を要する実体パス判定。
@@ -74,6 +74,10 @@ const geminiDegradeWarned = new Set<GeminiDegradeReason>();
 let geminiVersionCache = 'unknown';
 // セッション関連（--session-id / --resume）の劣化警告をプロセス寿命中 1 回だけ出すためのラッチ
 const geminiSessionDegradeWarned = new Set<GeminiSessionDegradeReason>();
+
+// opencode CLI 統合サイクル（2026-12-02）: プランターンで bash/edit/webfetch/patch を env で
+// 明示 deny している旨の案内（#325「静かなフォールバック禁止」）をプロセス寿命中 1 回だけ出すためのラッチ。
+let opencodePlanWarned = false;
 
 // #344: `ok:false`（probe 失敗）の場合は全フラグ true と楽観的に仮定して cache する（理由は関数 JSDoc 参照）。
 // 楽観キャッシュは TTL 付き（devinCapabilitiesFailedAt と併用）で、devin が後から PATH に現れても
@@ -581,8 +585,16 @@ export function getActiveAiTurnCount(nowMs: number = Date.now()): number {
  * #377: 第5引数 stopReason は 'success' | 'max_turns' | 'error' | 'aborted'。Claude SDK 経路のみ実値が入り、
  * 他ツール（Devin/Codex）は常に undefined（サーバー側で 'success' に正規化される）。
  * optional のため既存の呼び出し箇所（第5引数を渡さない箇所）は無改修でコンパイルが通る。
+ *
+ * 2026-12-02 根治: 第6引数 contextUsage は isComplete=true の成功完了時にのみ渡す
+ * （Claude SDK 経路の `sendPromptToAiSdk` 内、result メッセージ処理と同一同期区間で確定済みの
+ * `result.contextUsage` をそのまま渡す）。connection.ts はこれを**同じ完了メッセージの本文**に
+ * 連結するために使う（#291-B のコンテキスト警告を、完了後の別メッセージとして追送しない設計に
+ * するための配線。追送すると、サーバー側の進捗トラッカー破棄後に届く「ゴースト出力」になり、
+ * 進捗トラッカーが誤って再武装されてしまう既存バグがあった）。optional のため他ツール・他経路は
+ * 無改修でコンパイルが通る。
  */
-type OutputCallback = (output: string, isComplete: boolean, usageData?: AiUsageData, extractedSessionId?: string, stopReason?: string) => void;
+type OutputCallback = (output: string, isComplete: boolean, usageData?: AiUsageData, extractedSessionId?: string, stopReason?: string, contextUsage?: ContextUsage) => void;
 
 export async function startAiSession(
   sessionId: string,
@@ -948,6 +960,11 @@ export interface SendPromptOptions {
   rawMode?: boolean;
   /** rawMode: true の場合に使う system prompt（完全置換。未指定時は空文字列扱い） */
   systemPrompt?: string;
+  /**
+   * 09-25: rawMode 専用の任意の思考量（`RawPromptPayload.effort` がそのまま渡る）。
+   * 未指定なら SDK `Options.effort` は一切設定しない（既定値・既存呼び出し元の挙動を変えない）。
+   */
+  rawEffort?: RawEffort;
 }
 
 /**
@@ -998,8 +1015,10 @@ async function sendPromptToAiSdk(
   let fullOutput = '';
   // 完了シグナルを二重送信しないためのフラグ（result ハンドラで送信済みならループ後の送信をスキップ）
   let completionSent = false;
-  // Phase 1.4: raw-completion 専用。テキストを生成した最後の assistant メッセージの model を記録する
-  // （`resolveRawUsedModel()` の最優先入力。rawMode 以外では記録するだけで参照されない）。
+  // Phase 1.4 → 使用モデル誤判定根治サイクル（2026-12-03）で plan/exec にも展開。
+  // テキストを生成した最後の assistant メッセージの model を記録する
+  // （`resolveRawUsedModel()` の最優先入力。サブエージェント（Task）のテキストで本体モデル名を
+  // 上書きしないよう、記録時に `parent_tool_use_id` が null のメッセージのみを対象にする）。
   let lastTextAssistantModel: string | undefined;
   // sdk-prompt-stream: exec モードの canUseTool コールバックにこのターンで一度でも到達したかの観測フラグ
   // （診断用ログにのみ使用。Write/Edit 等が呼ばれたのに一度もログが出ない場合、
@@ -1053,6 +1072,12 @@ async function sendPromptToAiSdk(
       DEVRELAY: '1',
       DEVRELAY_SESSION_ID: sessionId,
       DEVRELAY_PROJECT: projectPath,
+      // 使用モデル誤判定根治サイクル（2026-12-03）: セッションタイトル生成（Haiku 内部呼び出し）を
+      // 止める公式 env。raw-completion 専用だった `RAW_ENV_OVERRIDES`（raw-completion-mode.ts）の
+      // 同名キーを plan/exec にも展開した。2.1.278 実測でこの env により `modelUsage` から
+      // タイトル生成キーが消えることを確認済み（Phase 1.4、doc/changelog.md 2026-09-20 参照）。
+      // DevRelay のスレッド自動命名（`Session.autoTitle`）とは無関係のため表示機能は減らない。
+      CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
     },
     // Claude SDK モデル指定（ユーザー設定 `l` コマンド／Settings で変更可能、#251）
     model: options.model,
@@ -1100,7 +1125,7 @@ async function sendPromptToAiSdk(
   // 上記 disallowedTools（AskUserQuestion/ExitPlanMode 用、usePlanMode 系）を raw モードでは
   // 使わず、buildRawSdkOverrides() が組み立てる専用の disallowedTools で完全に上書きする。
   if (options.rawMode) {
-    Object.assign(sdkOptions, buildRawSdkOverrides(options.systemPrompt ?? ''));
+    Object.assign(sdkOptions, buildRawSdkOverrides(options.systemPrompt ?? '', options.rawEffort));
     // Phase 1.3: auto-memory（~/.claude/projects/<slug>/memory/MEMORY.md）の注入を env 層でも塞ぐ。
     // SDK 内蔵 cli.js のゲートは env を最優先で読むため、settings 層（buildRawSdkOverrides の
     // settings.autoMemoryEnabled:false）より確実。env 全体を置き換えず必ずマージする
@@ -1676,10 +1701,15 @@ async function sendPromptToAiSdk(
               return result;
             }
             fullOutput += block.text;
-            // Phase 1.4: raw-completion 専用。このテキストを生成した assistant メッセージの model を
-            // 記録する（`m.message.model` は `BetaMessage.model`。rawMode 以外では記録するだけで
-            // `resolveRawUsedModel()` から参照されないため既存経路への影響は無い）。
-            lastTextAssistantModel = typeof m.message?.model === 'string' ? m.message.model : lastTextAssistantModel;
+            // 使用モデル誤判定根治サイクル（2026-12-03）: このテキストを生成した assistant
+            // メッセージの model を記録する（`m.message.model` は `BetaMessage.model`）。
+            // `m.parent_tool_use_id` が非 null のメッセージはサブエージェント（Task）が生成した
+            // ものなので除外する（SDK はサブエージェントの assistant メッセージも同じストリームに
+            // `parent_tool_use_id` 付きで流すため、無条件に上書きすると本体モデル名が
+            // サブエージェントのモデル名に書き換わってしまう）。
+            if (!m.parent_tool_use_id) {
+              lastTextAssistantModel = typeof m.message?.model === 'string' ? m.message.model : lastTextAssistantModel;
+            }
             console.log(`[claude/sdk] +${block.text.length} chars`);
             onOutput(block.text, false);
             // #355: 「進捗あり」の証拠として P1（テキスト出力）を loop-guard に通知する
@@ -1729,39 +1759,48 @@ async function sendPromptToAiSdk(
       if (m.type === 'result') {
         console.log(`[claude/sdk] ✅ Complete (${m.duration_ms}ms)`);
 
-        // コンテキスト使用量を計算
+        // コンテキスト使用量を取得する。
+        // 2026-12-02 根治: 従来は m.usage.cache_read_input_tokens を contextWindow で割って
+        // 「現在のコンテキスト占有率」として扱っていたが、SDK のドキュメント上 `usage` は
+        // 「MAIN AGENT LOOP ONLY、per-turn」＝1ターン内で agentic loop が行った全 API 呼び出しの
+        // 合計であり、ウィンドウの現在占有量ではない。ツール呼び出しを繰り返すターンでは
+        // 100% を大きく超える値になり（実機で 1171% を観測）、壊れた指標を警告文に出してしまっていた。
+        // SDK が公式に提供する `Query.getContextUsage()`（`/context` コマンドと同じ算出ロジック）を
+        // 使い、正しいウィンドウ占有率を取得する。`detail:'summary'` は追加のトークン数計算 API を
+        // 呼ばず、直近の usage とローカル推定のみで即座に返る（コスト・レイテンシともに無視できる）。
         if (m.usage) {
-          let contextWindow = 200000;
-          if (m.modelUsage) {
-            const modelInfo = Object.values(m.modelUsage)[0] as any;
-            if (modelInfo?.contextWindow) {
-              contextWindow = modelInfo.contextWindow;
+          try {
+            const ctxUsage = await sdkQuery.getContextUsage({ detail: 'summary' });
+            result.contextUsage = {
+              used: ctxUsage.totalTokens,
+              total: ctxUsage.rawMaxTokens,
+              percentage: ctxUsage.percentage,
+            };
+            console.log(`[claude/sdk] ${formatContextUsage(result.contextUsage)}`);
+            // #348: persistProjectState===false（一時セッション）なら projectPath 上には書かない
+            if (options.persistProjectState !== false) {
+              saveContextUsage(projectPath, result.contextUsage, options.agentScopeId).catch(err => {
+                console.error(`Failed to save context usage:`, err);
+              });
             }
-          }
-          const cacheReadTokens = m.usage.cache_read_input_tokens || 0;
-          result.contextUsage = {
-            used: cacheReadTokens,
-            total: contextWindow,
-            percentage: Math.round((cacheReadTokens / contextWindow) * 100),
-          };
-          console.log(`[claude/sdk] ${formatContextUsage(result.contextUsage)}`);
-          // #348: persistProjectState===false（一時セッション）なら projectPath 上には書かない
-          if (options.persistProjectState !== false) {
-            saveContextUsage(projectPath, result.contextUsage, options.agentScopeId).catch(err => {
-              console.error(`Failed to save context usage:`, err);
-            });
+          } catch (err) {
+            // 壊れた指標を出すよりは出さない方が安全（#355 のループガード判定が
+            // contextUsage.percentage を使わない方針にしているのと同じ考え方）。
+            console.warn(`[claude/sdk] getContextUsage() failed, skipping context display:`, (err as Error)?.message);
           }
         }
 
         // 使用量データ（DB 保存用）
-        // Phase 1.4: rawMode では `modelUsage` の先頭キー（セッションタイトル生成等の内部呼び出しを
-        // 誤って拾いうる、raw-completion-mode.ts 冒頭 JSDoc 参照）ではなく `resolveRawUsedModel()`
-        // に判定を委譲する。非 rawMode（plan/exec 既存経路）は従来どおり先頭キーのまま変更しない。
+        // Phase 1.4（raw-completion 限定）→ 使用モデル誤判定根治サイクル（2026-12-03）で
+        // plan/exec にも展開。`modelUsage` の先頭キー（セッションタイトル生成・サブエージェント・
+        // compaction 等の内部呼び出しを誤って拾いうる、raw-completion-mode.ts 冒頭 JSDoc 参照）
+        // ではなく `resolveRawUsedModel()` に判定を委譲する（rawMode・非 rawMode とも同じ優先順位:
+        // ①テキストを生成した最後の assistant メッセージの model → ②requestedModel と一致する
+        // modelUsage キー → ③outputTokens 最大のキー）。
         result.usageData = {
           usage: m.usage,
           modelUsage: m.modelUsage,
           durationMs: m.duration_ms,
-          // 2026-11-25: 通常経路も先頭キー（SDK 内部の Haiku タイトル生成）ではなく応答モデルで判定する
           model: resolveRawUsedModel({ lastAssistantModel: lastTextAssistantModel, requestedModel: options.model, modelUsage: m.modelUsage }),
           rateLimits: result.rateLimits,
         };
@@ -1826,9 +1865,9 @@ async function sendPromptToAiSdk(
         // 本文を取得できない（Phase 1.1 で判明した空レスポンスバグの根治点）。
         if (options.rawMode) result.rawOutput = fullOutput;
         if (fullOutput.length === 0) {
-          onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, stopReason);
+          onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, stopReason, result.contextUsage);
         } else {
-          onOutput('', true, result.usageData, result.extractedSessionId, stopReason);
+          onOutput('', true, result.usageData, result.extractedSessionId, stopReason, result.contextUsage);
         }
         completionSent = true;
         console.log(`[claude/sdk] 📨 Completion sent from result handler (fullOutput=${fullOutput.length} chars, stopReason=${stopReason})`);
@@ -1865,9 +1904,9 @@ async function sendPromptToAiSdk(
       await finalizeAutoCompactRotation();
       if (options.rawMode) result.rawOutput = fullOutput;
       if (fullOutput.length === 0) {
-        onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, 'success');
+        onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, 'success', result.contextUsage);
       } else {
-        onOutput('', true, result.usageData, result.extractedSessionId, 'success');
+        onOutput('', true, result.usageData, result.extractedSessionId, 'success', result.contextUsage);
       }
       completionSent = true;
       return result;
@@ -2005,6 +2044,13 @@ async function sendPromptToAiImpl(
 
   const result: AiRunResult = {};
   let proc;
+  // opencode CLI 統合サイクル（2026-12-02）: resume したセッション ID を関数スコープで記録
+  // （close ハンドラから参照して resume 空振り検出に使う。devinResumedSessionId と同じ理由）
+  let opencodeResumedSessionId: string | null = null;
+  // opencode: NDJSON から確定したセッション ID（全イベント行の sessionID から取得。最初に見えた1件を採用）
+  let opencodeExtractedSessionId: string | null = null;
+  // opencode: 1ターンで複数回出うる step_finish の usage/cost を加算する累計（実機確認済み）
+  let opencodeUsageTotals: OpencodeUsageTotals = OPENCODE_USAGE_ZERO;
   // 料金可視化サイクル: Devin の durationMs 算出用にターン開始時刻を関数スコープで記録する。
   // 既存の `devinStartTime`（heartbeat 用）は `if (aiTool === 'devin') { ... }` ブロック内の
   // ローカル変数で close ハンドラから参照できないため、別名でここに置く（durationMs 専用）。
@@ -2089,6 +2135,12 @@ async function sendPromptToAiImpl(
   const codexProgressReported = new Map<string, number>(); // 同一進捗メッセージ10秒スロットル
   let codexTurnFailed = false;
   let codexTurnFailedMessage = '';
+
+  // opencode CLI 統合サイクル（2026-12-02）: opencode 用の状態（関数スコープ）
+  let opencodeHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  const opencodeProgressReported = new Map<string, number>(); // 同一進捗メッセージ10秒スロットル
+  let opencodeModelForUsage = 'opencode'; // usageData.model に入れる値（spawn 時に確定）
+  let opencodeErrorMessage = '';          // type:"error" イベントの message（close ハンドラで使用）
 
   // 2026-10-27 サイクル2（plan→exec resume）: Gemini CLI 用のセッション状態（close ハンドラから参照する）。
   // このターンで実際に `--session-id` / `--resume` に渡した ID を保持し、close ハンドラで
@@ -2487,6 +2539,58 @@ async function sendPromptToAiImpl(
 
     proc.stdin?.write(prompt);
     proc.stdin?.end();
+  } else if (aiTool === 'opencode') {
+    // opencode CLI 統合サイクル（2026-12-02）: `opencode run --format json`。プロンプトは stdin 経由
+    // （非 TTY なら全文読み込みを実機確認済み。argv には埋め込まない。gemini/codex と同じ理由）。
+    const opencodeModel = safeModelArg(options.model);
+    opencodeModelForUsage = opencodeModel || 'opencode';
+    // サイクルG（G-5b 相当）: isolated では所有者の opencode セッションを resume しない。
+    const opencodeSessionIdToResume = options.projectStateRead !== false
+      ? await loadOpencodeSessionId(projectPath, options.agentScopeId)
+      : null;
+    opencodeResumedSessionId = opencodeSessionIdToResume;
+    const args = buildOpencodeArgs({
+      usePlanMode: !!options.usePlanMode,
+      model: opencodeModel,
+      resumeSessionId: opencodeSessionIdToResume ?? undefined,
+    });
+
+    // プランターンの read-only 強制（実機確認済み: --agent plan は edit のみ deny し bash は allow のまま
+    // のため、env で bash/edit/webfetch/patch を明示 deny する。opencode-args.ts 参照）
+    const opencodePermissionEnv = buildOpencodePermissionEnv(!!options.usePlanMode);
+    if (options.usePlanMode && !opencodePlanWarned) {
+      opencodePlanWarned = true;
+      const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
+      onOutput(`${tChat(lang, 'opencode.planBashDenied')}\n`, false);
+    }
+
+    console.log(`🔧 Running: ${command} ${args.join(' ')} (prompt via stdin)`);
+
+    // #344 と同じ PATH 汚染ガード: dirname が '.' のときは PATH に前置しない
+    const opencodeDir = path.dirname(command);
+    const opencodeEnvPath = opencodeDir === '.'
+      ? process.env.PATH
+      : (process.env.PATH ? `${opencodeDir}:${process.env.PATH}` : opencodeDir);
+
+    proc = spawn(command, args, {
+      cwd: projectPath,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        ...proxyEnv,
+        PATH: opencodeEnvPath,
+        ...opencodePermissionEnv,
+        // 常駐機で opencode が自己更新（`opencode upgrade --2` 等）を勝手に始めないようにする
+        OPENCODE_DISABLE_AUTOUPDATE: '1',
+        DEVRELAY: '1',
+        DEVRELAY_SESSION_ID: sessionId,
+        DEVRELAY_PROJECT: projectPath,
+      },
+    });
+
+    proc.stdin?.write(prompt);
+    proc.stdin?.end();
   } else {
     // For other AI tools (aider), use shell (legacy behavior)
     const escapedPrompt = prompt.replace(/'/g, "'\\''");
@@ -2698,6 +2802,20 @@ async function sendPromptToAiImpl(
     }, 30_000);
   }
 
+  // opencode CLI 統合サイクル: 実機レイテンシ実測で単発ターンあたり約4.4〜5.1秒かかり、
+  // ツール呼び出しを挟むターンではさらに延びうるため codex と同じ 30 秒ハートビートを送る
+  if (aiTool === 'opencode') {
+    const opencodeStartTime = Date.now();
+    const lang: Language = options.language ?? DEFAULT_CHAT_LANGUAGE;
+    opencodeHeartbeatTimer = setInterval(() => {
+      const elapsedSec = Math.floor((Date.now() - opencodeStartTime) / 1000);
+      const elapsedLabel = elapsedSec < 60
+        ? tChat(lang, 'progress.elapsedSec', { n: elapsedSec })
+        : tChat(lang, 'progress.elapsedMin', { n: Math.floor(elapsedSec / 60) });
+      onOutput(`${tChat(lang, 'progress.opencodeRunning', { label: elapsedLabel })}\n`, false);
+    }, 30_000);
+  }
+
   let fullOutput = '';
   let lineBuffer = '';
   // stderr を収集してエラー検出に使用
@@ -2824,6 +2942,70 @@ async function sendPromptToAiImpl(
             }
             default:
               // thread.started 以外の管理イベント（turn.started 等）は無視
+              break;
+          }
+          continue;
+        }
+
+        // opencode CLI 統合サイクル（2026-12-02）: `opencode run --format json` の NDJSON（1行1イベント）を
+        // claude 形式の判定より前に専用処理する（codex と同じ構造）。パース本体は
+        // `opencode-args.ts` の `parseOpencodeEventLine()`（純粋関数）に委譲する。
+        if (aiTool === 'opencode') {
+          const parsedEvent = parseOpencodeEventLine(line);
+          // sessionID は全イベント行に載る（実機確認済み）。最初に見えた1件を採用する。
+          if ('sessionId' in parsedEvent && parsedEvent.sessionId && !opencodeExtractedSessionId) {
+            opencodeExtractedSessionId = parsedEvent.sessionId;
+            result.extractedSessionId = parsedEvent.sessionId;
+            console.log(`[opencode] 📋 Session ID: ${parsedEvent.sessionId}`);
+            if (options.persistProjectState !== false) {
+              saveOpencodeSessionId(projectPath, parsedEvent.sessionId, options.agentScopeId).catch((err) => {
+                console.error(`Failed to save opencode session ID:`, err);
+              });
+            }
+          }
+          switch (parsedEvent.kind) {
+            case 'nonJson': {
+              // 実機確認済み: --format json でもセッション未検出等は非 JSON の生テキストで来る
+              if (parsedEvent.text) {
+                fullOutput += parsedEvent.text + '\n';
+                onOutput(parsedEvent.text + '\n', false);
+              }
+              break;
+            }
+            case 'text': {
+              if (parsedEvent.text) {
+                fullOutput += parsedEvent.text;
+                onOutput(parsedEvent.text, false);
+              }
+              break;
+            }
+            case 'toolUse': {
+              // 実機確認済みの part キー名で要約（summarizeOpencodeToolUse()、10秒スロットル）
+              const summary = summarizeOpencodeToolUse(parsedEvent.part);
+              if (summary) {
+                const now = Date.now();
+                if (now - (opencodeProgressReported.get(summary) ?? 0) >= 10_000) {
+                  opencodeProgressReported.set(summary, now);
+                  onOutput(`⏳ ${summary}\n`, false);
+                }
+              }
+              break;
+            }
+            case 'stepFinish': {
+              // 実機確認済み: 1ターンで複数回出うるため加算する（上書きは過小評価になる）
+              opencodeUsageTotals = accumulateOpencodeUsage(opencodeUsageTotals, parsedEvent.tokens, parsedEvent.costUsd);
+              result.usageData = buildOpencodeUsageData(opencodeModelForUsage, opencodeUsageTotals);
+              break;
+            }
+            case 'error': {
+              opencodeErrorMessage = parsedEvent.message;
+              console.error(`[opencode] ❌ error: ${parsedEvent.message}`);
+              break;
+            }
+            case 'other':
+            case 'empty':
+            default:
+              // step_start 等の管理イベントは無視
               break;
           }
           continue;
@@ -3040,6 +3222,8 @@ async function sendPromptToAiImpl(
       if (devinExportPollTimer) { clearInterval(devinExportPollTimer); devinExportPollTimer = null; }
       // #308: Codex ハートビート停止
       if (codexHeartbeatTimer) { clearInterval(codexHeartbeatTimer); codexHeartbeatTimer = null; }
+      // opencode CLI 統合サイクル: ハートビート停止
+      if (opencodeHeartbeatTimer) { clearInterval(opencodeHeartbeatTimer); opencodeHeartbeatTimer = null; }
       // #281: ファイル変更ウォッチャ停止
       if (devinFsWatcher) { try { devinFsWatcher.close(); } catch {} devinFsWatcher = null; }
       // #281: ATIF は turn 終了時に一括書き出しされるため、削除する前に読んで実行ステップまとめを作る
@@ -3470,6 +3654,35 @@ async function sendPromptToAiImpl(
         return;
       }
 
+      // opencode CLI 統合サイクル: resume したセッションが見つからない場合（実機確認済み:
+      // --format json でも非 JSON の "Session not found" が stderr に出て exit 1）、
+      // セッション ID を破棄して新規セッションでリトライする（codex と同じ resumeFailed 汎用機構）
+      if (aiTool === 'opencode' && opencodeResumedSessionId) {
+        const opencodeFailureKind = classifyOpencodeFailure({ exitCode: code, stderr: stderrOutput });
+        if (opencodeFailureKind === 'sessionNotFound') {
+          console.log(`[opencode] ⚠️ Resumed session not found, clearing session ID and retrying fresh`);
+          result.resumeFailed = true;
+          const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
+          onOutput(`${tChat(lang, 'opencode.sessionNotFound')}\n`, false);
+          if (options.persistProjectState !== false) {
+            clearOpencodeSessionId(projectPath, options.agentScopeId).finally(() => resolve(result));
+          } else {
+            resolve(result);
+          }
+          return;
+        }
+      }
+
+      // opencode CLI 統合サイクル: type:"error" イベント（無効なモデル指定等）を受信した場合は
+      // 理由を明示して完了通知する（実機確認済み: error.data.message）
+      if (aiTool === 'opencode' && opencodeErrorMessage && !completionSent) {
+        completionSent = true;
+        const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
+        onOutput(`${tChat(lang, 'opencode.modelUnavailable', { model: opencodeModelForUsage, message: opencodeErrorMessage })}\n`, true, result.usageData, result.extractedSessionId);
+        resolve(result);
+        return;
+      }
+
       // #308: Codex: turn.failed イベントを受信した場合は理由を明示して完了通知
       if (aiTool === 'codex' && codexTurnFailed && !completionSent) {
         completionSent = true;
@@ -3656,6 +3869,8 @@ async function sendPromptToAiImpl(
       if (devinExportPollTimer) { clearInterval(devinExportPollTimer); devinExportPollTimer = null; }
       // #308: Codex ハートビート停止
       if (codexHeartbeatTimer) { clearInterval(codexHeartbeatTimer); codexHeartbeatTimer = null; }
+      // opencode CLI 統合サイクル: ハートビート停止
+      if (opencodeHeartbeatTimer) { clearInterval(opencodeHeartbeatTimer); opencodeHeartbeatTimer = null; }
       // #281: ファイル変更ウォッチャ停止
       if (devinFsWatcher) { try { devinFsWatcher.close(); } catch {} devinFsWatcher = null; }
       if (devinExportPath) { try { fs.unlinkSync(devinExportPath); } catch {} }
@@ -3754,6 +3969,8 @@ function getAiCommand(aiTool: AiTool, config: AgentConfig): string | undefined {
       return config.aiTools.aider?.command || 'aider';
     case 'devin':
       return config.aiTools.devin?.command || 'devin';
+    case 'opencode':
+      return config.aiTools.opencode?.command || 'opencode';
     default:
       return undefined;
   }

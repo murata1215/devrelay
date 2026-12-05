@@ -29,8 +29,9 @@ test('SESSION_KIND_QUESTION は "question"', () => {
   assert.equal(SESSION_KIND_QUESTION, 'question');
 });
 
-test('回帰ガード: ENFORCED_READONLY_AI_TOOLS は claude/codex のみ（devin/gemini を含めない）', () => {
-  assert.deepEqual([...ENFORCED_READONLY_AI_TOOLS].sort(), ['claude', 'codex']);
+test('回帰ガード: ENFORCED_READONLY_AI_TOOLS は claude/codex/opencode のみ（devin/gemini を含めない）', () => {
+  // opencode CLI 統合サイクル（2026-12-02）: OPENCODE_PERMISSION による構造的強制（実機確認済み）を追加
+  assert.deepEqual([...ENFORCED_READONLY_AI_TOOLS].sort(), ['claude', 'codex', 'opencode']);
   assert.ok(!ENFORCED_READONLY_AI_TOOLS.includes('devin'));
   assert.ok(!ENFORCED_READONLY_AI_TOOLS.includes('gemini'));
 });
@@ -43,6 +44,10 @@ test('decideAskReadOnlyEnforcement: claude + terminalMode=false → enforced', (
 
 test('decideAskReadOnlyEnforcement: codex + terminalMode=false → enforced', () => {
   assert.deepEqual(decideAskReadOnlyEnforcement({ aiTool: 'codex', terminalMode: false }), { readOnlyEnforced: true });
+});
+
+test('decideAskReadOnlyEnforcement: opencode + terminalMode=false → enforced（OPENCODE_PERMISSION による構造的強制）', () => {
+  assert.deepEqual(decideAskReadOnlyEnforcement({ aiTool: 'opencode', terminalMode: false }), { readOnlyEnforced: true });
 });
 
 test('decideAskReadOnlyEnforcement: claude + terminalMode=true → not enforced（PTY 経路のため）', () => {
@@ -81,6 +86,17 @@ test('decideEffectiveAskReadOnlyEnforcement: codex は capability の有無に�
   );
   assert.deepEqual(
     decideEffectiveAskReadOnlyEnforcement({ aiTool: 'codex', terminalMode: false, agentHasPlanGateCapability: true }),
+    { readOnlyEnforced: true },
+  );
+});
+
+test('decideEffectiveAskReadOnlyEnforcement: opencode は capability の有無に関わらず decideAskReadOnlyEnforcement の結果をそのまま使う（SDK フックと無関係のプロセス外機構）', () => {
+  assert.deepEqual(
+    decideEffectiveAskReadOnlyEnforcement({ aiTool: 'opencode', terminalMode: false, agentHasPlanGateCapability: false }),
+    { readOnlyEnforced: true },
+  );
+  assert.deepEqual(
+    decideEffectiveAskReadOnlyEnforcement({ aiTool: 'opencode', terminalMode: false, agentHasPlanGateCapability: true }),
     { readOnlyEnforced: true },
   );
 });

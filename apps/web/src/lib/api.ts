@@ -51,7 +51,12 @@ async function request<T>(
       window.location.href = withBase('/login');
       throw new Error('Session expired');
     }
-    throw new Error(error.error || `HTTP ${response.status}`);
+    // スレッド宛先バグ根治サイクル（2026-11-30）: HTTP ステータスを `.status` に乗せる（純加算。
+    // 既存の catch ブロックは `.message` しか読んでいないため無影響）。
+    // `project-connect-rules.ts` の `planAfterSwitchFailure()` が 404 とそれ以外を区別するのに使う。
+    const err = new Error(error.error || `HTTP ${response.status}`) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
 
   return response.json();
@@ -211,6 +216,23 @@ export interface MachineCreateResponse {
   createdAt: string;
 }
 
+/** プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダルの「プロジェクト設定」セクション用。 */
+export interface MachineProjectSettingsItem {
+  id: string;
+  name: string;
+  displayName?: string | null;
+  terminalMode: boolean;
+  sandboxEnabled: boolean;
+  replySummaryEnabled: boolean;
+}
+
+export interface MachineProjectSettings {
+  sandboxSupported: boolean;
+  sandboxReason: 'ok' | 'offline' | 'unsupported';
+  replySummaryKeyConfigured: boolean;
+  projects: MachineProjectSettingsItem[];
+}
+
 export const machines = {
   async list(): Promise<Machine[]> {
     return request('GET', '/machines');
@@ -273,6 +295,14 @@ export const machines = {
   async syncCapability(id: string): Promise<{ success: boolean; message: string }> {
     return request('POST', `/machines/${id}/capability-sync`, {});
   },
+
+  /**
+   * プロジェクト設定サイクル（2026-12-05）: このマシンに属する全プロジェクトの
+   * 端末/Sandbox/要約をまとめて取得する（読み取り専用。個別 GET をプロジェクト数分呼ぶのを避ける）。
+   */
+  async getProjectSettings(id: string): Promise<MachineProjectSettings> {
+    return request('GET', `/machines/${id}/project-settings`);
+  },
 };
 
 export const projects = {
@@ -311,6 +341,21 @@ export const projects = {
     if (opts?.limit) params.set('limit', String(opts.limit));
     const q = params.toString() ? `?${params.toString()}` : '';
     return request('GET', `/projects/${projectId}/approvals${q}`);
+  },
+
+  /** プロジェクト設定サイクル（2026-12-05）: 端末インタフェースモードを更新（Agent Settings モーダル用） */
+  async setTerminalMode(projectId: string, terminalMode: boolean): Promise<{ success: boolean; terminalMode: boolean }> {
+    return request('PUT', `/projects/${projectId}/terminal-mode`, { terminalMode });
+  },
+
+  /** プロジェクト設定サイクル（2026-12-05）: Sandbox 実行対象を更新（非対応なら 409） */
+  async setSandboxEnabled(projectId: string, sandboxEnabled: boolean): Promise<{ success: boolean; sandboxEnabled: boolean }> {
+    return request('PUT', `/projects/${projectId}/sandbox`, { sandboxEnabled });
+  },
+
+  /** プロジェクト設定サイクル（2026-12-05）: 要約スイッチを更新 */
+  async setReplySummaryEnabled(projectId: string, replySummaryEnabled: boolean): Promise<{ success: boolean; replySummaryEnabled: boolean }> {
+    return request('PUT', `/projects/${projectId}/reply-summary`, { replySummaryEnabled });
   },
 
   /** エージェントにプロジェクト概要を聞いて保存 */
@@ -608,6 +653,9 @@ export const conversations = {
 };
 
 // Usage（コスト集計）API
+/** 案件タグ組織設定サイクル（2026-12-05）: 案件タグの扱い（表示の有無・必須の有無）。 */
+export type UsageCaseMode = 'hidden' | 'optional' | 'required';
+
 export interface UsageMember {
   userId: string;
   userName: string;
@@ -638,12 +686,12 @@ export const usage = {
   async setGroup(userId: string, group: string | null): Promise<{ userId: string; group: string | null }> {
     return request('PUT', `/usage/groups/${encodeURIComponent(userId)}`, { group });
   },
-  /** スレッド未作成でも使える設定（必須か・候補） */
-  async getCaseSettings(): Promise<{ options: string[]; required: boolean }> {
+  /** スレッド未作成でも使える設定（必須か・候補）。mode は案件タグ組織設定サイクル（2026-12-05）で追加 */
+  async getCaseSettings(): Promise<{ options: string[]; required: boolean; mode: UsageCaseMode }> {
     return request('GET', '/usage/case-settings');
   },
-  /** チャット入力欄の上の案件欄用（required = DEVRELAY_USAGE_CASE_REQUIRED=1） */
-  async getCase(sessionId: string): Promise<{ sessionId: string; caseName: string | null; options: string[]; required: boolean; editable: boolean }> {
+  /** チャット入力欄の上の案件欄用（required = mode === 'required'） */
+  async getCase(sessionId: string): Promise<{ sessionId: string; caseName: string | null; options: string[]; required: boolean; mode: UsageCaseMode; editable: boolean }> {
     return request('GET', `/usage/sessions/${encodeURIComponent(sessionId)}/case`);
   },
   async setCase(sessionId: string, caseName: string | null): Promise<{ sessionId: string; caseName: string | null }> {
@@ -782,6 +830,9 @@ export interface SessionMessage {
   /** クロスタブ専用: resume が成立した世代番号（`crossask-<base>-g<N>` の N）。
    *  通常スレッドのメッセージ、または resume 未成立のクロスメッセージには付かない。 */
   generation?: number;
+  /** AI 回答契約サイクル（2026-11-23）: AI が「詳細」を分けて書いた場合の詳細ページ URL
+   *  （ログイン不要・新しいタブで開く。無ければ undefined/null＝詳細なし/機能OFF）。 */
+  shareUrl?: string | null;
 }
 
 export const sessions = {
@@ -835,6 +886,8 @@ export interface ThreadSummary {
   machineName: string;
   machineOnline: boolean;
   aiTool: string;
+  /** 作成元。旧サーバー応答では未定義のため UI は interactive として扱う。 */
+  origin?: 'interactive' | 'mcp';
   status: 'active' | 'ended';
   lastActiveAt: string;
   firstUserMessage: string | null;
@@ -872,6 +925,10 @@ export interface ThreadSummary {
   seenAt?: string | null;
   /** Usage 案件必須サイクル: スレッドの案件名（null = 案件なし。旧サーバーは undefined） */
   usageCase?: string | null;
+  /** スレッド状態バッジ: 'executed'（exec 実行済み）| 'planned'（プラン提示済み・exec 待ち）|
+   * 'answered'（質問に答えただけ）。AI 応答が1件も無ければ `null`（バッジなし）。
+   * 旧サーバー応答・キルスイッチ OFF 時にはキー自体が無い（`undefined`）。 */
+  turnState?: 'executed' | 'planned' | 'answered' | null;
 }
 
 /** POST /api/sessions/:id/switch のレスポンス */
@@ -895,10 +952,11 @@ export interface ThreadCreateResult {
 // スレッド管理 サイクル3: /api/threads（一覧・新規作成）
 export const threads = {
   /** スレッド一覧を取得（projectId 省略時はユーザーの全スレッド。Lite シェル v2 で使用） */
-  async list(projectId?: string, limit?: number): Promise<{ threads: ThreadSummary[] }> {
+  async list(projectId?: string, limit?: number, origin?: 'interactive' | 'mcp'): Promise<{ threads: ThreadSummary[] }> {
     const params = new URLSearchParams();
     if (projectId) params.set('projectId', projectId);
     if (limit) params.set('limit', String(limit));
+    if (origin) params.set('origin', origin);
     const q = params.toString() ? `?${params.toString()}` : '';
     return request('GET', `/threads${q}`);
   },
@@ -979,6 +1037,7 @@ export interface TeamMemberInfo {
   machineName: string;
   machineId: string;
   machineStatus: string;
+  isReviewer: boolean;
   // クロスユーザー Team（Phase 1: ask のみ）: DEVRELAY_CROSS_TEAM が OFF、または同一ユーザーの
   // 行では一切付与されない（既存レスポンスと構造的に同一）。
   crossUser?: boolean;
@@ -1083,6 +1142,11 @@ export const teams = {
   /** メンバー削除 */
   async removeMember(teamId: string, memberId: string): Promise<void> {
     await request('DELETE', `/teams/${teamId}/members/${memberId}`);
+  },
+
+  /** Team の一回レビュー担当を設定する（memberId=null で解除） */
+  async setReviewer(teamId: string, memberId: string | null): Promise<void> {
+    await request('PUT', `/teams/${teamId}/reviewer`, { memberId });
   },
 
   // --- クロスユーザー Team（Phase 1: ask のみ）。DEVRELAY_CROSS_TEAM が OFF の環境では
@@ -1464,14 +1528,33 @@ export const org = {
     return request('PUT', '/org/ip-ranges', { allowedIpRanges, force });
   },
 
-  /** 組織AIデフォルト取得（メンバー全員が閲覧可、#372）。自分がロック中かどうかも返る */
-  async getAiDefaults(): Promise<{ aiModelDefaults: OrgAiModelDefaults; canOverrideAiSettings: boolean; role: OrgRole }> {
+  /** 組織AIデフォルト取得（メンバー全員が閲覧可、#372）。自分がロック中かどうかも返る。
+   * 組織プロバイダー強制サイクル: `providerControlEnabled` が false のときはキルスイッチ OFF
+   * なので、プロバイダー側のロック表示（🔒 組織既定・disabled）を一切出してはいけない。 */
+  async getAiDefaults(): Promise<{
+    aiModelDefaults: OrgAiModelDefaults;
+    canOverrideAiSettings: boolean;
+    role: OrgRole;
+    providerControlEnabled: boolean;
+  }> {
     return request('GET', '/org/ai-defaults');
   },
 
-  /** 組織AIデフォルト設定（admin のみ、#372）。値を空文字にするとそのキーをクリアする */
-  async updateAiDefaults(aiModelDefaults: OrgAiModelDefaults): Promise<{ ok: boolean; aiModelDefaults: OrgAiModelDefaults }> {
+  /** 組織AIデフォルト設定（admin のみ、#372。プロバイダー7キーにも対応）。値を空文字にするとそのキーをクリアする */
+  async updateAiDefaults(
+    aiModelDefaults: OrgAiModelDefaults,
+  ): Promise<{ ok: boolean; aiModelDefaults: OrgAiModelDefaults; providerControlEnabled: boolean }> {
     return request('PUT', '/org/ai-defaults', { aiModelDefaults });
+  },
+
+  /** 案件タグ組織設定取得（メンバー全員が閲覧可、2026-12-05）。orgMode が null なら「サーバー既定に従う」 */
+  async getUsageCase(): Promise<{ orgMode: UsageCaseMode | null; mode: UsageCaseMode; role: OrgRole }> {
+    return request('GET', '/org/usage-case');
+  },
+
+  /** 案件タグ組織設定変更（admin のみ、2026-12-05）。mode に null を渡すと未設定（サーバー既定）に戻す */
+  async setUsageCase(mode: UsageCaseMode | null): Promise<{ ok: boolean; orgMode: UsageCaseMode | null; mode: UsageCaseMode }> {
+    return request('PUT', '/org/usage-case', { mode });
   },
 };
 

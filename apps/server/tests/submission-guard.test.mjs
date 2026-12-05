@@ -147,8 +147,19 @@ test('evaluateApproveGuard: planAiSessionMissing（plan 完了だが agent 未�
 
 // --- 2026-10-27 サイクル2（gemini plan→exec resume）: planAiSessionMissing の文言出し分け ---
 
-test('PLAN_RESUME_CAPABLE_AI_TOOLS: claude/codex/gemini を含む（gemini は本サイクルで対応済みに追加）', () => {
-  assert.deepEqual(PLAN_RESUME_CAPABLE_AI_TOOLS, ['claude', 'codex', 'gemini']);
+test('PLAN_RESUME_CAPABLE_AI_TOOLS: claude/codex/gemini/opencode を含む（opencode は CLI 統合サイクルで対応済みに追加）', () => {
+  assert.deepEqual(PLAN_RESUME_CAPABLE_AI_TOOLS, ['claude', 'codex', 'gemini', 'opencode']);
+});
+
+test('evaluateApproveGuard: planAiSessionMissing + aiTool: \'opencode\'（resume 対応ツール）は従来文言のまま', () => {
+  const result = evaluateApproveGuard({
+    session: { projectId: 'proj-1', userId: 'user-1', planAiSessionId: null, aiTool: 'opencode' },
+    requestedProjectId: 'proj-1',
+    requestedUserId: 'user-1',
+    hasPlanMessage: true,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'planAiSessionMissing');
 });
 
 test('evaluateApproveGuard: planAiSessionMissing + aiTool: \'gemini\'（resume 対応ツール）は従来文言のまま', () => {

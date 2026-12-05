@@ -28,9 +28,15 @@ Discord/Telegram/LINE から Claude Code/Gemini CLI/Devin CLI をリモート操
 
 ```bash
 pnpm build
-# 再起動はユーザーが実行:
-pm2 restart devrelay-server
+# 再起動はユーザーが実行（会話が終わるまで自動で待つ。Linux/Windows 共通コマンド）:
+pnpm --filter @devrelay/server restart:when-idle
+# 状況だけ見る: --status を付ける。待たずに今すぐ再起動: --force を付ける
 ```
+
+再起動耐性サイクル（2026-11-25）により、`pm2 restart devrelay-server` を直接打っても
+（会話中ガードは効かないが）予告配信・graceful shutdown・Agent 側の送信キューで応答消失は
+防げる。設定変更（`kill_timeout` 等）は不要（pm2/NSSM どちらの既定値でも収まるよう
+サーバー側の停止処理を予算化してある）。詳細 `doc/devlog/2026-11-25_restart_resilience.md`。
 
 > **Agent を pm2 に登録しないこと。** この機体の Agent は crontab `@reboot` による nohup 起動が正
 > （`~/.devrelay/agent/agents/linux/dist/index.js`）。pm2 に `devrelay-agent` を登録すると同一 machineId で
@@ -124,7 +130,8 @@ pm2 restart devrelay-server
 | DEVRELAY_THREAD_AUTO_TITLE | スレッドタイトル自動命名（2026-11-21、DB 変更 0033）を有効にするか（既定 `1`。`0` で生成停止・`GET /api/threads` が `autoTitle`/`handoverFromTitle` を返さない＝従来表示）。AI 応答 1・3・8 回目に `DEVRELAY_ANSWER_API_KEY`（同じ組織共通キー・`DEVRELAY_ANSWER_MODEL`）で短い題名を作り `Session.autoTitle` に保存する（ユーザー命名の `title` には書かない・`title` があるスレッドは生成しない）。鍵未設定なら AI 命名だけ行わず、`n`/`n 1` 等のコマンド発言を題名にしない・引継ぎスレッドに「↪ 元の題名」を出す改善は効く。詳細 `doc/devlog/2026-11-21_thread_auto_title.md` |
 | DEVRELAY_USAGE | Usage（コスト集計）画面 `/usage` とその API（`/api/usage*`）、ログイン不要のサイネージ `/signage/usage?token=…`（`GET /api/public/usage-signage`）を有効にするか（既定 `1`。`0` で全 API が 404 になるキルスイッチ）。金額は会話履歴のコスト列と同じ `resolveMessageCost()`、月は日本時間の暦月。閲覧は組織全員、グループ（人のタグ）は本人と管理者、案件（スレッドのタグ）はスレッドの持ち主と管理者が変更でき、サイネージ URL の発行・停止は管理者のみ。詳細 `doc/devlog/2026-11-19_usage_cost_aggregation.md` |
 | DEVRELAY_USAGE_EXCLUDE_SUBSCRIPTION | 利用料集計（Usage 画面・サイネージ。会話履歴のコスト列は対象外）から Claude のサブスク分（従量課金の印が無いターン）を除外するか（既定 `1`。`0` で従来どおり全ターン合算に戻すキルスイッチ）。判定は shared の `isBillableUsage()`（Devin のターンは常に含む。Claude は従量課金の印があるターンだけ含むが、現時点では Agent 側がその印を記録していないため常にサブスク扱いで除外される）。2026-11-26、ユーザー依頼「CLAUDEで会話した内容って金額に加算しないってできる？基本サブスクで別請求だからこの中にいれたくない」を受けて追加 |
-| DEVRELAY_USAGE_CASE_REQUIRED | WebUI（チャット・Lite）で案件（`Session.usageCase`）が空のスレッドには AI プロンプトを送らせないか（既定 `0`＝送れる。`1` のときだけ必須。コマンド（`e`/`x`/`h`/`n make`/`u`/数字選択 等、`isTraditionalCommand()`）と `//` 内部コマンドは止めない。Discord/Telegram/MCP は対象外）。入力欄の上の「🏷 案件」欄で設定する。詳細 `doc/devlog/2026-11-19_usage_case_in_chat.md` |
+| DEVRELAY_USAGE_CASE_REQUIRED | WebUI（チャット・Lite）で案件（`Session.usageCase`）が空のスレッドには AI プロンプトを送らせないか（既定 `0`＝送れる。`1` のときだけ必須。コマンド（`e`/`x`/`h`/`n make`/`u`/数字選択 等、`isTraditionalCommand()`）と `//` 内部コマンドは止めない。Discord/Telegram/MCP は対象外）。**案件タグ組織設定サイクル（2026-12-05）以降は優先順位の最下段（後方互換のフォールバック）**。入力欄の上の「🏷 案件」欄で設定する。詳細 `doc/devlog/2026-11-19_usage_case_in_chat.md` |
+| DEVRELAY_USAGE_CASE_MODE | 案件タグ組織設定サイクル（2026-12-05）: 案件タグの扱い（`'hidden'`/`'optional'`/`'required'`）。組織未所属・組織側が未設定（`Organization.usageCaseMode` が null）のときに使われる既定値。優先順位は 組織設定 → 本変数 → 旧 `DEVRELAY_USAGE_CASE_REQUIRED=1`（'required' 読み替え） → 既定 `'optional'`（`decideUsageCaseMode()`、`services/usage-rules.ts`）。管理者は設定画面の組織タブ（🏢）から組織単位で上書きできる（`GET/PUT /api/org/usage-case`）。`'hidden'` のときはチャット入力欄の上の「🏷 案件」欄自体を出さない。詳細 `doc/devlog/2026-12-05_usage_case_org_setting.md` |
 | DEVRELAY_PORTAL | ポータル P1（会社リポジトリのみ）: `/api/portal/*`（資料 PDF・ニュース・全体課題・自分の TODO）を有効にするか（既定 `1`。`0` で全 404＝ポータル画面は資料・ニュース・課題が空欄になるだけで表示は続く）。詳細 `doc/devlog/2026-11-21_portal_p1.md` |
 | DEVRELAY_PORTAL_DIR | ポータル P1: 資料・ニュース・全体課題の置き場所（会社サーバーは `D:\portal`）。配下の **PDF のみ** をログイン不要で一覧・配信する（直下フォルダ = 分類、直下ファイル = 方針。`news/`・先頭 `.`/`_` は除外）。`news/items.json` がニュース、`issues.json` が全体課題。未設定なら API は空を返す。ニュースは CLI `portal:news`（`C:\tools\portal-news.cmd` を毎日）がコミット歴を `news/commits/` に書き出し、`DEVRELAY_ANSWER_API_KEY` で要約して追記する |
 | DEVRELAY_BACKLOG | Backlog 連携（2026-11-21）を有効にするか（既定 `1`。`0` で `/api/backlog/*`・`/api/agent/backlog/*` が 404、AI への【Backlog課題】1 行も付けない）。設定は人ごとの「接続」（スペース URL・個人の API キー・使うプロジェクト・段階→状態の対応）を何件でも持てる（UserSettings `backlog_connections`、JSON 全体を暗号化。旧形式 `backlog_space`/`backlog_api_key`/`backlog_projects` は接続 1 件として読み替え、次の保存で移行）。課題キーのプロジェクトキーから接続を自動で決める。スキル `devrelay-backlog` はプランモードでも使える。詳細 `doc/devlog/2026-11-21_backlog.md` |
@@ -143,6 +150,29 @@ pm2 restart devrelay-server
 | DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS | 上記 resume の世代あたり上限往復数（既定 `40`、clamp 2〜500、`0` で無効）。超過時も TTL と同じ世代切り替えで対応（会話が伸び続けてトークン消費が無制限に増える歯止め。課金主体は所有者のまま変更なし） |
 | DEVRELAY_DB_CHANGE_WARN | サイクルM1（2026-11-12）: 起動時（`app.listen()` より前）に `apps/server/db/changes/` の未適用 DB 変更を検査し、起動ログに警告を出すか（既定 `1`。`0` で検査自体を無効化するキルスイッチ。fail-open＝台帳なし・権限不足・DB 接続不能のいずれでも起動は続行する）。詳細 `doc/db-changes.md` |
 | DEVRELAY_PLAN_GATE_CAPABILITY | サイクルS1（2026-11-12）: プランモードの既存バグ根治（下記 `'plan-gate-hook'` capability）に伴うサーバー側 fail-closed 判定のキルスイッチ。既定 `1`。`1` のとき、クロスユーザー ask（`cross-ask-runner.ts`・`document-api.ts`・`api.ts`/`cross-ask-target-state.ts`）と MCP `ask_project`/`get_answer` の `readOnlyEnforced` 判定が、宛先 Agent の `'plan-gate-hook'` capability 申告を見る（未申告なら ask を断る／`readOnlyEnforced:false` を返す）。`0` にすると、この capability チェックだけを無効化し常に申告済み扱いにする（`'cross-ask-isolation'` capability のチェックには影響しない）。PreToolUse フック自体（Agent 側の実装）にはキルスイッチを置かない方針のため、本変数は Agent の実際の挙動を変えない — サーバー側の判定だけを戻す緊急ロールバック用（真因・配布判断の詳細は `doc/plan-gate-hook-plan.md`） |
+| DEVRELAY_BRIEF_REPLY | AI 回答契約サイクル（2026-11-27）: AI に要約前の元文を残させ、サーバーが本文用要約を別に生成する契約をプロンプト先頭に前置するか。既定 `1`。`0` のとき前置をやめ、配信側も `Message.content` をそのまま出す。terminalMode・クロスユーザー ask・引継ぎターンには前置を付けない。要約スイッチサイクル（2026-11-28）: 本変数が `1` でも、プロジェクトの `Project.replySummaryEnabled` が false（既定）のときは前置を送らない（下記参照） |
+| DEVRELAY_RESPONSE_SHARE | AI 回答契約サイクル: 本文用要約の元になった回答全文を、ログイン不要の詳細ページ（`GET /api/public/response/:token`・WebUI `/s/:token`）に置くか。**既定 `0`（OFF）**。`1` のとき、要約に成功した通常ターンは本文に要約と詳細リンクを表示し、詳細ページには要約を再掲せず元文だけを表示する。公開されるのは応答本文のテキストのみ。要約・トークン発行に失敗した場合や一時セッションでは、情報を隠さず元文を本文に表示する。プロジェクトの要約スイッチが OFF のプロジェクトでは要約自体が発生しないため、詳細ページ（公開 URL）も発行されない |
+| DEVRELAY_SHARE_TTL_DAYS | 上記詳細ページの組織既定の保存期間（日、既定 `30`、clamp 1〜365）。devrelay.io はこの変数に `3` を設定する。本人の個人設定（設定画面「共有リンクの保存期間」、`UserSettings` の `response_share_ttl_days`）があればそちらが優先される。期限切れのリンクは 24 時間ごとの定期清掃で `shareToken`/`shareExpiresAt` を null に戻す（`Message.content` 本体は消さない） |
+| DEVRELAY_REPLY_SUMMARY | AI 回答契約サイクル（2026-11-27）: サーバー側で保存した元文を AI に要約させ、本文用要約を作る機能（`services/reply-summary.ts`）。既定 `1`。`0` で要約を呼ばず `Message.content` をそのまま出す。使う AI プロバイダー・キーは**本人（セッションの持ち主）の個人設定**（設定画面 AI Provider Settings の「返事の要約」、未設定時は「Build Summary」を流用）。一時セッション・鍵未設定・要約失敗では、情報を落とさず元文を本文に出す。要約結果は `Message.summary` に保存し、履歴の再取得では再要約しない。**要約スイッチサイクル（2026-11-28）**: 本変数は組織全体のキルスイッチのまま残し、実際に要約するかは `Project.replySummaryEnabled`（プロジェクト単位、既定 `false`）との AND で決まる（`decideReplySummaryGate()`）。チャット画面ヘッダーの「要約」トグル（`GET/PUT /api/projects/:id/reply-summary`）で各プロジェクトごとに ON/OFF する。OFF のプロジェクトでは要約 AI 呼び出し・詳細リンク発行・AI への契約文前置（`BRIEF_REPLY_PROMPT_LINE`）のいずれも発生しない。既存プロジェクトは全て既定 OFF から始まる（移行時の自動 ON 化はしない） |
+| DEVRELAY_REPLY_SUMMARY_MIN_CHARS | 上記要約を試みる元文長の下限（文字、既定 `100`、clamp 100〜20000）。これ未満の短い返事は元文をそのまま出す。 |
+| DEVRELAY_ORG_PROVIDER_DEFAULTS | 組織プロバイダー強制サイクル（2026-11-24）: AI プロバイダー設定（`build_summary`/`chat_ai`/`dev_report`/`terminal_ai`/`voice_assist`/`org_summary`/`reply_summary` の7つの `*_provider` 設定）を、既存の組織AIモデル強制（#372、`Organization.aiModelDefaults` + `OrganizationMember.canOverrideAiSettings`）と同じ仕組みで組織が強制できるようにするか。既定 `1`。`0` で従来どおり各自が自由に設定できるキルスイッチ（モデル8キーの強制には影響しない）。API キーは各自のまま（費用は各自）。判定ロジック（`decideEffectiveModel`）・上書き許可フラグは**モデルと共通の1本**＝モデルの上書きを許可されたメンバーはプロバイダーも上書きできる。管理者は設定画面 AI タブの「組織デフォルト」からプロバイダー7件を設定でき、未設定のメンバーにもロック中は組織既定が適用される（＝未設定だった人の機能が組織既定で ON になり各自のキーで課金が始まる点に注意。使いたくない人は個人設定で明示的に「なし」を選べば上書きできる）。組織既定が効いていて個人の API キーが無く機能が止まった場合はサーバーログに警告が1行出る（鍵の材料は出さない）。`l` コマンドの出力にも組織既定のプロバイダー一覧が出る（Discord/Telegram には画面が無いため）。embedding・ナレッジ検索・`DEVRELAY_ANSWER_API_KEY` 系（ナレッジ回答・スレッド自動命名・ポータル要約）は対象外（別のキー解決経路のため） |
+| DEVRELAY_THREAD_STATE_BADGE | スレッド状態バッジサイクル（2026-11-24）: スレッド一覧（WebUI 左ペイン・`/lite`・右レール「会話履歴」）に「実行済/プラン/回答済」の3色バッジを出すか。既定 `1`。`0` で `GET /api/threads` が `turnState` を一切出さず（キー省略、旧レスポンスと構造的に同一）、`sendPromptToAgent()` もプラン提示マーカー（`<!-- devrelay:plan -->`）の指示文を前置しない。AI の文章は判定に使わない: 「実行済」は exec ターン完了をサーバー自身が検知した事実（`Session.execCompletedAt`）、「プラン」は AI が機械可読な印を書いたという事実（`Session.planReadyAt`）のみを見る（`services/thread-state-rules.ts`）。印は DB 保存・ライブ配信の両方で表示前に取り除かれる。優先順位は executed > planned > answered（到達した最上位で後退しない）。導入前の既存スレッドは「実行済」のみ既存 `BuildLog` から一度だけ復元済み（0037 マイグレーション）、「プラン」は文章からの推測が危険なため backfill しない（新しいプランから正しく記録される） |
+| DEVRELAY_RESTART_GATE | 再起動耐性サイクル（2026-11-25）: `POST /api/services/restart/server` に会話中ガードを付けるか。既定 `1`。`1` のとき実行中の会話（`getGlobalBusyState()`、`/api/machines/:id/restart` と同じ判定ロジック）があれば 409 で断る（body/query の `force:true` で越えられる）。`0` で従来どおり即時再起動。pm2/NSSM の設定変更は不要（予告配信は `services/restart-notice.ts` が担い、停止処理自体の予算に収める方針のため） |
+| DEVRELAY_RESTART_NOTICE | 再起動耐性サイクル: サーバー再起動の予告（`web:server:restarting`/`server:restarting`）を全 WebUI・全 Agent へ配信するか。既定 `1`。`0` で配信しない（従来どおり無予告で切断される。クライアント側の無期限リトライによる自力復帰は変わらず効く） |
+| DEVRELAY_RESTART_NOTICE_WAIT_MS | `POST /api/services/restart/server` が予告を配信してから実際に再起動コマンドを叩くまでの待ち（既定 `800`、clamp 0〜5000）。WS フレームが OS のネットワークスタックに渡るまでの猶予 |
+| DEVRELAY_SHUTDOWN_GRACE_MS | 再起動耐性サイクル: `shutdown()`（SIGINT/SIGTERM/SIGBREAK）全体の予算（既定 `1200`ms、clamp 300〜30000）。pm2 の `kill_timeout`（既定1600ms）・NSSM の停止猶予（既定1500ms）のどちらにも収まる値を既定にしている（設定を伸ばすのではなく処理側を既定値に収める方針）。予算を超えたステップは打ち切って次に進む |
+| DEVRELAY_SHUTDOWN_MARKER | 再起動耐性サイクル: 停止処理の自己診断（`apps/server/.runtime/shutdown.json`）を有効にするか。既定 `1`。停止開始時にマーカーを書き、正常完走したら消す。次回起動時にマーカーが残っていれば「前回の停止は途中で強制終了された」警告を起動ログに出す（fail-open）。`0` で診断自体を無効化 |
+| DEVRELAY_TURN_RECOVERY | 再起動耐性サイクル: 起動の先頭で「再起動前から実行中だったセッション」を DB から見つけ、①破壊的な起動時メンテナンス（`teamexec_`/`crossquery_`/`raw_` の無条件 ended 化・24h stale 掃除）から除外し、②実行中ターン台帳・進捗トラッカーを復元するか。既定 `1`。`0` で従来どおりの無条件掃除・出力ロストに戻るキルスイッチ（`services/turn-recovery.ts`） |
+| DEVRELAY_PROGRESS_REARM | 再起動耐性サイクル: tracker が無いセッションに出力を受けたとき（サーバー再起動後の late output 等）に進捗トラッカーを作り直すか（`ensureTrackerForLateOutput()`、`session-manager.ts`）。既定 `1`。`0` で従来どおり出力を捨てて「⚠️ No tracker found」のログのみに戻す |
+| DEVRELAY_INFLIGHT_STATE_FILE | 再起動耐性サイクル: 実行中の会話件数を `apps/server/.runtime/inflight.json` に5秒間隔で書き出すか（既定 `1`）。`pnpm --filter @devrelay/server restart:when-idle` CLI がこれを読んで「会話が終わるまで待ってから再起動」を判断する（認証無しのローカルファイル読み取りのみ。新しい HTTP エンドポイントは増やさない）。`0` で書き出しを止める（CLI は「状況不明」として扱い、待たずに再起動コマンドを実行する）。ファイルは所有者のみ読み書き（0o600） |
+| DEVRELAY_RESTART_IDLE_COOLDOWN_MS | 再起動耐性サイクル 追補（2026-11-28）: 会話中ガードの3段目（実行中ターン・進捗トラッカーのどちらにも該当しないが、直近に AI 応答があっただけの冷却期間）の長さ（既定 `10000`＝10秒、clamp 0〜600000）。`0` でこの段の判定自体を行わない。`u`（Agent 自己更新）側の10分判定（`getMachineBusyState()`）とは完全に独立しており無改造（あちらは応答直後に Agent プロセスを触らないための妥当な長さのため）。チャットで再起動を頼むと、その応答自体が再起動を長時間止め続ける使用感の悪さを解消するために分離した |
+| DEVRELAY_INFLIGHT_DETAIL | 再起動耐性サイクル 追補（2026-11-28）: `inflight.json`・`restart-when-idle` CLI の待機表示・`--status` に、busy の根拠となっているマシン名・プロジェクト名・スレッド見出し（`sessions` キー）を含めるか。`off`（件数のみ、旧挙動）/ `id`（マシン名・プロジェクト名・経過時間のみ、会話の内容は出さない）/ `label`（既定。上記に加えスレッド見出し最大60字）。実機で「誰も会話していないはずなのに busy と出る」という誤解（正体は別マシンの会話だった）を受けて追加 |
+| DEVRELAY_WEB_COMMAND_TARGET | スレッド宛先バグ根治サイクル（2026-11-30）: WebUI のチャット画面で、左のスレッド一覧のハイライトと窓の中身・実際に AI が応答するスレッドが食い違う既存バグ（左記いずれもユーザーが見ているスレッドと違う所へ送られる）への対策。`web:command` の payload に `sessionId`（クライアントが見ているスレッド）が同送されたとき、それを検証してから実行するか（既定 `1`）。`0` で検証自体を行わず、常に従来どおり `ChannelSession.currentSessionId` のみで宛先を決める（挙動は本サイクル導入前と完全に同一）。検証NG（スレッドが存在しない・他人のもの・一時セッション・プロジェクト不一致）のときは誤配送せず `web:error` で送信を拒否する（fail-closed）。`//connect <projectId>` に `sessionId` が同送された場合の無言フォールバック防止（`decideConnectExplicit`）にも同じスイッチが効く。ended スレッドは拒否せず復活させる（一覧から選んだ＝使う意思表示とみなす）。詳細 `doc/devlog/2026-11-30_thread_target.md` |
+| DEVRELAY_SESSION_INFO_SELF_ONLY | スレッド宛先バグ根治サイクル（2026-11-30）: `web:session_info`（スレッド切替時の通知）を送信元ブラウザタブ自身にのみ再送するか（既定 `1`）。`0` で従来どおり同一セッションの全 web 参加者（他ブラウザタブ含む）へファンアウトする（他タブを頼んでもいないのに動かしてしまう経路の縮小、cycle6 事象2 対策の本来の対象=送信元タブへの再送は維持） |
+| DEVRELAY_REARM_REQUIRE_INFLIGHT | ゴースト進捗トラッカー根治（2026-12-02）: `ensureTrackerForLateOutput()`（再起動耐性サイクル）が tracker を再武装する前に、実行中ターン台帳（`inFlightTurns`）へこのセッションのエントリがあるかを確認するか（既定 `1`）。`0` で従来どおり台帳を見ずに常に再武装する（＝完了後に届いた遅延出力でゴースト tracker が再発するキルスイッチ）。`DEVRELAY_UPDATE_BUSY_GUARD=0`（台帳自体が populate されない設定）のときは本変数の値に関わらず常に再武装を許可する（誤連動防止、再起動復元の巻き添え事故を避けるため）。根治の背景・Agent 側対応（#291-B コンテキスト警告を完了メッセージ本文へ連結する変更・コンテキスト使用率の算出を `Query.getContextUsage()` に切り替え）は `doc/devlog/2026-12-02_phantom_progress_and_context_metric.md` 参照 |
+
+WebUI 側キルスイッチ（再ビルド不要、ブラウザの開発者コンソールで切り替え）:
+- `localStorage.setItem('devrelay-thread-target', '0')` → 上記サーバー側キルスイッチと対になる WebUI 側の機構（宛先 sessionId の同送・`//connect` の REST switch 統合・窓とハイライトの再同期・送信時 fail-closed 判定）を無効化し、本サイクル導入前と完全に同一の挙動に戻す。`localStorage.removeItem('devrelay-thread-target')`（既定）で再度有効化
 
 ## DB テーブル（概要）
 
@@ -150,9 +180,9 @@ pm2 restart devrelay-server
 |---------|------|
 | User | ユーザー |
 | Machine | Agent マシン（deletedAt でソフトデリート、autoUpdate で自動更新、localCommit 等でバージョン表示） |
-| Project | プロジェクト（displayName でリネーム可能、terminalMode で PTY 経由 claude 起動） |
-| Session | 作業セッション（= MCP submission。`autoTitle` は AI が付けたスレッド表示名（0033、ユーザー命名の `title` が優先）。`kind`='question' で ask_project の質問ターン、`cancelledAt` で cancel_submission の取消 claim。`handover*` 列でスレッド引継ぎ `n` の引継ぎ元・引継ぎ書を保持） |
-| Message | 会話メッセージ |
+| Project | プロジェクト（displayName でリネーム可能、terminalMode で PTY 経由 claude 起動、sandboxEnabled で Sandbox 実行対象、replySummaryEnabled で AI 回答契約＝本文要約＋詳細リンクをこのプロジェクトで使うか。後者2つは既定 false） |
+| Session | 作業セッション（= MCP submission。`autoTitle` は AI が付けたスレッド表示名（0033、ユーザー命名の `title` が優先）。`kind`='question' で ask_project の質問ターン、`cancelledAt` で cancel_submission の取消 claim。`handover*` 列でスレッド引継ぎ `n` の引継ぎ元・引継ぎ書を保持。`execCompletedAt`/`planReadyAt`（0037）はスレッド状態バッジ用。サーバーが検知した事実のみを記録） |
+| Message | 会話メッセージ（`shareToken`/`shareExpiresAt` は AI 回答契約サイクルの公開共有リンク、既定 OFF。`summary` は保存された元文の AI 要約キャッシュ） |
 | BuildLog | ビルド履歴 |
 | MessageFile | メッセージ添付ファイル（bytea BLOB + pgvector embedding） |
 | UserSettings | ユーザー設定（API キー等） |
@@ -179,3 +209,4 @@ pm2 restart devrelay-server
 - 設計・アーキテクチャ: `rules/project.md`
 - マイグレーションガイド: `doc/devrelay-claudemd-migration.md`
 - 会社 private リポジトリ clone 対応: `doc/company-repo-sync.md`
+- **会社リポジトリ（TISA）への取り込み注意**: `doc/merge-notes.md`（本家から pull するたびに読む。取り込み単位ごとの挙動変化・DB 適用・Agent `u` 必要性・キルスイッチの戻し方をまとめている）

@@ -44,3 +44,11 @@
 0031	2026-11-11	582c42f	0031_cross_ask_reset.sql	CREATE TABLE CrossAskReset + unique索引	doc/devlog/2026-11-11_201901.md
 0032	2026-11-12	-	0032_db_change_ledger.sql	DB 変更台帳 "DbChange" を新設（model DbChange 追加）	-
 0033	2026-11-21	-	0033_session_auto_title.sql	Session.autoTitle/autoTitleAt/autoTitleTurns 追加（スレッドタイトル自動命名）	doc/devlog/2026-11-21_thread_auto_title.md
+0034	2026-11-23	-	0034_message_share_token.sql	Message.shareToken(unique)/shareExpiresAt 追加（応答の書式サイクル: 公開共有リンク）	-
+0035	2026-11-23	-	0035_message_summary.sql	Message.summary 追加（AI回答契約サイクル第3版: 境界行が無い場合のAI要約キャッシュ）	-
+0036	2026-11-23	-	0036_project_sandbox_enabled.sql	Project.sandboxEnabled 追加（Sandbox 実行対象かどうかのプロジェクト単位設定。既定 false）	-
+0037	2026-11-24	-	0037_session_turn_state.sql	Session.execCompletedAt/planReadyAt 追加（スレッド状態バッジ: 実行済み/プラン提示の事実記録、execCompletedAtのみBuildLogからbackfill）	-
+0038	2026-11-26	-	0038_team_member_reviewer.sql	TeamMember.isReviewer 追加 + Team ごとにレビュー担当は1人	-
+0039	2026-11-26	-	0039_session_origin.sql	Session.origin 追加（interactive / mcp のスレッド作成元を保存）	-
+0040	2026-11-28	-	0040_project_reply_summary_enabled.sql	Project.replySummaryEnabled 追加（AI回答契約＝本文要約＋詳細リンクをプロジェクト単位でON/OFFするスイッチ。既定false）	-
+0041	2026-12-05	-	0041_organization_usage_case_mode.sql	Organization.usageCaseMode 追加（案件タグ（hidden/optional/required）を組織単位で選べるようにする。既定 null=未設定で環境変数へフォールバック）	-

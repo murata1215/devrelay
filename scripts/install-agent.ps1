@@ -816,7 +816,7 @@ $ClaudeCmd = Get-Command claude -ErrorAction SilentlyContinue
 if (-not $ClaudeCmd) {
     # Claude Code が無くても他の AI CLI があれば続行する
     $OtherAiTools = @()
-    foreach ($tool in @('gemini', 'codex', 'aider', 'devin')) {
+    foreach ($tool in @('gemini', 'codex', 'aider', 'devin', 'opencode')) {
         if (Get-Command $tool -ErrorAction SilentlyContinue) {
             $OtherAiTools += $tool
         }
@@ -825,7 +825,7 @@ if (-not $ClaudeCmd) {
         Write-Host "  ! Claude Code 未検出（検出された AI ツール: $($OtherAiTools -join ', ')）" -ForegroundColor Yellow
         Write-Host "    Claude Code が必要な場合は後から: irm https://claude.ai/install.ps1 | iex" -ForegroundColor Yellow
     } else {
-        Write-Host "  ! AI CLI が見つかりません（claude / gemini / codex / aider / devin）" -ForegroundColor Yellow
+        Write-Host "  ! AI CLI が見つかりません（claude / gemini / codex / aider / devin / opencode）" -ForegroundColor Yellow
         Write-Host "    Agent はインストールしますが、AI ツールを後からインストールしてください。" -ForegroundColor Yellow
         Write-Host "    例: irm https://claude.ai/install.ps1 | iex" -ForegroundColor Yellow
         Write-Host "    ※ Agent 起動時の自動検出が、後からインストールした AI CLI を config に追加します。" -ForegroundColor Yellow
@@ -1341,13 +1341,14 @@ if (Test-Path $ConfigFile) {
 } else {
     # 新規作成: 基本設定
     # --- 検出された AI CLI から aiTools セクションを動的生成 ---
-    # 優先順（claude > devin > gemini > codex > aider）で最初に検出されたものを default にする。
+    # 優先順（claude > devin > gemini > codex > opencode > aider）で最初に検出されたものを default にする
+    # （ai-tool-presence.ts の AI_TOOL_PRIORITY と同じ並び、opencode CLI 統合サイクルで追加）。
     # 1 つも無ければ従来どおり claude を default（後からインストールされたら起動時自動検出が拾う）。
     $AiDefault = ""
     $AiToolLines = @()
     # 2026-10-27 `chatgpt-user` 障害の根治（Linux/systemd 側）と揃え、検出できた場合は
     # 解決済みの絶対パスを書き込む（サービス実行環境の PATH が対話シェルと異なっても壊れないように）。
-    foreach ($tool in @('claude', 'devin', 'gemini', 'codex', 'aider')) {
+    foreach ($tool in @('claude', 'devin', 'gemini', 'codex', 'opencode', 'aider')) {
         $cmd = Get-Command $tool -ErrorAction SilentlyContinue
         if ($cmd) {
             if (-not $AiDefault) { $AiDefault = $tool }

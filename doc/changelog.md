@@ -6,6 +6,173 @@
 
 ## 実装済み機能
 
+### 案件タグ組織設定サイクル (2026-12-05)
+
+- ユーザー指摘（チャット入力欄の上の「🏷 案件」欄を出すか出さないかを設定で分けたい、組織設定に
+  入れられるか）を受け、`Organization.usageCaseMode`（DB 0041、`String?`、null=未設定）を追加
+- 優先順位は 組織設定 → 新環境変数 `DEVRELAY_USAGE_CASE_MODE` → 旧環境変数
+  `DEVRELAY_USAGE_CASE_REQUIRED=1`（'required' 読み替え、後方互換） → 既定 'optional'。
+  判定は純関数 `decideUsageCaseMode()`（`services/usage-rules.ts`）に一本化
+- 設定画面の組織タブ（admin のみ）に「案件タグ」カードを追加（ラジオ4択: サーバー既定に従う／
+  使わない／任意／必須）。API は `GET/PUT /api/org/usage-case`（GET はメンバー全員、PUT は admin）
+- `CaseTagBar` が `mode === 'hidden'` のとき自分で `null` を返して消えるため、
+  `ChatPage.tsx`/`LitePage.tsx` は無改造（行数ピンのトリップワイヤも更新不要）
+- 組織未所属ユーザーには組織設定が届かず、環境変数側（新→旧→既定）がそのまま効く
+- 詳細 `doc/devlog/2026-12-05_usage_case_org_setting.md`
+
+### プロジェクト設定サイクル (2026-12-05)
+
+- ユーザー指摘（チャットヘッダーに常時並ぶ5トグル「自動承認/Ask無効/端末/Sandbox/要約」の
+  デザインが雑）を受け、プロジェクト単位の3つ（端末/Sandbox/要約）を Agent Settings モーダル
+  （`MachinesPage.tsx`）の新設「プロジェクト設定」セクションへ移設。マシン単位の2つ（自動承認/
+  Ask無効）は既存トグルのまま変更していない
+- 新規 `GET /api/machines/:id/project-settings`（読み取り専用の一括取得ルート。個別 GET を
+  プロジェクト数 × 3 回呼ぶのを避けるためだけの集約。判定ロジックは既存の `GET /projects/:id/sandbox`・
+  `GET /projects/:id/reply-summary` と同じ関数を再利用、新規ロジックなし。書き込みは既存 PUT 3本を
+  そのまま使う）
+- 新規 `apps/web/src/lib/project-settings-rules.ts`（純関数、既存 `decideSandboxToggle()`/
+  `decideReplySummaryToggle()` を再利用）
+- `ChatPage.tsx` から端末/Sandbox/要約の3トグル（state・取得 `useEffect`・ハンドラ）を削除し、
+  ヘッダー右側に ⚙ ボタン（`/machines?settings=<machineId>` への遷移、該当マシンの Agent Settings
+  モーダルを自動で開く）に差し替え
+- DB 変更なし（端末/Sandbox/要約は元々 `@default(false)`）
+- 詳細 `doc/devlog/2026-12-05_project_settings_in_agent_modal.md`
+
+### ゴースト進捗ボックス根治サイクル (2026-12-03)
+
+- ユーザー報告（MCP `ask_project` 経由のスレッドで、回答は完了しているのに WebUI の
+  「処理中...(Ns)」が消えずに秒数だけ増え続ける）を受け調査。pm2 ログでサーバー側は
+  正常完了・進捗トラッカーも回収済みと確認し、残っていたのはブラウザ側 `Tab.progress`
+  state だけと特定
+- 真因は進捗ボックスを消す唯一の手段 `web:response` が①`sessionParticipants` 登録
+  （WS 再接続で自動復帰しない）②`shouldRouteToTab`（sessionId 不一致で drop）
+  ③`suppressConnectRef`（`//connect` 送信中は本文の種類を見ず無条件でクリア抑止）
+  の3関門を全部通らないと効かず、どれか1つで落ちても復旧手段が皆無だったこと
+- 新規 `apps/server/src/services/turn-end-signal.ts`（純関数）: `sessionParticipants`
+  登録に依存しないターン終了シグナル（`web:turn:ended`）を、tracker 回収のたびに
+  セッション所有者の全ブラウザタブへ無条件配信（`broadcastWebRawMessageToUser()` 流用）
+- `POST /api/sessions/:id/switch`・WS 接続時にも「このスレッドは実行中でない」の
+  negative ack を追加（再接続直後のゴースト回収）
+- 新規 `apps/web/src/lib/progress-lifecycle-rules.ts`（純関数）: `suppressConnect` を
+  本文が実際に接続応答のときだけ効かせるよう修正（関門③の根治本体）、
+  `web:turn:ended` 照合によるゲート非依存クリア、90秒の自己修復ウォッチドッグ
+  （WS 切断中はカウントしない）
+- `handleSessionInfo`（ChatPage.tsx）: セッション切替時に古いセッションの進捗が
+  残っていれば一緒に破棄（残すと session-mismatch で永久に drop される既存の穴）
+- キルスイッチ: `DEVRELAY_TURN_END_SIGNAL`（サーバー、既定 `1`）、
+  `localStorage['devrelay-progress-heal']`（WebUI、既定 ON）
+- DB 変更なし。`pnpm build` 全6ワークスペース green、node --test: shared 214/214・
+  server 2526/2526・web 1256/1256・agents 全 green（詳細 [devlog](devlog/2026-12-03_stale_progress_box.md)）
+
+### 使用モデル誤判定根治サイクル (2026-12-03)
+
+- ユーザー報告（会話履歴の Model 列がほぼ全行 `haiku-4-5-20251001` になっている）を受け調査。
+  真因は Claude Agent SDK の `modelUsage`（per-model 使用量マップ）に本体モデル以外に
+  セッションタイトル生成（Haiku）・サブエージェント（Task）・コンテキスト圧縮の使用量も
+  並ぶ仕様で、DevRelay が「その先頭キー」を使用モデルと決め打ちしていたこと
+  （Haiku が先に列挙されると Model 列が丸ごと Haiku 表示になる）
+- 同種の事故は 2026-09-20 に raw-completion 経路のみ一度是正済み（`resolveRawUsedModel()`）
+  だったが、当時は plan/exec・CLI stream-json・terminal モードを意図的に対象外にしていた
+  （「非 rawMode は従来どおり先頭キーのまま変更しない」と明記）。本サイクルでその据え置き分へ展開
+- 新規 `packages/shared/src/used-model-rules.ts`（純関数）: `pickMainModelFromUsage()`
+  （出力トークン数最大のキーを本体モデルとして採用）・`resolveDisplayModel()`（既存 DB 行の
+  表示補正、DB は書き換えない）
+- Agent 側（linux/macos）: `ai-runner.ts` で `resolveRawUsedModel()` を rawMode/非rawMode
+  両方から呼ぶよう統一、`lastTextAssistantModel` の記録を `parent_tool_use_id` が null の
+  メッセージに限定（サブエージェント混入防止）、plan/exec の SDK env にも
+  `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` を追加（タイトル生成 Haiku 呼び出し自体を抑止）
+- Agent 側（linux/macos/windows）: `output-parser.ts`（CLI stream-json 経路）を
+  `pickMainModelFromUsage()` に差し替え。`terminal-parser.ts`（linux のみ）は JSONL の
+  `isSidechain:true` 行（サブエージェント応答）を集計から除外
+- サーバー側: `GET /api/conversations`・`GET /api/sessions/:sessionId/usage`・
+  MCP 向け会話履歴（`document-api.ts`）の `model` フィールドを `resolveDisplayModel()` 経由に変更
+  （読み出し時の補正のみ、DB の `usageData` は無改変）
+- コスト計算（`resolveMessageCost()`）は今回の対象外（ユーザー承認）。Model 表示を直すと
+  `modelUsage` の参照キーが変わり金額が動くため、実装前に実機 DB で累計かどうかを確認した
+  （2 セッションのサンプルでは `costUSD`/`outputTokens` は単調増加しておらず、SDK 型定義の
+  "cumulative across turns" という注記とは裏腹に 1 ターン分の値だった）。ただしサンプルが
+  少ないため、金額は今回一切変更しない方針にした
+- DB 変更なし。`.ts` 変更のため `pnpm build` 実行・再起動案内あり。Agent 側反映は commit +
+  push 後、対象機で `u` が必要
+- テスト: `packages/shared/tests/used-model-rules.test.mjs`（新規12件）、
+  `agents/linux/tests/output-parser.test.mjs`（新規5件）、
+  `agents/linux/tests/terminal-parser-usage.test.mjs`（新規3件）。
+  `pnpm build` 全6workspace green。`apps/server` 2516件中2514 pass（残り2件は本サイクル前から
+  存在する別サイクル分の未追跡ファイル起因で無関係）。`agents/linux` 1879件中1876 pass・
+  `agents/macos` 932件中928 pass（残りはいずれも既知の flaky、本変更ファイルと無関係と確認）、
+  `agents/windows` 233件全pass
+- 詳細 `doc/devlog/2026-12-03_used_model_resolution.md`
+
+### ゴースト進捗トラッカー根治+コンテキスト使用率の誤算出修正 (2026-12-02)
+
+- ユーザー報告「会話は1ターンしか行っていない新規スレッドなのに"処理中... 27分経過"が止まらず、コンテキスト使用率1171%という明らかにおかしい値で警告が出続ける」を受け調査。実機ログで2つの独立したバグが重なっていたことを確認
+- バグ1: Agent 側（`connection.ts`）の `#291-B` コンテキスト警告ロジックが、AI 応答の完了通知（`isComplete:true`）を送った**後**に、警告文を `isComplete:false` の別メッセージとして追送していた。サーバーは完了時点で進捗トラッカーを破棄済みのため、この遅延出力が `ensureTrackerForLateOutput()`（再起動耐性サイクル既定ON）によってゴーストの進捗トラッカーとして再武装され、二度と完了が来ないままハードタイムアウト（既定150分）まで表示が残り続けた
+- バグ2: コンテキスト使用率の算出式そのものが壊れていた。SDK/stream-json の `usage` はドキュメント上「ターン内の全API呼び出しの合計」であり現在のウィンドウ占有量ではないが、`cache_read_input_tokens / contextWindow * 100` として扱っていたため軽く100%を超える値（実測1171%）になっていた
+- 根治1（サーバー）: `apps/server/src/services/late-output-rules.ts`（新規、純関数）を新設し、`ensureTrackerForLateOutput()` が再武装する前に実行中ターン台帳（`inFlightTurns`）にエントリがあるか確認するようにした（`DEVRELAY_REARM_REQUIRE_INFLIGHT`、既定ON）。無ければ再武装せず出力を捨てる
+- 根治2（Agent、linux/macos/windows共通）: `connection.ts` の警告ロジックを `buildContextWarningSuffix()`（文字列を返すだけ）に変更し、完了メッセージ本文へ連結する設計に変更（新しいメッセージを作らない）
+- 根治3（Agent、linux/macos、Claude SDK経路）: `ai-runner.ts` の自前計算を SDK 公式 `Query.getContextUsage({ detail: 'summary' })` に置換。Windows（claude を spawn で実行する経路のみ到達していた）は CLI 標準出力から同等の値を得る手段が無いため、壊れた値を見せ続けるよりは安全という判断でコンテキスト警告自体を削除
+- DB 変更なし、サーバーAPI・WSプロトコルの型変更なし。テスト: `late-output-rules.test.mjs`（10件）・`late-output-wiring.test.mjs`（4件）新規、`agents/*` の `output-callback-tdz.test.mjs` をコールバックシグネチャ変更に合わせて更新。`pnpm build` 全体 green
+- 詳細 `doc/devlog/2026-12-02_phantom_progress_and_context_metric.md`
+
+### Pulse覗き見タブバー広がりバグ根治 (2026-12-02)
+
+- 既存バグ根治: 右レール「会話履歴」（Pulse）から別グループのプロジェクトを1件クリックして覗いただけで、チャットタブバーの絞り込み（右レール Servers で選んだタブグループ）が解除され、タブバーが2行表示から4行表示に広がる
+- 原因: `followActiveServerForProject()`（#371由来、消えるタブがアクティブになる事故を防ぐための正当な対策）が、Pulse の行クリック（`handleSelectPreviewProject` 経由）でも常に呼ばれ、どのグループにも属さないプロジェクトを覗くと絞り込みが `null`（＝「すべて」）へ黙って落とされ、`tab_order` に溜まっていた全タブが一斉に表示されてしまっていた
+- `apps/web/src/lib/server-filter-rules.ts`（新規、外部import ゼロの純関数）を新設し、「Pulseの覗き見（`SelectIntent:'preview'`）」と「実際に使い始める操作（`'explicit'`）」を区別。`decideServerFollow()` は preview では常に `keep`（絞り込みに触れない）、`selectVisibleTabs()` は絞り込み中でも現在のプレビュータブ（最大1枚）だけは例外的に表示する
+- キルスイッチ: `localStorage.setItem('devrelay-server-filter-keep', '0')`（WebUI側のみ、既定有効）
+- DB変更なし、Agent側変更なし（`u` 不要）。テスト: 新規 `server-filter-rules.test.mjs`・`server-filter-source-guards.test.mjs`、既存 `lite-shell-rules.test.mjs`・`tab-preview-rules.test.mjs` に追記。`pnpm build` green
+- 詳細 `doc/devlog/2026-12-02_pulse_server_filter.md`
+
+### opencode モデルカタログ拡張サイクル (2026-12-03)
+
+- ユーザーから「DeepSeek が無い」と指摘を受け、opencode CLI のモデルカタログを6件→14件に拡張。opencode メンバーに保存済み調査ファイル（`opencode-models-*-verbose.json`、39モデル分）の参照を依頼し、候補11件を選定後、実機疎通確認（`opencode run ... -m <id> --format json`）を全件実行してから採用
+- 追加8件: `opencode-go/{hy4-flash,mimo-v2.6-flash,qwen3.8-flash,qwen4-max,minimax-m3.1-flash,gemini-4-argon}` + 無料枠2件 `opencode/{deepseek-v4.1-flash-free,seaglass-alpha-free}`
+- **重要な発見**: 候補のうち `opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・`opencode-go/longcat-2.5` の3件は実機疎通確認で失敗したが、原因は認証エラーでもモデル不在エラーでもなく **opencode.ai コンソールの組織設定（プライバシー/リージョン）によるブロック**（`APIError` statusCode 400「hosted outside Europe and the United States」）。ローカルの config/認証ファイルとは無関係なため、DevRelay 側では対応せずカタログに入れないことで対処（ユーザーがコンソールでリージョンを Global に変更すれば使えるようになる）
+- 前サイクルのコメントにあった「無料枠は contributor 限定等の制約があり不向き」は未検証の推測で誤りだった。実機疎通確認で無料枠2件とも問題なく動作することを確認し、コメントを訂正
+- DB変更なし、Agent側変更なし（`agents/*` は `AI_MODEL_CATALOG` を参照しないため `u` 不要）
+- テスト: `packages/shared/tests/model-catalog.test.mjs` の期待値を14件に更新 + リージョン制限3件が含まれないことを固定するテストを追加（25件 green）
+- 詳細 `doc/devlog/2026-12-03_opencode_model_catalog.md`
+
+### opencode CLI 統合サイクル (2026-12-02)
+
+- 5つ目の AI プロバイダーとして opencode CLI（npm `opencode-ai`、v1.19.6）を正式サポート。`opencode` という別プロジェクトのエージェントに実機調査（`ask_project` 依頼2回）を依頼し、実機確認済みの仕様（`opencode run --format json` の NDJSON・権限制御・resume・コスト実額取得）に基づいて実装した
+- `packages/shared/src/opencode-args.ts`（新規）: argv/env 決定・NDJSON 1行パース・usage 加算・異常系分類の純関数群（`gemini-args.ts` と同じ方針）。`AiTool`/`ModelSelectableAiTool` union に `'opencode'` 追加、`AI_MODEL_CATALOG.opencode` に実機疎通確認済みの6モデル追加
+- `agents/{linux,macos,windows}/src/services/ai-runner.ts`: `opencode run --format json --agent {plan|build}` の spawn 分岐・NDJSON パース・30秒ハートビート・resume 空振り対策（`Session not found` 検知）を追加。プランターンは `OPENCODE_PERMISSION` 環境変数で `bash`/`edit`/`webfetch`/`patch` を明示 deny して read-only を構造的に強制（`--agent plan` 単体では `bash` が allow のままという実機発見に基づく対策）
+- `apps/server`: `command-parser.ts`（`a`/`ai:`/`l` 許可リスト5箇所）・`user-settings.ts`（`OPENCODE_MODEL_{PLAN,EXEC}`）・`org-ai-defaults.ts`（`MODEL_KEY_PATTERN`）・`submission-guard.ts`（`PLAN_RESUME_CAPABLE_AI_TOOLS`）・`ask-guard.ts`（`ENFORCED_READONLY_AI_TOOLS` に claude/codex と同列で追加、capability ゲート不要の理由を明記）に opencode を追加
+- `apps/web/src/pages/SettingsPage.tsx`: `MODEL_SELECTABLE_AI_TOOLS` に追加（チャットの AI セレクタは `availableAiTools` 駆動のためハードコードなし）
+- DB 変更なし（`Project.defaultAi`/`Session.aiTool` は String 型、enum はスキーマに0個）
+- テスト: `packages/shared` に `opencode-args.test.mjs`（新規22件）+ `model-catalog.test.mjs`/`command-classify.test.mjs` 追加、`apps/server` に `command-parser-ai-tools.test.mjs`（新規）+ `ask-guard.test.mjs`/`submission-guard.test.mjs`/`org-ai-defaults.test.mjs` 更新、`agents/{linux,macos,windows}` の `session-state-policy.test.mjs` に opencode 強制可能ケース追加。`pnpm -r build` green、全パッケージテスト green（既知の無関係な flaky: `session-store-scope.test.mjs` 等の Node test runner IPC シリアライズ起因、単体実行で再現せず）
+- 詳細 `doc/devlog/2026-12-02_231601.md`
+
+### スレッド宛先バグ根治サイクル (2026-11-30)
+
+- 既存バグ根治: 左のスレッド一覧のハイライトと、チャット窓に表示されている会話と、実際に AI が応答するスレッドの 3 つが食い違う（ユーザーが見ていないスレッドへ AI プロンプトが送られる）既存バグの根治。詳細 `doc/devlog/2026-11-30_thread_target.md`
+- 原因は3つ: ①`web:command` の payload に宛先 sessionId が無く、サーバーは `ChannelSession.currentSessionId`（ブラウザタブ単位で1本のみ）だけで宛先を決めていた ②`//connect`（プロジェクトタブ切替）が選択中スレッドを無言で「最新 active」へフォールバックしていた ③`handleSessionInfo` が履歴既ロード時に本文を読み直さず、窓とハイライトが食い違ったまま放置されていた
+- 設計方針を「クライアントが見ているスレッドが宛先の正。ずれたら誤配送せず送信を拒否する」に変更。`apps/server/src/services/thread-target-guard.ts`（新規）で宛先スレッドの検証（存在→所有→一時セッション→プロジェクト一致→マシン一致、`not-found`/`not-owner` は同一文言で既存404規約を踏襲、`ended` は拒否せず復活）を純関数化し、`web.ts` の `web:command`/`//connect` 処理順を「宛先検証 → hint フォールバック」に変更
+- WebUI 側に3つの新規純関数モジュール: `project-connect-rules.ts`（プロジェクトタブ切替を `//connect` から `POST /api/sessions/:id/switch` へ寄せる）・`send-target-rules.ts`（送信時、ハイライトと窓の中身が食い違えば送信を拒否）・`session-info-rules.ts`（`web:session_info` 受信時、サーバー主導の不意の変更を検知したら本文を再読込）
+- `lite-shell-rules.ts` の `decideThreadRowAction` に `displayedSessionId`（optional）を追加し、ハイライトは一致済みだが窓の中身が食い違う行を再クリックしたときの再同期を可能にした（`/lite` は未指定のため無影響）
+- キルスイッチ: `DEVRELAY_WEB_COMMAND_TARGET`/`DEVRELAY_SESSION_INFO_SELF_ONLY`（サーバー、既定ON）+ `devrelay-thread-target`（WebUI、localStorage、既定ON）
+- DB 変更なし、Agent 側変更なし（`u` 不要）。テスト: 新規 `thread-target-guard.test.mjs`・`thread-target-wiring.test.mjs`（server）、`project-connect-rules.test.mjs`・`send-target-rules.test.mjs`・`session-info-rules.test.mjs`（web）。`pnpm -r build` green、`apps/server` 2437件・`apps/web` 1214件・`agents/linux` 1873件 green。実機未確認
+
+### 入力下書き（テキスト＋添付）のスレッド単位化 (2026-11-30)
+
+- 既存バグ根治: チャット入力欄に貼り付けた画像（添付）と打ちかけのテキストが、スレッドを切り替えても消えずについてきた。原因は入力テキストがタブ（projectId）単位、添付ファイルが ChatPage 全体の**グローバル state** `pendingFiles` に置かれており、どちらもスレッド単位ではなかったこと
+- `Tab.pendingFiles`（必須フィールド化）+ `Tab.composerDrafts`（退避中の他スレッド分）+ `Tab.draftSessionId` を新設し、純関数 `apps/web/src/lib/composer-draft-rules.ts`（`parkAndRestoreDraft()` 等）でスレッド切替時に退避・復元する
+- `sessionId` はサーバー主導（REST 応答より先に届く WS push・他ブラウザからの切替のファンアウト）で下書きと無関係に書き換わることがあるため、退避・復元のキーには別持ちの `draftSessionId` を使う設計（`rules/project.md` 参照）。`handleSessionInfo` は下書きを一切動かさない
+- 添付の上限超過（既定10枚・20MiB/下書き、退避分は5件・8MiB/タブ）は無音で捨てず1行案内。`tab-preview-rules.ts` の `canReplacePreview()` にも添付条件を追加（画像だけ貼ったプレビュータブが誤って差し替えられるリグレッションを防止）
+- Lite 画面（`/lite`）は対象外（添付機能が無くテキストのみの同症状。別サイクル）
+- テスト: 新規 `composer-draft-rules.test.mjs`・`composer-draft-source-guards.test.mjs`、既存 `tab-preview-rules.test.mjs` に追記。`pnpm build` green、`pnpm test`（apps/web）1163 件 green
+
+### 要約スイッチサイクル: 本文要約をプロジェクト単位で ON/OFF (2026-11-28)
+
+- AI 回答契約サイクル（2026-11-27、#391）で「本文は要約、詳細ページに元文全文」という挙動を全プロジェクト一律で有効にしていたが、ユーザー指示により要約スイッチ ON のときだけ要約するように変更。チャット画面ヘッダーの「自動承認/Ask無効/端末/Sandbox」の並びに「要約」トグルを追加し、プロジェクト単位で ON/OFF できるようにした。既定は OFF（既存の全プロジェクトは要約されない状態から始まる）
+- DB: `Project.replySummaryEnabled`（既定false）を追加（`db/changes/0040_project_reply_summary_enabled.sql`、`sandboxEnabled`/`terminalMode` と同形）
+- サーバー: 純関数 `decideReplySummaryGate({ envEnabled, projectEnabled })`（`reply-summary-rules.ts`）を新設し、`DEVRELAY_REPLY_SUMMARY`（組織全体のキルスイッチ）と `Project.replySummaryEnabled`（プロジェクト単位）の AND でのみ要約してよいと判定する。`response-split.ts`（ライブ配信時のゲート）・`reply-summary.ts`（AI呼び出し直前の最後の砦）・`agent-manager.ts`（AI回答契約の前置文を送る条件）の3箇所でゲート
+- API: `GET/PUT /api/projects/:id/reply-summary`（`terminal-mode`/`sandbox` と同形）。`GET` は `keyConfigured`（本人の要約用AI鍵の有無）も返す
+- WebUI: `reply-summary-toggle-rules.ts` 新設（`decideReplySummaryToggle()`、鍵未設定なら案内を優先）。ChatPage.tsx に5つ目のトグル（Sandboxの直後。Agentのcapability申告は不要なため常に押せる）
+- DB変更あり（人間が`psql`で適用、`DbChange`台帳・`information_schema.columns`で検証）。テスト: `reply-summary-rules.test.mjs`（4件）・`response-split-service-wiring.test.mjs`（1件）・`reply-summary-gate-wiring.test.mjs`（3件）・`reply-summary-toggle-rules.test.mjs`（4件）新規。`pnpm build` green
+- 詳細 `doc/devlog/2026-11-28_reply_summary_toggle.md`
+
 ### 利用料集計から Claude のサブスク分を除外 (2026-11-26)
 
 - ユーザー依頼「CLAUDEで会話した内容って金額に加算しないってできる？基本サブスクで別請求だからこの中にいれたくない。いれるのはdevinだけ、もしくはCLAUDEの従量課金部」を受けて対応
@@ -55,6 +222,18 @@
 - 修正: `.vbs` は UTF-16LE + BOM、`.ps1` は UTF-8 + BOM、`.cmd` はパス先頭を `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%` に置き換えて ASCII のみ（置き換えきれない非 ASCII が残るときだけ `chcp 65001` + UTF-8）。Agent 側は `agents/linux/src/services/win-script-file.ts` に集約、インストーラーは同等の PowerShell 関数（`ConvertTo-CmdPath` / `Write-CmdFile` / `Write-VbsFile`）
 - 該当 PC はインストールのやり直しで直る（インストーラーは本家 main から取得するため本家 origin への push が必要）
 - テスト: `agents/linux/tests/win-script-file.test.mjs`。日本語名フォルダで wscript → cmd → node の起動を実機確認
+### Pulse（会話履歴レール）タブ増殖バグの根治 (2026-11-22)
+
+- Pulse から別スレッドを開くたびに新規タブが増殖していた問題を、VS Code 方式のプレビュータブで根治。Pulse からの選択は仮タブ（`Tab.preview`、イタリック表示）として開き、同じ会話のプレビュータブは差し替え。入力・送信・ピン止め・リネーム・D&D・サイドバーからの明示選択で通常タブへ昇格（`tab-preview-rules.ts`）
+- プロジェクトタブバーを横スクロール（1 行）から多段折り返し（`flex-wrap`）に変更。タブの右クリックメニューで「このタブ/他のタブ/以降のタブ/すべて閉じる」の一括クローズを追加（ピン止めは常に除外、`tab-close-rules.ts`）
+- tab_order のサーバー保存を `persistTabOrder()` に一本化し、プレビュータブは常に保存対象から除外
+
+### `.devrelay-output` サブフォルダ成果物が無言で消える既存バグの根治 (2026-11-22)
+
+- ターン専用フォルダ配下にサブフォルダを作って整理した成果物が、直下しか収集していなかったため無言で送信されていなかった問題を修正。再帰収集に変更（symlink は辿らない）
+- 上限超過・読み取り失敗を `SkippedOutput` として記録し、AI 応答本文の末尾に注意文として追記（以前は console.log のみで無言の失敗だった）。1 ファイル上限を 5MB→25MB に緩和、合計 40MB・50 件・深さ 5 の上限を新設
+- filename が `/` 区切りの相対パスを持つようになったことに対応し、サーバー側で basename 化（`outputFileBaseName()`）・`..` 脱出を閉じる正規化（`sanitizeOutputRelPath()`）を追加。Discord/Telegram は送信前サイズチェックを追加（超過時に本文テキストまで消える事故を予防）
+- MIME マップに動画・音声・Office 形式（mp4/webm/mov/mp3/wav/m4a/ogg/docx/xlsx/pptx 等）を追加
 
 ### Backlog 連携（課題の選択・内容確認・状態変更） (2026-11-21)
 
@@ -2769,6 +2948,42 @@ thinking 常時、既定 effort=`medium`）の実在を確認した。
   必須（SDK バンプ本体＋raw-completion 修正の適用）。DB マイグレーション不要
 
 詳細: [devlog](devlog/2026-09-25_123500.md)
+
+### raw-completion: effort 指定と Agent 側打ち切り時の abort (2026-09-25)
+
+dangou-card から `claude-opus-4-8`/`claude-sonnet-5` を raw-completion で呼ぶと thinking が
+9,000 トークン超まで伸び `AGENT_TIMEOUT_RATIO`(0.9) を超過して 504 になり、かつ 504 後も
+Claude Code が裏で最後まで走ってサブスク枠を空費する問題への対策。
+
+- **effort 指定**: `POST /api/agent/raw-completion` に任意の `effort`（`"low"|"medium"|"high"|"xhigh"|"max"`）
+  を追加。Claude SDK `Options.effort` / Codex `-c model_reasoning_effort="<値>"` へそのまま渡す
+  （`raw-completion-ai.ts` の `resolveRawEffort()`/`decideRawEffortGate()`、Agent 側
+  `raw-completion-mode.ts` の `buildRawSdkOverrides()`、`raw-codex-mode.ts` の `buildRawCodexArgs()`）。
+  未指定なら payload にキー自体を乗せず既定値・既存呼び出し元の挙動は不変。不正値は `400 invalidEffort`
+- **capability `raw-completion-effort`**: `effort` 指定時のみ Agent の capability 申告を要求し、
+  未対応の旧 Agent は 400 で弾く（自動フォールバック禁止、codex ゲートと同じ設計）
+- **Codex の effort 対応表（実機プローブ確定）**: Codex CLI はローカル検証せず値を API へ素通しする。
+  `-c model_reasoning_effort="<不正値>"` を実行し API の `invalid_enum_value` エラーから許容値を確定
+  — `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`。SDK の5値はこの部分集合のため恒等写像で渡す
+  （#311 にあった「`ultra` も選べる」という記述は実機で誤りと判明）
+- **打ち切り時 abort**: Agent 側タイムアウト（`connection.ts` の `handleRawPrompt`）発火時、504 相当の
+  結果を送った直後に `cancelAiSession(sessionId)` を呼び、実行中の SDK query を実際に abort する
+  （`raw-completion-mode.ts` の新設 `onRawTimeout()`）。`activeSdkAborts`（`ai-runner.ts`、#355）が
+  raw 経路も含め既に sessionId で登録済みだったため、新しい配線は不要だった。Codex 経路は元々
+  SIGTERM→5秒→SIGKILL のエスカレーションを持つため変更していない
+- linux/macos Agent 両方に同一実装（Windows は raw-completion 自体が未実装のため対象外）
+- テスト: server 12件追加（`resolveRawEffort`/`decideRawEffortGate`）、linux/macos 各 10 件追加
+  （`buildRawSdkOverrides` の effort 分岐・`onRawTimeout`・`buildRawCodexArgs` の effort 分岐）。
+  既存テスト全件 green（shared 50・server 688・linux 1036・macos 599+skip1・windows 132・web 512）
+- 実機 E2E（thinking トークン削減の実測）は本サイクルでは未実施（push 禁止のため Agent 側の反映
+  手段が無い）。反映・検証手順は devlog 参照
+- commit のみ、**push とデプロイはしていない**（本番サーバー上のため）。ビルド完了、
+  `apps/server`/Agent 変更のため反映には `pnpm build` 済みの内容の push → `pm2 restart devrelay-server`
+  → 対象 Agent で `u` が必要
+
+詳細は devlog（[2026-09-25](devlog/2026-09-25_082344.md)）参照。
+
+---
 
 ### DevRelay Sites Phase 1-B — 公開サイトのアクセスログ集計と全 34 host への展開 (2026-09-23)
 

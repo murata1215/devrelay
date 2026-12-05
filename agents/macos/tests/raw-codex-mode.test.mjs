@@ -159,6 +159,31 @@ test('buildRawCodexArgs: system の TOML インジェクション文字も devel
   assert.equal(args[devIdx - 1], '-c');
 });
 
+// ---- buildRawCodexArgs: effort（09-25 サイクル）----
+
+test('buildRawCodexArgs: effort 未指定なら -c model_reasoning_effort= を含めない（既定値・既存呼び出し元の挙動不変）', () => {
+  const args = buildRawCodexArgs({ system: 'x', model: undefined, supportsEphemeral: true });
+  assert.ok(!args.some((a) => a.startsWith('model_reasoning_effort=')));
+});
+
+test('buildRawCodexArgs: effort 指定時は -c model_reasoning_effort="<値>" が model の後・developer_instructions の前に1組だけ出る', () => {
+  const args = buildRawCodexArgs({ system: 'sys', model: 'gpt-5.6-terra', supportsEphemeral: true, effort: 'xhigh' });
+  const effortIdx = args.findIndex((a) => a === 'model_reasoning_effort="xhigh"');
+  assert.ok(effortIdx > 0, 'model_reasoning_effort が見つからない');
+  assert.equal(args[effortIdx - 1], '-c');
+  const modelIdx = args.findIndex((a) => a === 'model="gpt-5.6-terra"');
+  const devIdx = args.findIndex((a) => a.startsWith('developer_instructions='));
+  assert.ok(modelIdx < effortIdx, 'model より前に来ている');
+  assert.ok(effortIdx < devIdx, 'developer_instructions より後に来ている');
+  // 重複が無いこと
+  assert.equal(args.filter((a) => a.startsWith('model_reasoning_effort=')).length, 1);
+});
+
+test('buildRawCodexArgs: model 未指定でも effort 指定時は -c model_reasoning_effort= を含める', () => {
+  const args = buildRawCodexArgs({ system: 'x', model: undefined, supportsEphemeral: true, effort: 'low' });
+  assert.ok(args.includes('model_reasoning_effort="low"'));
+});
+
 // ---- composeRawCodexPrompt ----
 
 test('composeRawCodexPrompt: 恒等関数（何も前置・変換しない）', () => {

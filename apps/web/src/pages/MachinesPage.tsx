@@ -1,7 +1,8 @@
 import { apiUrl } from '../lib/base';
 import { useEffect, useState } from 'react';
-import { machines } from '../lib/api';
-import type { Machine, MachineCreateResponse } from '../lib/api';
+import { useSearchParams } from 'react-router-dom';
+import { machines, projects as projectsApi } from '../lib/api';
+import type { Machine, MachineCreateResponse, MachineProjectSettings } from '../lib/api';
 import { useLanguage } from '../contexts/LanguageContext';
 import {
   capabilityConfigToFormState,
@@ -14,6 +15,9 @@ import type { CapabilitySyncStatusLike, CapabilityFormErrorCode } from '../lib/c
 import { normalizeManagementInfo, formatDateTimeSafe } from '../lib/machine-display-rules';
 import { resolveSettingsOs, buildUninstallCommand, buildFullUninstallCommand } from '../lib/uninstall-command-rules';
 import { buildInstallCommand, resolvePatHint } from '../lib/install-command-rules';
+import { buildProjectSettingRows } from '../lib/project-settings-rules';
+import type { ProjectSettingToggleCell } from '../lib/project-settings-rules';
+import type { TranslationKey } from '../i18n/messages';
 
 export function MachinesPage() {
   const { t } = useLanguage();
@@ -98,6 +102,17 @@ export function MachinesPage() {
   // 削除確認モーダル
   const [deleteTarget, setDeleteTarget] = useState<Machine | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダルの「プロジェクト設定」セクション
+  // （端末/Sandbox/要約。チャットヘッダーから移設。自動承認/Ask無効は対象外）
+  const [projectSettings, setProjectSettings] = useState<MachineProjectSettings | null>(null);
+  const [projectSettingsLoading, setProjectSettingsLoading] = useState(false);
+  // 保存中のセルを `${projectId}:${field}` キーで管理（二重クリック防止・個別にグレーアウトするため）
+  const [projectSettingSaving, setProjectSettingSaving] = useState<Set<string>>(new Set());
+
+  // チャットヘッダーの ⚙ から /machines?settings=<machineId> で遷移してきたとき、
+  // 一覧ロード後に該当マシンの Agent Settings モーダルを自動で開く
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const loadMachines = async (isPolling = false) => {
     try {
@@ -204,14 +219,16 @@ export function MachinesPage() {
     setAliasValue(currentAlias !== hostname ? currentAlias : '');
 
     setCapabilityConfigLoading(true);
+    setProjectSettingsLoading(true);
 
     try {
-      const [tokenResult, dirsResult, skipResult, autoUpdateResult, capabilityResult] = await Promise.all([
+      const [tokenResult, dirsResult, skipResult, autoUpdateResult, capabilityResult, projectSettingsResult] = await Promise.all([
         machines.getToken(machine.id),
         machines.getProjectsDirs(machine.id),
         fetch(apiUrl(`/machines/${machine.id}/skip-permissions`), { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } }).then(r => r.json()).catch(() => ({ skipPermissions: false })),
         fetch(apiUrl(`/machines/${machine.id}/auto-update`), { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } }).then(r => r.json()).catch(() => ({ autoUpdate: true })),
         machines.getCapabilityConfig(machine.id).catch(() => ({ capabilityConfig: null, capabilitySyncStatus: null, capabilitySyncSupported: null })),
+        machines.getProjectSettings(machine.id).catch(() => null),
       ]);
       setSettingsToken(tokenResult.token);
       setAgentRepoUrl(tokenResult.agentRepoUrl ?? null);
@@ -233,14 +250,29 @@ export function MachinesPage() {
       setCapabilitySyncStatus(capabilityResult.capabilitySyncStatus ?? null);
       setCapabilitySyncSupported(capabilityResult.capabilitySyncSupported ?? null);
       setSavedConfigPresent((capabilityResult.capabilityConfig ?? null) != null);
+      setProjectSettings(projectSettingsResult);
     } catch (err) {
       setSettingsToken('(Failed to load token)');
     } finally {
       setSettingsTokenLoading(false);
       setProjectsDirsLoading(false);
       setCapabilityConfigLoading(false);
+      setProjectSettingsLoading(false);
     }
   };
+
+  // プロジェクト設定サイクル（2026-12-05）: チャットヘッダーの ⚙ から /machines?settings=<machineId>
+  // へ遷移してきたとき、一覧ロード後に該当マシンの Agent Settings モーダルを自動で開く。
+  // settingsTarget が既にある（別マシンを手動で開いている最中）ときは上書きしない。
+  useEffect(() => {
+    const targetId = searchParams.get('settings');
+    if (!targetId || settingsTarget || loading) return;
+    const machine = data.find((m) => m.id === targetId);
+    if (machine) {
+      handleOpenSettings(machine);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, data, loading]);
 
   /** 設定モーダルを閉じる */
   const closeSettings = () => {
@@ -273,6 +305,72 @@ export function MachinesPage() {
     setCapabilitySyncing(false);
     setSavedConfigPresent(false);
     setCapabilityFormError(null);
+    setProjectSettings(null);
+    setProjectSettingsLoading(false);
+    setProjectSettingSaving(new Set());
+    // ⚙ 導線で開いたときに付いた ?settings= を消す（再読込やブラウザ戻るで勝手に開き直さないため）
+    if (searchParams.has('settings')) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('settings');
+        return next;
+      }, { replace: true });
+    }
+  };
+
+  /**
+   * プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダル内の端末/Sandbox/要約トグル。
+   * 楽観更新 → PUT → 失敗ならロールバック（ChatPage.tsx の handleToggleSandbox 等と同じ方針）。
+   */
+  const handleToggleProjectSetting = async (
+    projectId: string,
+    field: 'terminal' | 'sandbox' | 'summary',
+    currentValue: boolean
+  ) => {
+    const savingKey = `${projectId}:${field}`;
+    if (projectSettingSaving.has(savingKey)) return;
+
+    const newValue = !currentValue;
+    setProjectSettingSaving((prev) => new Set(prev).add(savingKey));
+    setProjectSettings((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          if (field === 'terminal') return { ...p, terminalMode: newValue };
+          if (field === 'sandbox') return { ...p, sandboxEnabled: newValue };
+          return { ...p, replySummaryEnabled: newValue };
+        }),
+      };
+    });
+
+    try {
+      if (field === 'terminal') await projectsApi.setTerminalMode(projectId, newValue);
+      else if (field === 'sandbox') await projectsApi.setSandboxEnabled(projectId, newValue);
+      else await projectsApi.setReplySummaryEnabled(projectId, newValue);
+    } catch (err) {
+      // 失敗時（Sandbox 非対応の 409 含む）はロールバック
+      setProjectSettings((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          projects: prev.projects.map((p) => {
+            if (p.id !== projectId) return p;
+            if (field === 'terminal') return { ...p, terminalMode: currentValue };
+            if (field === 'sandbox') return { ...p, sandboxEnabled: currentValue };
+            return { ...p, replySummaryEnabled: currentValue };
+          }),
+        };
+      });
+      console.error(`Failed to update project ${field}:`, err);
+    } finally {
+      setProjectSettingSaving((prev) => {
+        const next = new Set(prev);
+        next.delete(savingKey);
+        return next;
+      });
+    }
   };
 
   const handleDelete = async () => {
@@ -879,6 +977,88 @@ export function MachinesPage() {
                   )}
                 </div>
               </label>
+            </div>
+
+            {/*
+              プロジェクト設定サイクル（2026-12-05）: 端末/Sandbox/要約（いずれも Project 単位）を
+              チャットヘッダーの常時表示トグルからこのモーダルへ移設。自動承認/Ask無効（Machine 単位）
+              は対象外、上の2セクションのまま変更していない。
+            */}
+            <div className="mb-4">
+              <label className="block text-[var(--text-muted)] text-sm mb-1">
+                {t('agentSettings.projectSection')}
+              </label>
+              <p className="text-[var(--text-faint)] text-xs mb-2">{t('agentSettings.projectSectionHint')}</p>
+              {projectSettingsLoading && (
+                <div className="text-[var(--text-faint)] text-xs py-2">Loading...</div>
+              )}
+              {!projectSettingsLoading && projectSettings && (
+                projectSettings.projects.length === 0 ? (
+                  <div className="text-[var(--text-faint)] text-xs py-2">{t('agentSettings.noProjects')}</div>
+                ) : (
+                  <div className="max-h-64 overflow-y-auto border border-[var(--border-color)] rounded-lg">
+                    <table className="w-full text-sm">
+                      <thead className="sticky top-0 bg-[var(--bg-base)]">
+                        <tr className="text-left text-[var(--text-faint)] text-xs">
+                          <th className="px-3 py-2 font-normal">{t('agentSettings.projectColumn')}</th>
+                          <th className="px-3 py-2 font-normal text-center">{t('chat.terminal')}</th>
+                          <th className="px-3 py-2 font-normal text-center">{t('chat.sandbox')}</th>
+                          <th className="px-3 py-2 font-normal text-center">{t('chat.replySummary')}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {buildProjectSettingRows(projectSettings).map((row) => {
+                          /**
+                           * トグル1セル分のレンダリング。Tailwind はビルド時に静的スキャンでクラス名を
+                           * 抽出するため、`peer-checked:bg-...` を実行時の変数補間で組み立てると（例:
+                           * `peer-checked:${color}`）本番ビルドに含まれず無色になる。色クラスは必ず
+                           * 呼び出し側でリテラル文字列として渡す（ChatPage.tsx の既存トグルと同じ方針）。
+                           */
+                          const renderCell = <TitleKey extends TranslationKey>(
+                            field: 'terminal' | 'sandbox' | 'summary',
+                            cell: ProjectSettingToggleCell<TitleKey>,
+                            trackClassName: string
+                          ) => {
+                            const savingKey = `${row.projectId}:${field}`;
+                            const saving = projectSettingSaving.has(savingKey);
+                            return (
+                              <td key={field} className="px-3 py-2 text-center">
+                                <label
+                                  className={`inline-flex ${cell.clickable && !saving ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}
+                                  title={t(cell.titleKey)}
+                                >
+                                  <div className="relative">
+                                    <input
+                                      type="checkbox"
+                                      checked={cell.enabled}
+                                      disabled={!cell.clickable || saving}
+                                      onChange={() => handleToggleProjectSetting(row.projectId, field, cell.enabled)}
+                                      className="sr-only peer"
+                                    />
+                                    <div className={trackClassName}></div>
+                                    <div className="absolute left-[2px] top-[2px] bg-white w-4 h-4 rounded-full transition-transform peer-checked:translate-x-4"></div>
+                                  </div>
+                                </label>
+                              </td>
+                            );
+                          };
+
+                          return (
+                            <tr key={row.projectId} className="border-t border-[var(--border-color)]">
+                              <td className="px-3 py-2 text-[var(--text-primary)] truncate max-w-[12rem]" title={row.label}>
+                                {row.label}
+                              </td>
+                              {renderCell('terminal', row.terminal, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-violet-500 transition-colors')}
+                              {renderCell('sandbox', row.sandbox, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-emerald-500 transition-colors')}
+                              {renderCell('summary', row.summary, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-blue-500 transition-colors')}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              )}
             </div>
 
             {/* サイクルP1〜P3-B: Capability 配布基盤（provider × kind の追加能力配布） */}

@@ -7,7 +7,8 @@ export const SHORTCUTS: Record<string, string> = {
   'm': 'machine:list',
   'p': 'project:list',
   // 's': 'status',  // 現在未使用
-  'r': 'recent',
+  'r': 'review',
+  'recent': 'recent', // r はレビューに譲り、作業履歴は明示コマンドで維持する
   'c': 'continue',  // 前回の接続先に再接続
   'x': 'clear',     // 会話履歴をクリア
   'e': 'exec',      // プラン実行開始
@@ -42,6 +43,7 @@ export const AI_TOOL_NAMES: Record<string, string> = {
   'codex': 'Codex CLI',
   'aider': 'Aider',
   'devin': 'Devin CLI',
+  'opencode': 'opencode CLI',
 };
 
 // =============================================================================
@@ -62,7 +64,7 @@ export interface ModelOption {
  * plan/exec モデル分離設定 (`l` コマンド・WebUI 設定ページ) が対象とする AI ツール。
  * aider は generic シェル起動のみでモデル指定 CLI 引数を持たないため対象外。
  */
-export type ModelSelectableAiTool = 'claude' | 'codex' | 'gemini' | 'devin';
+export type ModelSelectableAiTool = 'claude' | 'codex' | 'gemini' | 'devin' | 'opencode';
 
 /**
  * ツールごとのモデル選択肢カタログ。
@@ -213,6 +215,39 @@ export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
     { id: 'glm-5.3', name: 'GLM 5.3', description: '低コスト（$1.4/$0.26/$4.4 per MTok）' },
     { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', description: '最安クラス（$0.22/$0.01/$0.66 per MTok、1M ctx）' },
   ],
+  // opencode CLI 統合サイクル（2026-12-02）: opencode 自身のゲートウェイ（`opencode-go`＝有料枠、
+  // `opencode`＝無料枠）経由で各モデルファミリーを使う。id は `-m` にそのまま渡す `provider/model` 形式。
+  // 単価は `opencode models <provider> --verbose`（opencode v1.19.6）実測値（$/1M tokens）。
+  // 【重要】他ツールと同じ罠（カタログに実機未検証の ID を書いて事故った前例が複数回ある）を踏まないため、
+  // ここに載せた14件は全て実機疎通確認（`opencode run "..." -m <id> --format json` で exit 0・応答取得）
+  // を経てから追加した（本コミット時点での確認状況は devlog 参照）。
+  //
+  // モデルカタログ拡張サイクル（2026-12-03）: 無料枠 `opencode/*` も実機疎通確認で正常動作を確認済み
+  // （`opencode/deepseek-v4.1-flash-free` 等。前回サイクルの「contributor 限定等の制約があり不向き」
+  // は未検証のまま書いた推測で誤りだった。有料枠と別エンドポイント＝同一認証で問題なく通る）。
+  // 【重要な発見】`opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・
+  // `opencode-go/longcat-2.5` の3件は実機疎通確認で失敗したが、認証エラーでもモデル不在エラーでもなく
+  // `APIError`（statusCode 400）「This OpenCode Go model is hosted outside Europe and the United States.
+  // Select Global at https://opencode.ai/console/.../settings/privacy#regions to use it.」だった。
+  // これは opencode.ai コンソールの組織設定（プライバシー/リージョン、既定で EU/US 外ホストのモデルを
+  // ブロック）によるものでローカルの設定・認証ファイルとは無関係のため、この3件はカタログに追加しない
+  // （ユーザーがコンソール側でリージョンを Global に変更すれば使えるようになる。DevRelay 側の対応は不要）。
+  opencode: [
+    { id: 'opencode-go/glm-5.3-flash', name: 'GLM 5.3 Flash（既定候補）', description: '高速・低コスト（$0.15/$0.5 per MTok、1M ctx、variants: low/high/max）' },
+    { id: 'opencode-go/claude-haiku-5-5', name: 'Claude Haiku 5.5', description: '超低コスト（$0.1/$0.5 per MTok、1M ctx、variants: low/medium/high/xhigh/max）' },
+    { id: 'opencode-go/gpt-6-luna', name: 'GPT-6 Luna', description: '超低コスト（$0.1/$0.5 per MTok、1.05M ctx、variants: none/low/medium/high/xhigh/max）' },
+    { id: 'opencode-go/glm-5.3', name: 'GLM 5.3', description: 'バランス型（$1.4/$4.4 per MTok、1M ctx、variants: low/high/max）' },
+    { id: 'opencode-go/grok-4.7', name: 'Grok 4.7', description: '高性能（$2/$6 per MTok、500K ctx、variants: low/medium/high/xhigh）' },
+    { id: 'opencode-go/kimi-k3.1-pro', name: 'Kimi K3.1 Pro', description: '高性能・大容量context（$2/$10 per MTok、1,048,576 ctx、variants: low/high/max）' },
+    { id: 'opencode-go/hy4-flash', name: 'Hy4 Flash', description: '最安クラス（$0.07/$0.281 per MTok、1,048,576 ctx、variants: none/high）' },
+    { id: 'opencode-go/mimo-v2.6-flash', name: 'MiMo V2.6 Flash', description: '超低コスト（$0.14/$0.28 per MTok、1,048,576 ctx、variant指定不可）' },
+    { id: 'opencode-go/qwen3.8-flash', name: 'Qwen3.8 Flash', description: '低コスト（$0.15/$0.47 per MTok、1M ctx、variants: low/medium/xhigh）' },
+    { id: 'opencode-go/qwen4-max', name: 'Qwen4 Max', description: '高性能（$1.5/$4.5 per MTok、1M ctx、variants: low/high/xhigh）' },
+    { id: 'opencode-go/minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', description: '低コスト・大容量出力（$0.15/$0.6 per MTok、1M ctx/出力512K、variants: low/medium/high/xhigh/max、長文(>512K)は単価上昇）' },
+    { id: 'opencode-go/gemini-4-argon', name: 'Gemini 4 Argon', description: '最高性能クラス（$4/$20 per MTok、1,048,576 ctx、variants: low/medium/high）' },
+    { id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash（無料枠）', description: '無料（$0 per MTok、200K ctx、variants: low/high/max）' },
+    { id: 'opencode/seaglass-alpha-free', name: 'Seaglass Alpha（無料枠）', description: '無料・大容量context（$0 per MTok、1,048,576 ctx、variants: minimal/low/medium/high/xhigh/max）' },
+  ],
 };
 
 /**
@@ -236,7 +271,7 @@ export function isUnsafeModelId(value: string): boolean {
 
 /** ツール名が plan/exec モデル分離設定の対象かどうか判定 */
 export function isModelSelectableAiTool(aiTool: string): aiTool is ModelSelectableAiTool {
-  return aiTool === 'claude' || aiTool === 'codex' || aiTool === 'gemini' || aiTool === 'devin';
+  return aiTool === 'claude' || aiTool === 'codex' || aiTool === 'gemini' || aiTool === 'devin' || aiTool === 'opencode';
 }
 
 // Status emojis

@@ -48,6 +48,8 @@ model Organization {
   allowedIpRanges  String?             // IP アクセス制限（#285）: 許可 CIDR の JSON 配列文字列。null/空配列=制限なし
   aiModelDefaults  String?             // 組織AIデフォルト（#372）: <tool>_model_<mode> キーの JSON マップ文字列。null=未設定
   usageSignageToken String?  @unique  // Usage サイクル: ログイン不要のサイネージ URL の鍵。null=サイネージ無効
+  usageCaseMode    String?             // 案件タグ組織設定サイクル（2026-12-05）: 'hidden' / 'optional' / 'required'。
+                                        // null=未設定（環境変数 DEVRELAY_USAGE_CASE_MODE → 旧 DEVRELAY_USAGE_CASE_REQUIRED へフォールバック）
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
@@ -202,6 +204,8 @@ model Project {
   description  String?
   lastUsedAt   DateTime?
   terminalMode Boolean   @default(false)  // 端末インタフェースモード（PTY 経由で claude 起動）。新規プロジェクトはデフォルト無効
+  sandboxEnabled Boolean @default(false)  // サイクルSB-1b: Sandbox 実行（仮想アカウント+外向き通信制限、Windows+claude のみ）。既定無効
+  replySummaryEnabled Boolean @default(false)  // 要約スイッチサイクル（2026-11-28）: このプロジェクトで AI 回答契約（元文保存+本文要約+詳細リンク）を使うか。既定無効（プロジェクト単位でON）
   createdAt    DateTime  @default(now())
   deletedAt    DateTime? // ソフトデリート（#322）。Agent が projects.yaml で送ってこなくなったプロジェクトを非表示化。再出現で自動復活（null に戻る）
   // 高辻ナレッジ サイクル2: この案件で始まる会話の既定値（null = level 0・壁なし。D3）。
@@ -243,6 +247,8 @@ model TeamMember {
   team      Team     @relation(fields: [teamId], references: [id], onDelete: Cascade)
   projectId String
   project   Project  @relation(fields: [projectId], references: [id])
+  // この Team の一回限りレビューを担当する独立プロジェクト。Team ごとに最大 1 件（DB の部分 unique index）。
+  isReviewer Boolean @default(false)
   createdAt DateTime @default(now())
 
   // クロスユーザー Team（別ユーザーのプロジェクトを招待・承認して Team に入れる機能）の同意行。
@@ -374,6 +380,9 @@ model Session {
   projectId     String
   project       Project   @relation(fields: [projectId], references: [id])
   aiTool        String    @default("claude")
+  // 作成元。既存行と Web UI で作る通常スレッドは interactive、MCP の submit/ask は mcp。
+  // 既存データを推測で分類しないため、マイグレーションでは interactive を既定値として保存する。
+  origin        String    @default("interactive") // 'interactive' | 'mcp'
   status        String    @default("active") // active, ended
   startedAt     DateTime  @default(now())
   endedAt       DateTime?
@@ -429,6 +438,15 @@ model Session {
   // KnowledgeChunk / SupervisionAuditLog と同じ規約）。
   // userId は常に「宛先マシン所有者（= AI 実行・モデル・言語・課金・BuildLog・KnowledgeChunk の帰属先）」。
   requestedByUserId String?
+  // スレッド状態バッジ（プラン作成済み/実行済み/回答済み）: AI の文章を読まず、サーバー自身が
+  // 検知した事実だけを記録する（thread-state-rules.ts 参照）。どちらも「最初に到達した時刻」で
+  // 以後上書きしない（一度 exec したスレッドが後の雑談で巻き戻らないようにするため、
+  // コードは常に「既に値がある場合は更新しない」で運用する。列自体は上書き可能）。
+  // execCompletedAt: isExec な AI 応答が完了した時刻。null = まだ実行していない。
+  execCompletedAt DateTime?
+  // planReadyAt: AI 応答にプラン提示マーカー行（PLAN_MARKER_LINE）があった時刻。
+  // null = まだプランが提示されていない（または exec 済みで意味を持たない）。
+  planReadyAt     DateTime?
 
   messages       Message[]
   buildLogs      BuildLog[]
@@ -535,6 +553,15 @@ model Message {
   humanTextMeta      String?
   createdAt          DateTime      @default(now())
   files              MessageFile[] // 添付ファイル（入力 or 出力）
+  // 応答の書式サイクル（2026-11-23）: 公開共有リンク（ログイン不要、期限付き）。
+  // 発行は Discord/Telegram へ配信する AI 応答のみ（session-manager.ts finalizeProgress）。
+  // 期限切れは定期清掃で null に戻す（Message.content 本体は消さない）。
+  shareToken         String?       @unique
+  shareExpiresAt     DateTime?
+  // AI 回答契約サイクル（2026-11-23 第3版）: AI が境界行を書かなかった場合に、個人の AI
+  // プロバイダー設定で生成した人間向け要約（services/reply-summary.ts）。再取得のたびに
+  // 再要約しないためのキャッシュ。Message.content（全文）は書き換えない。
+  summary            String?
 
   @@index([sessionId, createdAt]) // MCP get_conversation_history 用（#272）
 }

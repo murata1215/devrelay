@@ -9,6 +9,7 @@ import {
   usageDisplayName,
   usageThreadTitle,
   isUsageSubscriptionExcluded,
+  decideUsageCaseMode,
 } from '../dist/services/usage-rules.js';
 
 test('isUsageEnabled: 既定 ON、"0" のときだけ OFF', () => {
@@ -52,4 +53,51 @@ test('isUsageSubscriptionExcluded: 既定 ON（サブスク除外）、"0" の�
   assert.equal(isUsageSubscriptionExcluded('1'), true);
   assert.equal(isUsageSubscriptionExcluded(''), true);
   assert.equal(isUsageSubscriptionExcluded('0'), false);
+});
+
+test('decideUsageCaseMode: 組織設定 > 新env > 旧env(1=required) > 既定optional', () => {
+  // 1. 組織設定が最優先（他がどうであっても）
+  assert.equal(
+    decideUsageCaseMode({ orgMode: 'hidden', envMode: 'required', legacyRequired: '1' }),
+    'hidden',
+  );
+  assert.equal(
+    decideUsageCaseMode({ orgMode: 'required', envMode: undefined, legacyRequired: undefined }),
+    'required',
+  );
+
+  // 2. 組織設定が無い（null/未設定/不正値）なら新 env
+  assert.equal(
+    decideUsageCaseMode({ orgMode: null, envMode: 'hidden', legacyRequired: '1' }),
+    'hidden',
+  );
+  assert.equal(
+    decideUsageCaseMode({ orgMode: undefined, envMode: 'optional', legacyRequired: undefined }),
+    'optional',
+  );
+  // 組織設定が不正な文字列でも次段へ（fail-open）
+  assert.equal(
+    decideUsageCaseMode({ orgMode: 'invalid', envMode: 'required', legacyRequired: undefined }),
+    'required',
+  );
+
+  // 3. 新 env も無ければ旧 env（'1' のときだけ required）
+  assert.equal(
+    decideUsageCaseMode({ orgMode: null, envMode: undefined, legacyRequired: '1' }),
+    'required',
+  );
+  assert.equal(
+    decideUsageCaseMode({ orgMode: null, envMode: undefined, legacyRequired: '0' }),
+    'optional',
+  );
+
+  // 4. どれも無ければ既定 optional（本サイクル導入前と同じ挙動）
+  assert.equal(
+    decideUsageCaseMode({ orgMode: null, envMode: undefined, legacyRequired: undefined }),
+    'optional',
+  );
+  assert.equal(
+    decideUsageCaseMode({ orgMode: undefined, envMode: 'invalid', legacyRequired: undefined }),
+    'optional',
+  );
 });

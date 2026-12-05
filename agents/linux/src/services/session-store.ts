@@ -16,6 +16,7 @@ const DEVIN_ATIF_USAGE_OFFSET_FILE = 'devin-atif-usage-offset.json';
 /** #368 Phase2a: Devin セッション作成時に使用したパーミッションモードを記録するファイル（resume 時のモード一致判定用） */
 const DEVIN_PERMISSION_MODE_FILE = 'devin-permission-mode';
 const CODEX_SESSION_FILE = 'codex-session-id';
+const OPENCODE_SESSION_FILE = 'opencode-session-id';
 const CONTEXT_USAGE_FILE = 'context-usage.json';
 
 /** セッションメタ情報（session ID + 前回のモード） */
@@ -516,6 +517,68 @@ export async function clearCodexSessionId(projectPath: string, agentScopeId?: st
     if (existsSync(filePath)) {
       await unlink(filePath);
       console.log(`🗑️ Cleared Codex session ID`);
+    }
+  } catch {
+    // 無視
+  }
+}
+
+// -----------------------------------------------------------------------------
+// opencode CLI セッション（sessionID）管理（2026-12-02 統合サイクル）
+// -----------------------------------------------------------------------------
+
+/**
+ * opencode セッション ID ファイルのパスを取得
+ */
+function getOpencodeSessionPath(projectPath: string, agentScopeId?: string): string {
+  return join(resolveScopeDir(projectPath, agentScopeId), OPENCODE_SESSION_FILE);
+}
+
+/**
+ * opencode セッション ID を読み込む（`opencode run --session <ID>` で継続に使用）
+ */
+export async function loadOpencodeSessionId(projectPath: string, agentScopeId?: string): Promise<string | null> {
+  const filePath = getOpencodeSessionPath(projectPath, agentScopeId);
+  try {
+    if (!existsSync(filePath)) return null;
+    const content = await readFile(filePath, 'utf-8');
+    const sessionId = content.trim();
+    if (sessionId) {
+      console.log(`📋 Loaded opencode session ID: ${sessionId}`);
+      return sessionId;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * opencode セッション ID を保存
+ */
+export async function saveOpencodeSessionId(projectPath: string, sessionId: string, agentScopeId?: string): Promise<void> {
+  const dirPath = resolveScopeDir(projectPath, agentScopeId);
+  const filePath = getOpencodeSessionPath(projectPath, agentScopeId);
+  try {
+    if (!existsSync(dirPath)) {
+      await mkdir(dirPath, { recursive: true });
+    }
+    await writeFile(filePath, sessionId, 'utf-8');
+    console.log(`💾 Saved opencode session ID: ${sessionId}`);
+  } catch (err) {
+    console.error(`❌ Could not save opencode session ID:`, (err as Error).message);
+  }
+}
+
+/**
+ * opencode セッション ID をクリア（`x` コマンドで使用）
+ */
+export async function clearOpencodeSessionId(projectPath: string, agentScopeId?: string): Promise<void> {
+  const filePath = getOpencodeSessionPath(projectPath, agentScopeId);
+  try {
+    if (existsSync(filePath)) {
+      await unlink(filePath);
+      console.log(`🗑️ Cleared opencode session ID`);
     }
   } catch {
     // 無視

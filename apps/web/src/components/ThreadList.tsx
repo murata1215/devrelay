@@ -4,6 +4,9 @@ import { getTabId } from '../lib/tab-id';
 import { sortThreadsDesc, deriveThreadLabel, isDefaultThread, isQuestionThread, isCancelledThread, applyThreadRename, upsertThread, resolveCreateTargetProjectId } from '../lib/thread-list-rules';
 import { decideThreadRowAction, decideThreadCreateButton } from './lite/lite-shell-rules';
 import { useLanguage } from '../contexts/LanguageContext';
+import { ThreadStateBadge } from './ThreadStateBadge';
+
+type ThreadOriginFilter = 'interactive' | 'mcp';
 
 /**
  * スレッド管理 サイクル3（WebUI）: プロジェクト内（または `projectId` 省略時はユーザーの全プロジェクト
@@ -133,9 +136,23 @@ export interface ThreadListProps {
   onRequestCreate?: (projectId: string) => void;
   /** `onRequestCreate` 使用時の作成中フラグ（呼び出し側が管理。classic の内部 `creating` の代わり） */
   createInFlight?: boolean;
+  /**
+   * スレッド宛先バグ根治サイクル（2026-11-30）: いまチャット窓が実際に表示しているスレッド
+   * （`Tab.historySessionId` 等）。`currentSessionId`（ハイライト）と食い違っている行をクリックした
+   * ときだけ再同期を許す（`decideThreadRowAction` 参照）。未指定なら従来どおりの判定
+   * （`/lite` の `readOnly` 経路は渡さないため挙動は不変）。
+   */
+  displayedSessionId?: string | null;
+  /**
+   * スレッド宛先バグ根治サイクル（2026-11-30）: サーバー switch を開始した瞬間（REST 応答を
+   * 待つ前）に呼ばれる。`web:session_info` が REST 応答より先に届くレースに対し、呼び出し側が
+   * 「ユーザー起点の切替である」と判定できるようにする（session-info-rules.ts の
+   * pendingSwitchSessionId）。未指定なら何もしない（後方互換）。
+   */
+  onSwitchStart?: (sessionId: string) => void;
 }
 
-export function ThreadList({ projectId, createProjectId, currentSessionId, onSelect, onCreate, refreshToken, collapsed, onToggleCollapse, readOnly = false, onLocalSelect, resolveProjectLabel, onRequestCreate, createInFlight = false }: ThreadListProps) {
+export function ThreadList({ projectId, createProjectId, currentSessionId, onSelect, onCreate, refreshToken, collapsed, onToggleCollapse, readOnly = false, onLocalSelect, resolveProjectLabel, onRequestCreate, createInFlight = false, displayedSessionId, onSwitchStart }: ThreadListProps) {
   /** 「＋新規」の作成先。`projectId` が無ければ `createProjectId` にフォールバックする（Lite シェル用）。
    * 一覧取得（横断表示かどうか）は生の `projectId` のまま判定するため、ここでは分けて扱う。 */
   const createTargetProjectId = resolveCreateTargetProjectId(projectId, createProjectId);
@@ -149,6 +166,8 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  /** 通常スレッドと MCP 経由スレッドをプロジェクト内で切り替える。 */
+  const [originFilter, setOriginFilter] = useState<ThreadOriginFilter>('interactive');
   const renameInputRef = useRef<HTMLInputElement>(null);
   /** stale closure 防止（並行フェッチ時に古い projectId の結果を捨てる） */
   const requestSeqRef = useRef(0);
@@ -159,7 +178,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
     setLoading(true);
     setError(false);
     try {
-      const { threads } = await threadsApi.list(projectId);
+      const { threads } = await threadsApi.list(projectId, undefined, originFilter);
       if (requestSeqRef.current !== seq) return; // stale response
       setItems(sortThreadsDesc(threads));
     } catch {
@@ -168,7 +187,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
     } finally {
       if (requestSeqRef.current === seq) setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, originFilter]);
 
   useEffect(() => {
     fetchThreads();
@@ -193,6 +212,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
         machineName: '',
         machineOnline: true,
         aiTool: '',
+        origin: 'interactive',
         status: 'active',
         lastActiveAt: new Date().toISOString(),
         firstUserMessage: null,
@@ -238,6 +258,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
     const action = decideThreadRowAction({
       sessionId: item.sessionId,
       currentSessionId,
+      displayedSessionId,
       readOnly,
       switching: switchingId !== null,
     });
@@ -247,6 +268,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
       return;
     }
     setSwitchingId(item.sessionId);
+    onSwitchStart?.(item.sessionId);
     try {
       const tabId = getTabId();
       const result = await sessionsApi.switchThread(item.sessionId, tabId);
@@ -256,7 +278,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
     } finally {
       setSwitchingId(null);
     }
-  }, [currentSessionId, switchingId, readOnly, onLocalSelect, onSelect]);
+  }, [currentSessionId, displayedSessionId, switchingId, readOnly, onLocalSelect, onSelect, onSwitchStart]);
 
   /** 改名開始 */
   const startRename = useCallback((e: MouseEvent, sessionId: string, currentTitle: string | null) => {
@@ -298,15 +320,26 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
   return (
     <div className="w-56 h-full shrink-0 border-r border-[var(--border-color)] bg-[var(--bg-secondary)] flex flex-col z-[35] md:z-auto">
       <div className="flex items-center justify-between px-3 py-2 border-b border-[var(--border-color)]">
-        <span className="text-xs font-semibold text-[var(--text-muted)]">{t('thread.panelTitle')}</span>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 min-w-0">
           <button
-            onClick={handleCreateClick}
-            disabled={createButtonState.disabled}
-            className="text-xs px-2 py-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-          >
-            {createButtonState.label === 'creating' ? t('thread.creating') : t('thread.new')}
-          </button>
+            onClick={() => setOriginFilter('interactive')}
+            className={`text-xs font-semibold px-1 py-0.5 rounded ${originFilter === 'interactive' ? 'bg-[var(--bg-selected)] text-[var(--text-primary)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}`}
+          >{t('thread.panelTitle')}</button>
+          <button
+            onClick={() => setOriginFilter('mcp')}
+            className={`text-xs font-semibold px-1 py-0.5 rounded ${originFilter === 'mcp' ? 'bg-[var(--bg-selected)] text-[var(--text-primary)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}`}
+          >MCP</button>
+        </div>
+        <div className="flex items-center gap-1">
+          {originFilter === 'interactive' && (
+            <button
+              onClick={handleCreateClick}
+              disabled={createButtonState.disabled}
+              className="text-xs px-2 py-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              {createButtonState.label === 'creating' ? t('thread.creating') : t('thread.new')}
+            </button>
+          )}
           {onToggleCollapse && (
             <button onClick={onToggleCollapse} title={t('thread.collapse')} className="text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1">
               <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor">
@@ -397,6 +430,7 @@ export function ThreadList({ projectId, createProjectId, currentSessionId, onSel
                 {isCancelledThread(item) && (
                   <span className="text-[10px] px-1 rounded bg-[var(--bg-hover)] text-[var(--text-faint)]">{t('thread.cancelled')}</span>
                 )}
+                <ThreadStateBadge item={item} />
                 {item.usageCase && (
                   // Usage 案件必須サイクル: スレッドの案件（コスト集計用）
                   <span className="text-[10px] px-1 rounded bg-sky-500/15 text-sky-600 truncate max-w-[8rem]" title={`案件: ${item.usageCase}`}>

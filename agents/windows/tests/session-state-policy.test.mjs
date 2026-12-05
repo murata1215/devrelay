@@ -258,6 +258,10 @@ test('isAiToolReadOnlyEnforceable: claude/codex は terminalMode=false で強制
   assert.equal(isAiToolReadOnlyEnforceable('codex', false), true);
 });
 
+test('isAiToolReadOnlyEnforceable: opencode は terminalMode=false で強制可能（2026-12-02 統合サイクル、OPENCODE_PERMISSION による構造的 deny）', () => {
+  assert.equal(isAiToolReadOnlyEnforceable('opencode', false), true);
+});
+
 test('isAiToolReadOnlyEnforceable: claude + terminalMode=true は強制不可（PTY 経由では --permission-mode plan が適用されない）', () => {
   assert.equal(isAiToolReadOnlyEnforceable('claude', true), false);
   assert.equal(isAiToolReadOnlyEnforceable('codex', true), false);

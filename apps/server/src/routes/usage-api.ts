@@ -31,15 +31,29 @@ import {
   totalUsage,
   USAGE_TIME_ZONE,
 } from '@devrelay/shared';
-import { isUsageEnabled, isUsageCaseRequired, isPlausibleSignageToken, parseSignageInnerAxis, USAGE_SIGNAGE_CACHE_MS } from '../services/usage-rules.js';
+import { isUsageEnabled, decideUsageCaseMode, isPlausibleSignageToken, parseSignageInnerAxis, USAGE_SIGNAGE_CACHE_MS } from '../services/usage-rules.js';
 import {
   resolveUsageScope,
+  resolveOrgUsageCaseMode,
   orgMemberUserIds,
   loadUsageRows,
   loadUsageLabelOptions,
   loadUsageMembers,
   clearUsageCache,
 } from '../services/usage-service.js';
+
+/**
+ * 案件タグ組織設定サイクル（2026-12-05）: 閲覧者（viewerUserId）の実効モードを決める。
+ * 組織設定 → 新 env → 旧 env → 既定 optional の優先順位は `decideUsageCaseMode()` に委譲する。
+ */
+async function resolveUsageCaseModeForViewer(viewerUserId: string) {
+  const orgMode = await resolveOrgUsageCaseMode(viewerUserId);
+  return decideUsageCaseMode({
+    orgMode,
+    envMode: process.env.DEVRELAY_USAGE_CASE_MODE,
+    legacyRequired: process.env.DEVRELAY_USAGE_CASE_REQUIRED,
+  });
+}
 
 function sendUsageDisabled(reply: FastifyReply) {
   return reply.status(404).send({ error: 'Usage is disabled (DEVRELAY_USAGE=0)' });
@@ -130,14 +144,18 @@ export async function usageApiRoutes(app: FastifyInstance) {
     // @ts-ignore
     const viewerUserId = request.user.id as string;
     // 候補は自分が付けた案件だけ（組織全員分を出すと他人の案件で埋まるため。Usage 画面の絞り込みは組織全体のまま）
-    const options = await loadUsageLabelOptions([viewerUserId]);
-    return { options: options.cases, required: isUsageCaseRequired(process.env.DEVRELAY_USAGE_CASE_REQUIRED) };
+    const [options, mode] = await Promise.all([
+      loadUsageLabelOptions([viewerUserId]),
+      resolveUsageCaseModeForViewer(viewerUserId),
+    ]);
+    return { options: options.cases, required: mode === 'required', mode };
   });
 
   // ========================================
   // GET /api/usage/sessions/:sessionId/case — チャット入力欄の上の案件欄用
   // 見られるのはスレッドの持ち主と同じ組織のメンバー。editable は持ち主 or 同組織 admin。
-  // required は DEVRELAY_USAGE_CASE_REQUIRED=1 のとき true（WebUI だけが送信を止める）
+  // mode は閲覧者（viewerUserId）自身の組織設定・環境変数から決まる（`decideUsageCaseMode()`）。
+  // required は mode === 'required' のとき true（WebUI だけが送信を止める）
   // ========================================
   app.get('/api/usage/sessions/:sessionId/case', async (request, reply) => {
     if (!isUsageEnabled(process.env.DEVRELAY_USAGE)) return sendUsageDisabled(reply);
@@ -160,12 +178,16 @@ export async function usageApiRoutes(app: FastifyInstance) {
     }
 
     // 候補は閲覧者自身が付けた案件だけ
-    const options = await loadUsageLabelOptions([viewerUserId]);
+    const [options, mode] = await Promise.all([
+      loadUsageLabelOptions([viewerUserId]),
+      resolveUsageCaseModeForViewer(viewerUserId),
+    ]);
     return {
       sessionId,
       caseName: session.usageCase ?? null,
       options: options.cases,
-      required: isUsageCaseRequired(process.env.DEVRELAY_USAGE_CASE_REQUIRED),
+      required: mode === 'required',
+      mode,
       editable,
     };
   });

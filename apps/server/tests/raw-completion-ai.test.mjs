@@ -10,8 +10,10 @@ import {
   resolveRawAi,
   decideRawAiGate,
   validateRawCodexModel,
+  resolveRawEffort,
+  decideRawEffortGate,
 } from '../dist/services/raw-completion-ai.js';
-import { AI_MODEL_CATALOG } from '@devrelay/shared';
+import { AI_MODEL_CATALOG, RAW_EFFORTS } from '@devrelay/shared';
 
 // ---- isRawAi ----
 
@@ -163,4 +165,51 @@ test('validateRawCodexModel: Claude 側の許可リストには一切影響し�
   // （catalogIds を呼び出し元が変えれば Claude 用にも使い回せるが、本関数は Codex 専用として呼ばれる想定）
   const result = validateRawCodexModel('claude-opus-5', CATALOG_IDS);
   assert.equal(result.ok, false);
+});
+
+// ---- resolveRawEffort（09-25 サイクル: effort 指定）----
+
+test('resolveRawEffort: 未指定・null・空文字は ok:true, effort:undefined（後方互換）', () => {
+  assert.deepEqual(resolveRawEffort(undefined, RAW_EFFORTS), { ok: true, effort: undefined });
+  assert.deepEqual(resolveRawEffort(null, RAW_EFFORTS), { ok: true, effort: undefined });
+  assert.deepEqual(resolveRawEffort('', RAW_EFFORTS), { ok: true, effort: undefined });
+});
+
+test('resolveRawEffort: 許可された5値はすべて ok', () => {
+  for (const value of RAW_EFFORTS) {
+    assert.deepEqual(resolveRawEffort(value, RAW_EFFORTS), { ok: true, effort: value });
+  }
+  assert.deepEqual(RAW_EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max']);
+});
+
+test('resolveRawEffort: 許可リスト外の値は ok:false（Codex API が非対応と確認済みの none/minimal/ultra 含む）', () => {
+  for (const invalid of ['none', 'minimal', 'ultra', 'LOW', 'Low', 'bogus']) {
+    const result = resolveRawEffort(invalid, RAW_EFFORTS);
+    assert.equal(result.ok, false, `expected NG for ${JSON.stringify(invalid)}`);
+    assert.match(result.error, /Invalid effort/);
+  }
+});
+
+test('resolveRawEffort: 数値・オブジェクト等の非文字列も不正値扱い', () => {
+  assert.equal(resolveRawEffort(123, RAW_EFFORTS).ok, false);
+  assert.equal(resolveRawEffort({}, RAW_EFFORTS).ok, false);
+  assert.equal(resolveRawEffort(['low'], RAW_EFFORTS).ok, false);
+});
+
+// ---- decideRawEffortGate ----
+
+test('decideRawEffortGate: effort 未指定なら capability 不問で常に ok', () => {
+  assert.deepEqual(decideRawEffortGate({ effort: undefined, hasEffortCapability: false }), { ok: true });
+  assert.deepEqual(decideRawEffortGate({ effort: undefined, hasEffortCapability: true }), { ok: true });
+});
+
+test('decideRawEffortGate: effort 指定 + capability 申告済みなら ok', () => {
+  const result = decideRawEffortGate({ effort: 'low', hasEffortCapability: true });
+  assert.deepEqual(result, { ok: true });
+});
+
+test('decideRawEffortGate: effort 指定 + capability 未申告なら NG（自動フォールバック禁止）', () => {
+  const result = decideRawEffortGate({ effort: 'low', hasEffortCapability: false });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /raw-completion effort|'u'/);
 });

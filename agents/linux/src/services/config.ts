@@ -25,6 +25,7 @@ export interface AgentConfig {
       /** #277: ATIF ステップ数上限。未設定/0=無効（--export 対応版のみ機能） */
       maxSteps?: number;
     };
+    opencode?: { command: string };
   };
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   proxy?: ProxyConfig;  // プロキシ設定（オプション）
@@ -42,6 +43,31 @@ export interface AgentConfig {
    * 一覧送信の対象から除外する。false にすると従来どおり yaml の内容をそのまま送信する。
    */
   projectExistenceFilter?: boolean;
+  /**
+   * サイクル SB-1a-1: Sandbox 実行（仮想アカウント + 外向き通信制限、Windows + claude のみ）の
+   * マシン単位のローカル設定。
+   *
+   * サイクル SB-1a-2 でチャット経路（`ai-runner.ts` の単一判定点、`decideSandboxTarget()`）にも
+   * 配線した。`projects` は「このマシンで Sandbox 実行の対象にするプロジェクトの絶対パス」を
+   * 兼ねる（`devrelay sandbox status`/`selftest` の対象確認にも、チャットでの実際の起動判定にも
+   * 同じキーを使う。SB-1a-1 時点で検討した `selftestProjects` への改名は行わない — selftest は
+   * `--project` で明示指定するため改名の必要が無く、キー名を増やすと混乱するため）。
+   * 空/未設定なら全ターンが対象外（既定）。SB-1b で `Project.sandbox`（DB・プロジェクト単位）を
+   * 導入する際は、本フィールドと DB のどちらが優先かを別途 Plan で決める。
+   */
+  sandbox?: {
+    /** このマシンで Sandbox 実行の対象にするプロジェクトの絶対パス一覧（未設定/空なら対象外） */
+    projects?: string[];
+    /** `host` または `host:port` 形式。未指定なら `DEFAULT_SANDBOX_ALLOWLIST` を使う */
+    allowlist?: string[];
+    /**
+     * サイクル SB-2.1: Sandbox から直接 TCP で通信してよい宛先（`"ip:port"` 形式、`/32` の IPv4
+     * のみ、上限 20 件）。`sandbox.allowlist`（ドメイン宛・中継プロキシ経由）とは別物で、
+     * テスト DB 等への直接通信をファイアウォールのルールとして PC 単位で許可する。
+     * 未設定/空なら従来どおり何も通さない（既定）。
+     */
+    allowDestinations?: string[];
+  };
 }
 
 export interface ProjectConfig {
@@ -116,6 +142,7 @@ export async function loadConfig(): Promise<AgentConfig> {
       proxy: config.proxy,  // プロキシ設定を読み込み
       projectOwnerFilter: config.projectOwnerFilter,  // 未設定なら undefined（呼び出し側で !== false 判定 → 既定 true）
       projectExistenceFilter: config.projectExistenceFilter,  // 未設定なら undefined（呼び出し側で !== false 判定 → 既定 true）
+      sandbox: config.sandbox,  // サイクル SB-1a-1: Sandbox 実行のローカル設定（未配線）
     };
   } catch (err) {
     // Return default config
@@ -144,6 +171,7 @@ const KNOWN_AI_TOOLS: { name: AiTool; command: string }[] = [
   { name: 'codex', command: 'codex' },
   { name: 'aider', command: 'aider' },
   { name: 'devin', command: 'devin' },
+  { name: 'opencode', command: 'opencode' },
 ];
 
 /**
@@ -239,4 +267,48 @@ export function getLogDir() {
  */
 export function getBinDir() {
   return path.join(CONFIG_DIR, 'bin');
+}
+
+/**
+ * サイクル SB-1a-1: Sandbox トークン（`claude setup-token` で発行した専用トークン）の保存先。
+ * 書き込み後は `icacls /inheritance:r /grant <本人>:(R,W)` で開発者本人のみに制限する
+ * （`devrelay sandbox set-token` が行う）。
+ */
+export function getSandboxTokenPath() {
+  return path.join(CONFIG_DIR, 'sandbox-token');
+}
+
+/**
+ * サイクル SB-1a-1: Sandbox Host（管理者用インストールスクリプトが作成）の共有ディレクトリ。
+ * 秘密鍵は仮想アカウントのみが読める DACL、公開鍵は誰でも読める（Agent はここから公開鍵だけ読む）。
+ * win32 専用パス固定（Sandbox は Windows 専用機能のため、他 OS での呼び出しは呼び出し側の誤り）。
+ */
+export function getSandboxProgramDataDir() {
+  return 'C:\\ProgramData\\devrelay\\sandbox';
+}
+
+/** Sandbox Host の公開鍵ファイルパス（署名検証に使う。誰でも読める） */
+export function getSandboxPublicKeyPath() {
+  return `${getSandboxProgramDataDir()}\\host-key.pub`;
+}
+
+/** 仮想アカウント専用の固定ホームディレクトリ（HOME/APPDATA/TEMP 等を固定する先） */
+export function getSandboxHomeDir() {
+  return `${getSandboxProgramDataDir()}\\home`;
+}
+
+/**
+ * サイクル SB-2.1: 許可リスト（IP とポート）の要求ファイル置き場。開発者（本人）が書ける
+ * ACL（インストールスクリプトが設定）。Sandbox の身元には ACE を与えない。
+ */
+export function getSandboxAllowRequestPath() {
+  return `${getSandboxProgramDataDir()}\\allowlist-request\\request.json`;
+}
+
+/**
+ * サイクル SB-2.1: 許可リスト（IP とポート）の反映結果ファイル。SYSTEM と管理者のみが書ける
+ * ACL（開発者は読み取りのみ）。Agent はここを読んで設定との一致を判定する。
+ */
+export function getSandboxAllowStatePath() {
+  return `${getSandboxProgramDataDir()}\\allowlist-result\\state.json`;
 }

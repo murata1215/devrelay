@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { settings, platforms, services, agreementTemplate, allowedTools, tokens as tokensApi, org as orgApi, type LinkedPlatform, type ServiceStatus, type AgreementTemplateResponse, type AllowedToolsResponse, type OrgMember, type OrgActivity, type OrgRole, type OrgAuditLogEntry, type OrgAiModelDefaults, type PersonalAccessTokenInfo } from '../lib/api';
+import { settings, platforms, services, agreementTemplate, allowedTools, tokens as tokensApi, org as orgApi, type LinkedPlatform, type ServiceStatus, type AgreementTemplateResponse, type AllowedToolsResponse, type OrgMember, type OrgActivity, type OrgRole, type OrgAuditLogEntry, type OrgAiModelDefaults, type PersonalAccessTokenInfo, type UsageCaseMode } from '../lib/api';
 // #310: vite.config.ts の resolve.alias で @devrelay/shared を
 // packages/shared/src/index.ts（TS ソース）に直接向けているため、
 // 通常の named import で問題ない（CJS interop が発生しないため）。
@@ -114,13 +114,18 @@ const PROVIDER_SELECTS: ProviderSelectDef[] = [
     label: 'Org Summary（統制）',
     description: '配下メンバーの活動要約に使用（未設定時は Build Summary の設定を流用）',
   },
+  {
+    key: 'reply_summary_provider',
+    label: '返事の要約',
+    description: 'AI の返事を人間向けに要約し、詳細をリンクに分ける（未設定時は Build Summary の設定を流用）',
+  },
 ];
 
 /**
  * AI モデル選択の対象ツール一覧（#309: claude 専用から拡張）。
  * aider は generic シェル起動のみでモデル指定 CLI 引数を持たないため対象外（server 側と同じ扱い）。
  */
-const MODEL_SELECTABLE_AI_TOOLS: ModelSelectableAiTool[] = ['claude', 'codex', 'gemini', 'devin'];
+const MODEL_SELECTABLE_AI_TOOLS: ModelSelectableAiTool[] = ['claude', 'codex', 'gemini', 'devin', 'opencode'];
 
 /** ツール + モード（plan/exec）から UserSettings キーを生成（server の modelSettingKey と同じ規則） */
 const modelSettingKey = (tool: ModelSelectableAiTool, mode: 'plan' | 'exec'): string => `${tool}_model_${mode}`;
@@ -183,6 +188,10 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
   const [ipRanges, setIpRanges] = useState<string[]>([]);
   const [currentIp, setCurrentIp] = useState('');
   const [newIpRange, setNewIpRange] = useState('');
+  // 案件タグ組織設定（2026-12-05）: orgMode は組織の明示設定（null=サーバー既定に従う）、
+  // effectiveMode は実際に適用される値（組織設定 → 環境変数 → 既定 optional）
+  const [usageCaseOrgMode, setUsageCaseOrgMode] = useState<UsageCaseMode | null>(null);
+  const [usageCaseEffectiveMode, setUsageCaseEffectiveMode] = useState<UsageCaseMode>('optional');
   // ロゴプレビュー用のキャッシュバスター
   const [logoBust, setLogoBust] = useState(Date.now());
 
@@ -195,6 +204,7 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
     orgApi.activity().then((r) => setActivity(r.activity)).catch(() => { /* ignore */ });
     orgApi.auditLog().then((r) => setAuditLogs(r.logs)).catch(() => { /* ignore */ });
     orgApi.getIpRanges().then((r) => { setIpRanges(r.allowedIpRanges); setCurrentIp(r.currentIp); }).catch(() => { /* ignore */ });
+    orgApi.getUsageCase().then((r) => { setUsageCaseOrgMode(r.orgMode); setUsageCaseEffectiveMode(r.mode); }).catch(() => { /* ignore */ });
   }, [isAdmin, organization?.orgCode]);
 
   const flash = (message: string, isError = false) => {
@@ -408,6 +418,19 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
     persistIpRanges(ipRanges.filter((r) => r !== range));
   };
 
+  /** 案件タグの組織設定を変更する（2026-12-05）。null で「サーバー既定に従う」に戻す */
+  const handleSetUsageCaseMode = async (mode: UsageCaseMode | null) => {
+    setBusy(true);
+    try {
+      const r = await orgApi.setUsageCase(mode);
+      setUsageCaseOrgMode(r.orgMode);
+      setUsageCaseEffectiveMode(r.mode);
+      flash('案件タグの設定を更新しました');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '保存に失敗しました', true);
+    } finally { setBusy(false); }
+  };
+
   const inputCls = 'w-full px-3 py-2 bg-[var(--bg-base)] border border-[var(--border-color)] rounded text-[var(--text-primary)] text-sm';
   const btnPrimary = 'px-4 py-2 bg-[var(--accent-blue)] text-white rounded text-sm font-medium disabled:opacity-50';
 
@@ -533,6 +556,41 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddIpRange(); } }}
               />
               <button onClick={handleAddIpRange} disabled={busy || !newIpRange.trim()} className={btnPrimary}>追加</button>
+            </div>
+          </div>
+
+          {/* 案件タグ（2026-12-05）: チャット入力欄の上の「🏷 案件」欄の扱いを組織単位で選ぶ */}
+          <div>
+            <label className="block text-sm font-medium text-[var(--text-secondary)] mb-2">案件タグ</label>
+            <p className="text-xs text-[var(--text-faint)] mb-2">
+              チャット入力欄の上の「🏷 案件」欄（コスト集計用のタグ）を、この組織でどう扱うか選べます。<br />
+              現在の実際の適用値: <strong className="text-[var(--text-secondary)]">
+                {usageCaseEffectiveMode === 'hidden' ? '使わない' : usageCaseEffectiveMode === 'required' ? '必須' : '任意'}
+              </strong>
+              {usageCaseOrgMode === null && <span>（サーバー既定に従っています）</span>}
+            </p>
+            <div className="space-y-1.5">
+              {([
+                { value: null, label: 'サーバー既定に従う', desc: '組織での指定なし。サーバーの環境変数設定（未設定なら「任意」）に従います' },
+                { value: 'hidden' as const, label: '使わない', desc: '「🏷 案件」欄自体を表示しません' },
+                { value: 'optional' as const, label: '任意', desc: '欄を表示しますが、空のままでも送信できます' },
+                { value: 'required' as const, label: '必須', desc: '欄を表示し、案件が空のスレッドでは AI への送信を止めます（コマンドは止めません）' },
+              ]).map((opt) => (
+                <label key={opt.label} className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="usage-case-mode"
+                    className="mt-1"
+                    checked={usageCaseOrgMode === opt.value}
+                    disabled={busy}
+                    onChange={() => handleSetUsageCaseMode(opt.value)}
+                  />
+                  <span>
+                    <span className="text-sm text-[var(--text-primary)]">{opt.label}</span>
+                    <span className="block text-xs text-[var(--text-faint)]">{opt.desc}</span>
+                  </span>
+                </label>
+              ))}
             </div>
           </div>
 
@@ -836,6 +894,10 @@ export function SettingsPage() {
   const [orgAiDefaults, setOrgAiDefaults] = useState<OrgAiModelDefaults>({});
   const [orgAiCanOverride, setOrgAiCanOverride] = useState(true);
   const [orgAiLoaded, setOrgAiLoaded] = useState(false);
+  // 組織プロバイダー強制サイクル: キルスイッチ（DEVRELAY_ORG_PROVIDER_DEFAULTS）の状態。
+  // false のときはプロバイダー側のロック表示（🔒 組織既定・disabled）を一切出してはいけない
+  // （実際には効いていないロックを画面が表示する嘘を防ぐ）。モデル側には影響しない。
+  const [orgProviderControlEnabled, setOrgProviderControlEnabled] = useState(true);
   // 組織デフォルト編集（admin のみ）のカスタム入力ドラフト
   const [orgModelCustomDrafts, setOrgModelCustomDrafts] = useState<Record<string, string>>({});
 
@@ -844,10 +906,12 @@ export function SettingsPage() {
       const r = await orgApi.getAiDefaults();
       setOrgAiDefaults(r.aiModelDefaults);
       setOrgAiCanOverride(r.canOverrideAiSettings);
+      setOrgProviderControlEnabled(r.providerControlEnabled);
     } catch {
       // 組織未所属（404）等はロック無しとして扱う
       setOrgAiDefaults({});
       setOrgAiCanOverride(true);
+      setOrgProviderControlEnabled(true);
     } finally {
       setOrgAiLoaded(true);
     }
@@ -858,6 +922,15 @@ export function SettingsPage() {
 
   /** 表示・編集に使う実効値（ロック中は組織既定を優先表示） */
   const effectiveModelValue = (key: string): string => (isModelKeyLocked(key) ? orgAiDefaults[key] : (data[key] || ''));
+
+  /** 指定の AI プロバイダー設定キーが組織AIデフォルトでロックされているか（組織プロバイダー強制サイクル）。
+   * キルスイッチが OFF のときは常に false（モデル側の isModelKeyLocked とは別に判定する）。 */
+  const isProviderKeyLocked = (key: string): boolean => orgProviderControlEnabled && isModelKeyLocked(key);
+
+  /** プロバイダー選択の表示・編集に使う実効値（ロック中は組織既定を優先表示、PROVIDER_OPTIONS に
+   * 無い値にならないよう常に 'none' にフォールバックする） */
+  const effectiveProviderValue = (key: string): string =>
+    (isProviderKeyLocked(key) ? orgAiDefaults[key] : data[key]) || 'none';
 
   // Bot Token 入力
   const [discordToken, setDiscordToken] = useState('');
@@ -1433,6 +1506,43 @@ export function SettingsPage() {
           {data.managerRedirect === 'true' ? t('common.enabled') : t('common.disabled')}
         </label>
       </div>
+      <div className="bg-[var(--bg-secondary)] rounded-lg p-6">
+        <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-2">{t('settings.shareTtl.title')}</h2>
+        <p className="text-[var(--text-muted)] text-sm mb-4">{t('settings.shareTtl.description')}</p>
+        <div className="flex items-center gap-2">
+          <input
+            type="number"
+            min={1}
+            max={365}
+            placeholder={t('settings.shareTtl.placeholder')}
+            aria-label={t('settings.shareTtl.title')}
+            defaultValue={data.response_share_ttl_days ?? ''}
+            disabled={saving === 'response_share_ttl_days'}
+            onBlur={async (event) => {
+              const raw = event.target.value.trim();
+              setError('');
+              setSuccess('');
+              setSaving('response_share_ttl_days');
+              try {
+                if (!raw) {
+                  await settings.delete('response_share_ttl_days');
+                  setData((prev) => ({ ...prev, response_share_ttl_days: '' }));
+                } else {
+                  await settings.update('response_share_ttl_days', raw);
+                  setData((prev) => ({ ...prev, response_share_ttl_days: raw }));
+                }
+                setSuccess(t('settings.shareTtl.saved'));
+              } catch {
+                setError(t('settings.shareTtl.saveFailed'));
+              } finally {
+                setSaving(null);
+              }
+            }}
+            className="w-28 bg-[var(--input-bg)] text-[var(--text-primary)] rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent-blue)] disabled:opacity-50"
+          />
+          <span className="text-sm text-[var(--text-muted)]">{t('settings.shareTtl.unit')}</span>
+        </div>
+      </div>
       </div>
 
       {/* Enterprise（組織）Section */}
@@ -1627,33 +1737,103 @@ export function SettingsPage() {
         )}
       </div>
 
-      {/* AI Provider Settings Section — 機能ごとのプロバイダー選択 */}
+      {/* AI Provider Settings Section — 機能ごとのプロバイダー選択 + 組織デフォルト2カラム化（組織プロバイダー強制サイクル） */}
       <div hidden={activeTab !== 'ai'} className="bg-[var(--bg-secondary)] rounded-lg p-6">
         <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4">AI Provider Settings</h2>
-        <p className="text-[var(--text-muted)] text-sm mb-6">
+        <p className="text-[var(--text-muted)] text-sm mb-4">
           Select which AI provider to use for each feature. The corresponding API key must be configured above.
         </p>
 
-        <div className="space-y-6">
-          {PROVIDER_SELECTS.map((field) => (
-            <div key={field.key}>
-              <label className="block text-sm font-medium text-[var(--text-secondary)] mb-1">
-                {field.label}
-              </label>
-              <p className="text-[var(--text-faint)] text-xs mb-2">{field.description}</p>
-              <select
-                value={data[field.key] || 'none'}
-                onChange={(e) => handleProviderChange(field.key, e.target.value)}
-                className="w-full sm:w-64 px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-color)] rounded text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-blue)]"
-              >
-                {PROVIDER_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+        {orgProviderControlEnabled && orgAiLoaded && !!orgInfo && !orgAiCanOverride && (
+          <div className="mb-6 px-3 py-2 rounded bg-[var(--bg-base)] border border-[var(--border-color)] text-xs text-[var(--text-muted)]">
+            🔒 この組織では AI プロバイダー設定が管理者によりロックされています。組織デフォルトが設定されている項目は変更できません。個別に変更を許可するよう管理者に依頼してください。
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+          {/* 左カラム: 個人設定 */}
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-4">個人設定</h3>
+            <div className="space-y-6">
+              {PROVIDER_SELECTS.map((field) => {
+                const locked = isProviderKeyLocked(field.key);
+                return (
+                  <div key={field.key}>
+                    <label className="block text-sm font-medium text-[var(--text-secondary)] mb-1">
+                      {field.label}
+                      {locked && <span className="ml-2 text-xs text-[var(--text-faint)]">🔒 組織既定</span>}
+                    </label>
+                    <p className="text-[var(--text-faint)] text-xs mb-2">{field.description}</p>
+                    <select
+                      value={effectiveProviderValue(field.key)}
+                      disabled={locked}
+                      onChange={(e) => handleProviderChange(field.key, e.target.value)}
+                      className="w-full sm:w-64 px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-color)] rounded text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-blue)] disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      {PROVIDER_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
             </div>
-          ))}
+          </div>
+
+          {/* 右カラム: 組織デフォルト（組織プロバイダー強制サイクル） */}
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-4">組織デフォルト</h3>
+            {!orgInfo ? (
+              <p className="text-sm text-[var(--text-faint)]">組織に所属していないため、組織デフォルトは適用されません。</p>
+            ) : !orgProviderControlEnabled ? (
+              <p className="text-sm text-[var(--text-faint)]">このサーバーでは AI プロバイダーの組織強制が無効化されています（管理者向け: `DEVRELAY_ORG_PROVIDER_DEFAULTS=0`）。</p>
+            ) : orgInfo.role === 'admin' ? (
+              <>
+                <p className="text-[var(--text-faint)] text-xs mb-4">
+                  ここで設定した値が、個別許可のないメンバーの既定値になります（未設定のメンバーにも適用されます）。メンバーごとの個別許可は Enterprise タブから設定できます。
+                </p>
+                <div className="space-y-6">
+                  {PROVIDER_SELECTS.map((field) => (
+                    <div key={field.key}>
+                      <label className="block text-sm font-medium text-[var(--text-secondary)] mb-1">{field.label}</label>
+                      <select
+                        value={orgAiDefaults[field.key] || ''}
+                        onChange={(e) => handleOrgAiDefaultChange(field.key, e.target.value)}
+                        className="w-full sm:w-64 px-3 py-2 bg-[var(--input-bg)] border border-[var(--border-color)] rounded text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-blue)]"
+                      >
+                        <option value="">(未設定) — 個人設定に従う</option>
+                        {PROVIDER_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-[var(--text-faint)] text-xs mb-4">
+                  組織管理者が設定したデフォルトです。
+                  {orgAiCanOverride ? '個別に上書きが許可されているため、左の個人設定が優先されます。' : '変更するには管理者に個別許可を依頼してください。'}
+                </p>
+                <div className="space-y-1 text-sm">
+                  {PROVIDER_SELECTS.map((field) => {
+                    const v = orgAiDefaults[field.key];
+                    return (
+                      <div key={field.key} className="flex items-center justify-between gap-4 text-[var(--text-secondary)]">
+                        <span>{field.label}</span>
+                        <span className="text-[var(--text-faint)] truncate">{v || '(未設定)'}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

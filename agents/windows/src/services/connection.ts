@@ -25,8 +25,10 @@ import type {
   HistoryExportRequestPayload,
   AiListPayload,
   AiSwitchPayload,
-  AiCancelPayload
+  AiCancelPayload,
+  ServerRestartingPayload
 } from '@devrelay/shared';
+import { decideOutboxAction, trimOutbox, type OutboxEntry } from './outbox-rules.js';
 import archiver from 'archiver';
 import { PassThrough } from 'stream';
 import { readdirSync } from 'fs';
@@ -39,7 +41,7 @@ import { decideResume } from './resume-priority.js';
 // （サーバーが statePolicy を送らない限り isEphemeral の二値判定と完全に同じ結果になる）
 import { isEphemeralSession, resolveSessionStatePolicy, isAiToolReadOnlyEnforceable } from './session-scope.js';
 import { stripProgressMarkers } from './history-compaction.js';
-import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId } from './session-store.js';
+import { loadClaudeSessionId, clearClaudeSessionId, clearDevinSessionId, clearDevinModel, clearDevinAtifStepOffset, clearDevinPermissionMode, clearCodexSessionId, clearOpencodeSessionId } from './session-store.js';
 import { buildDevinPlanPreamble } from './devin-plan-prompt.js';
 import { isGitRepo, captureBaseline, restoreToBaseline, type PorcelainEntry } from './git-guard.js';
 import { loadLastAiTool, saveLastAiTool } from './agent-state.js';
@@ -48,6 +50,7 @@ import {
   beginOutputTurn,
   collectTurnOutputFiles,
   buildOutputDirInstruction,
+  buildSkippedOutputNotice,
   PLAN_MODE_INSTRUCTION,
   EXEC_MODE_INSTRUCTION,
   DEVRELAY_AGREEMENT_MARKER,
@@ -103,6 +106,12 @@ let reconnectAttempts = 0;
 let lastConnectedAt = 0;
 /** サーバーがプロトコルバージョン不足で接続拒否した場合 true（再接続ループを停止） */
 let protocolUpdateRequired = false;
+/**
+ * 再起動耐性サイクル（2026-11-25）: `server:restarting` を受けたら true にし、次の close で
+ * 指数バックオフを使わず短い固定待ちで再接続する（サーバーはもう予告どおり落ちることが
+ * 分かっているため、通常の切断と違って「少し待って様子を見る」必要が無い）。
+ */
+let expectRestart = false;
 
 /** 接続監視タイマーを解除する（open / close / error / disconnect の各経路で呼ぶ） */
 function clearConnectWatchdog() {
@@ -379,6 +388,10 @@ function handleServerMessage(message: ServerToAgentMessage, config: AgentConfig)
         if (message.payload.machineId) {
           currentMachineId = message.payload.machineId;
           log.info(`Authentication successful (machineId: ${currentMachineId})`);
+          // 再起動耐性サイクル: サーバーが参加者を復元済み（agent-manager.ts の
+          // restoreSessionParticipantsForMachine()）になったこの時点で、切断中に積んだ
+          // outbox をフラッシュする（完了報告・ツール承認要求がここで初めて再送される）。
+          flushOutbox();
         } else {
           log.info('Authentication successful');
         }
@@ -465,6 +478,13 @@ function handleServerMessage(message: ServerToAgentMessage, config: AgentConfig)
 
     case 'server:ai:cancel':
       handleAiCancel(message.payload);
+      break;
+
+    case 'server:restarting':
+      // 再起動耐性サイクル: サーバーがまだ正常稼働しているうちに届く予告。次の close で
+      // 即再接続する（バックオフを進めない）。届かなくても無期限リトライが代わりに復帰させる。
+      log.info(`Server is restarting (notice=${(message.payload as ServerRestartingPayload).noticeMs}ms), will reconnect promptly`);
+      expectRestart = true;
       break;
   }
 }
@@ -665,6 +685,7 @@ export async function handleConversationClear(payload: { sessionId: string; proj
     await clearDevinAtifStepOffset(projectPath, agentScopeId);
     await clearDevinPermissionMode(projectPath, agentScopeId);
     await clearCodexSessionId(projectPath, agentScopeId);
+    await clearOpencodeSessionId(projectPath, agentScopeId); // opencode CLI 統合サイクル（2026-12-02）
 
     // 4. メモリ内の履歴とセッション ID もクリア
     const sessionInfo = sessionInfoMap.get(sessionId);
@@ -998,28 +1019,29 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
 
   // #291-B: コンテキスト使用率が閾値超過なら1回だけ警告（x で履歴クリア誘導）。
   // 使用率が閾値未満に戻ったら（x 後など）フラグをリセットして再警告を許可する。
-  const maybeWarnContext = (usage?: ContextUsage): void => {
-    if (!usage) return;
+  //
+  // 2026-12-02 根治: 従来はここで sendMessage() を直接呼び、完了メッセージ（isComplete:true）の
+  // **後**に独立した isComplete:false の出力として送っていた。サーバー側は完了時点で進捗トラッカーを
+  // 破棄済みのため、この遅れた出力が `ensureTrackerForLateOutput()`（再起動耐性サイクル）によって
+  // ゴーストの進捗トラッカーとして再武装され、「処理中... N分経過」がハードタイムアウト
+  // （既定150分）まで延々と表示され続ける事故があった（実機で確認）。
+  // ここでは sendMessage を呼ばず文字列（空文字=警告なし）を返すだけにし、呼び出し側が
+  // **完了メッセージ本文に連結**する（新しいメッセージを一切作らない）。
+  const buildContextWarningSuffix = (usage?: ContextUsage): string => {
+    if (!usage) return '';
     if (isContextWarning(usage, CONTEXT_WARN_THRESHOLD)) {
-      if (sessionInfo.contextWarned) return; // 既に警告済みならスパム防止
+      if (sessionInfo.contextWarned) return ''; // 既に警告済みならスパム防止
       sessionInfo.contextWarned = true;
       const isHard = usage.percentage >= CONTEXT_HARD_THRESHOLD;
       const warnBody = isHard
         ? `⚠️ コンテキスト ${usage.percentage}%（上限間近）。次の指示で上限超過・応答劣化の恐れがあります。今すぐ \`x\` で履歴をクリアしてください（作業状況は CLAUDE.md に記録済みか確認）。`
         : `⚠️ コンテキスト ${usage.percentage}%。作業状況を CLAUDE.md に記録し、\`x\` で履歴クリアを推奨します。`;
-      sendMessage({
-        type: 'agent:ai:output',
-        payload: {
-          machineId: currentConfig!.machineId,
-          sessionId,
-          output: warnBody,
-          isComplete: false,
-        },
-      });
-      log.warn(`Context warning sent (${usage.percentage}%, hard=${isHard})`);
+      log.warn(`Context warning appended to completion (${usage.percentage}%, hard=${isHard})`);
+      return `\n\n${warnBody}`;
     } else if (usage.percentage < CONTEXT_WARN_THRESHOLD && sessionInfo.contextWarned) {
       sessionInfo.contextWarned = false;
     }
+    return '';
   };
 
   // プロンプトサイズの詳細ログ（原因特定用）
@@ -1121,7 +1143,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
       sessionInfo.aiTool,
       sessionInfo.claudeSessionId,
       currentConfig,
-      async (output, isComplete, usageData, extractedSessionId) => {
+      async (output, isComplete, usageData, extractedSessionId, _stopReason, contextUsage) => {
         // #276: ⏳ 始まりは進捗専用チャンク。サーバーへは流す（進捗ボックス表示 + タイムアウトリセット）が、
         // 最終保存メッセージ responseText には含めない（最終回答の汚染防止）。
         if (!output.startsWith('⏳')) {
@@ -1139,7 +1161,15 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
           // Collect files from the output directory
           // サイクルG（G-4）: isolated では所有者の .devrelay-output/ を一切添付しない
           // （クロスユーザーの成果物漏洩。同一ユーザー ask は既存どおり添付する）。
-          const files = outputTurn && statePolicy.outputFileCollect ? await collectTurnOutputFiles(outputTurn) : [];
+          let files: FileAttachment[] = [];
+          // 2026-11-22: 上限超過・サブフォルダ深すぎ等でスキップされたファイルを、
+          // AI応答本文の末尾に注意文として追記する（以前は log.info のみで無言の失敗だった）
+          let skippedOutputNotice = '';
+          if (outputTurn && statePolicy.outputFileCollect) {
+            const collected = await collectTurnOutputFiles(outputTurn);
+            files = collected.attachments;
+            skippedOutputNotice = buildSkippedOutputNotice(collected.skipped);
+          }
           if (files.length > 0) {
             log.info(`Sending ${files.length} file(s) from output directory`);
           }
@@ -1149,7 +1179,9 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
             payload: {
               machineId: currentConfig!.machineId,
               sessionId,
-              output: responseText,  // Send full accumulated response
+              // #291-B: コンテキスト警告は完了後の別メッセージとして追送せず、同じ完了メッセージの
+              // 末尾に連結する（根治の詳細は buildContextWarningSuffix() の JSDoc 参照）。
+              output: responseText + skippedOutputNotice + buildContextWarningSuffix(contextUsage),  // Send full accumulated response (+ skip notice for the user)
               isComplete,
               files: files.length > 0 ? files : undefined,
               usageData,  // AI 使用量データ（DB 保存用）
@@ -1248,7 +1280,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
         sessionInfo.aiTool,
         sessionInfo.claudeSessionId,
         currentConfig,
-        async (output, isComplete, usageData, extractedSessionId) => {
+        async (output, isComplete, usageData, extractedSessionId, _stopReason, contextUsage) => {
           // #276: ⏳ 始まりは進捗専用チャンク（最終保存メッセージには含めない）。
           if (!output.startsWith('⏳')) {
             responseText += output;
@@ -1262,7 +1294,14 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
             completionSent = true;
 
             // サイクルG（G-4）: isolated では所有者の .devrelay-output/ を一切添付しない。
-            const files = outputTurn && statePolicy.outputFileCollect ? await collectTurnOutputFiles(outputTurn) : [];
+            let files: FileAttachment[] = [];
+            // 2026-11-22: 上限超過等でスキップされたファイルを本文末尾に注意文として追記
+            let skippedOutputNotice = '';
+            if (outputTurn && statePolicy.outputFileCollect) {
+              const collected = await collectTurnOutputFiles(outputTurn);
+              files = collected.attachments;
+              skippedOutputNotice = buildSkippedOutputNotice(collected.skipped);
+            }
             if (files.length > 0) {
               log.info(`Sending ${files.length} file(s) from output directory`);
             }
@@ -1272,7 +1311,9 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
               payload: {
                 machineId: currentConfig!.machineId,
                 sessionId,
-                output: responseText,
+                // #291-B: コンテキスト警告は完了後の別メッセージとして追送せず、同じ完了メッセージの
+                // 末尾に連結する（通常経路と同じ理由）。
+                output: responseText + skippedOutputNotice + buildContextWarningSuffix(contextUsage),
                 isComplete,
                 files: files.length > 0 ? files : undefined,
                 usageData,  // AI 使用量データ（DB 保存用）
@@ -1321,8 +1362,6 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
         sessionInfo.claudeResumeSessionId = retryResult.extractedSessionId;
         log.info(`Updated Claude session ID (after retry): ${retryResult.extractedSessionId.substring(0, 8)}...`);
       }
-      // #291-B: retry 後のコンテキスト使用率を評価して警告
-      maybeWarnContext(retryResult.contextUsage);
       return;
     }
 
@@ -1331,8 +1370,6 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
       sessionInfo.claudeResumeSessionId = aiResult.extractedSessionId;
       log.info(`Updated Claude session ID: ${aiResult.extractedSessionId.substring(0, 8)}...`);
     }
-    // #291-B: 通常実行後のコンテキスト使用率を評価して警告
-    maybeWarnContext(aiResult.contextUsage);
   } catch (error) {
     // AI実行エラー（Claude Code未インストール、パス解決失敗等）をキャッチしてDiscord/Telegramに通知
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -1363,9 +1400,60 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
   }
 }
 
+/**
+ * 再起動耐性サイクル（2026-11-25）: WS 非 OPEN 時に黙って捨てていたメッセージを outbox に積む。
+ * `server:connect:ack`（machineId 確定）受信後にフラッシュする（`flushOutbox()`）。
+ *
+ * 重複送信は構造的に起きない: ここで積むのは「OPEN でなかった」場合だけであり、OPEN なら
+ * 即座に送信して outbox には積まない。同じメッセージが2回積まれる経路も無い。
+ */
+const outbox: OutboxEntry[] = [];
+/** outbox の上限（既定200件・50MB）。溢れたら outbox-rules.ts の優先順位で間引く。 */
+const OUTBOX_MAX_ENTRIES = 200;
+const OUTBOX_MAX_BYTES = 50 * 1024 * 1024;
+
 function sendMessage(message: AgentMessage) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(message));
+    return;
+  }
+
+  const isComplete = message.type === 'agent:ai:output'
+    ? (message as { payload: { isComplete?: boolean } }).payload.isComplete
+    : undefined;
+  const decision = decideOutboxAction({ type: message.type, isComplete });
+  if (decision === 'drop') return;
+
+  const json = JSON.stringify(message);
+  outbox.push({ json, sizeBytes: Buffer.byteLength(json, 'utf8'), mustKeep: decision === 'queue-must' });
+  const { kept, droppedMust, droppedBestEffort } = trimOutbox(outbox, { maxEntries: OUTBOX_MAX_ENTRIES, maxBytes: OUTBOX_MAX_BYTES });
+  outbox.length = 0;
+  outbox.push(...kept);
+  if (droppedBestEffort > 0) {
+    log.warn(`⚠️ Outbox full: dropped ${droppedBestEffort} best-effort message(s)`);
+  }
+  if (droppedMust > 0) {
+    log.error(`❌ Outbox full even after dropping best-effort messages: dropped ${droppedMust} must-keep message(s) (completion report / tool approval may be lost)`);
+  }
+  log.info(`📥 Queued message (ws not open): type=${message.type}, outbox size=${outbox.length}`);
+}
+
+/**
+ * `server:connect:ack` 受信後（machineId 確定 = サーバー側の参加者復元も完了済み）に呼ぶ。
+ * outbox に積まれた全メッセージを順番に送信する（届かなかったものは再度 outbox に積み直される。
+ * `sendMessage()` を再利用するため、送信失敗時の扱いは通常のメッセージと完全に同じ）。
+ */
+function flushOutbox(): void {
+  if (outbox.length === 0) return;
+  const pending = outbox.splice(0, outbox.length);
+  log.info(`📤 Flushing ${pending.length} queued message(s) after reconnect`);
+  for (const entry of pending) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(entry.json);
+    } else {
+      // 送信できなければそのまま戻す（mustKeep は維持される）
+      outbox.push(entry);
+    }
   }
 }
 
@@ -1376,6 +1464,7 @@ function getAvailableAiTools(config: AgentConfig): AiTool[] {
   if (config.aiTools.codex) tools.push('codex');
   if (config.aiTools.aider) tools.push('aider');
   if (config.aiTools.devin) tools.push('devin');
+  if (config.aiTools.opencode) tools.push('opencode');
   return tools;
 }
 
@@ -1451,6 +1540,22 @@ function scheduleReconnect(config: AgentConfig, projects: Project[]) {
   // プロトコルバージョン不足で拒否された場合は再接続しない（意図した停止）
   if (protocolUpdateRequired) {
     log.error('Agent の更新が必要です。再接続をスキップします。`u` コマンドで更新するか、再インストールしてください。');
+    return;
+  }
+
+  // 再起動耐性サイクル: `server:restarting` 予告を受けていた切断は、通常のバックオフを
+  // 使わず短い固定待ちで即再接続する（reconnectAttempts は進めない。予告無しの切断と
+  // 区別するため、消費したらすぐにリセットする）。
+  if (expectRestart) {
+    expectRestart = false;
+    const delay = 1000;
+    log.info(`Reconnecting in ${(delay / 1000).toFixed(1)}s (server restart notice)...`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectToServer(config, projects).catch((err) => {
+        log.error('Reconnection failed:', err.message);
+      });
+    }, delay);
     return;
   }
 

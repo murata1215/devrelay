@@ -6,11 +6,13 @@ import { Prisma, Machine, Project, Session } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import { authenticate } from './auth.js';
 import { getConnectedAgents, sendToAgent, requestHistoryDates, requestHistoryExport, requestProjectFileRead, requestLatestPlanFile, pushConfigUpdate, getAgentLocalProjectsDirs, pushAllowedToolsToAgents, executeCrossProjectQuery, isAgentConnected, startSession as startAgentSession, agentHasCapability, clearAgentRestarted, getAgentAvailableAiTools } from '../services/agent-manager.js';
-import { getMachineBusyState } from '../services/auto-updater.js';
+import { getMachineBusyState, getGlobalBusyState } from '../services/auto-updater.js';
+import { broadcastRestartingNotice, resolveRestartNoticeWaitMs } from '../services/restart-notice.js';
+import { isRestartGateEnabled } from '../services/restart-gate-rules.js';
 import { isUpdateBusyGuardEnabled, decideManualUpdate, buildBusyHoldApiMessage, formatBusyReason } from '../services/update-busy-rules.js';
 import { validateCapabilityConfigInput } from '../services/capability-config-rules.js';
-import { encrypt, decrypt, getUserSetting, SettingKeys } from '../services/user-settings.js';
-import { createSession, resolveScopeOptionsForSession, getProgressTrackerAgeMs, listProgressTrackers } from '../services/session-manager.js';
+import { encrypt, decrypt, getUserSetting, SettingKeys, getApiKeyForReplySummary } from '../services/user-settings.js';
+import { createSession, resolveScopeOptionsForSession, getProgressTrackerAgeMs, listProgressTrackers, isSessionRunning } from '../services/session-manager.js';
 import { switchChatToThread } from '../services/command-handler.js';
 import { evaluateProjectOwnership, evaluateSessionOwnership, evaluateThreadCreate, evaluateThreadSwitch } from '../services/thread-api-guard.js';
 import { validateThreadTitle } from '../services/thread-title.js';
@@ -18,13 +20,16 @@ import { buildSessionInfoPayload, sortThreadsDesc } from '../services/thread-rou
 import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
 import { buildEmptyEndedThreadExclusion, isHideEmptyEndedEnabled } from '../services/thread-list-filter.js';
 import { stripAiNoise, pickFirstLabelUserMessage } from '../services/thread-label-source.js';
+import { resolveStoredDeliveryContent } from '../services/response-split.js';
+import { buildShareSuffix } from '../services/response-share-rules.js';
 import { isThreadAutoTitleEnabled } from '../services/thread-auto-title-rules.js';
 import { isConversationRailEnabled, resolveRunning } from '../services/thread-activity.js';
+import { isThreadStateBadgeEnabled, resolveThreadState } from '../services/thread-state-rules.js';
 import { isDebugTurnsEnabled } from '../services/debug-turns-rules.js';
 import { resolveAgentRepoUrl, isAgentRepoTokenConfigured } from '../services/agent-repo-rules.js';
 import { inFlightTurns } from '../services/in-flight-turns.js';
-import { pushSessionInfoToChat } from '../platforms/web.js';
-import { isModelSettingLocked } from '../services/org-ai-defaults.js';
+import { pushSessionInfoToChat, sendWebRawMessage } from '../platforms/web.js';
+import { isAiSettingLocked, isOrgAiProviderKey, isValidOrgAiDefaultValue } from '../services/org-ai-defaults.js';
 import { getUnprocessedCounts, generateReport, generateReportHtml, type ReportContent } from '../services/dev-report-generator.js';
 import { canViewMemberHistory, recordSupervisionAudit } from '../services/org-control.js';
 import { isCrossTeamEnabled, isCrossTeamChatEnabled, isCrossAskIsolationEnabled, isCrossAskResumeEnabled, isCrossAskResetEnabled, isPlanGateCapabilityCheckEnabled } from '../services/cross-team-guard.js';
@@ -33,6 +38,7 @@ import { isCrossTeamPublishEnabled, selectPublishableMembers } from '../services
 import { listCrossTeamAskCandidateProjects, findCrossTeamAskProjectById } from '../services/cross-team-authz.js';
 import { buildCrossAskTargetGroups, resolveCrossAskOrigin, type CrossAskTargetRow } from '../services/cross-ask-rules.js';
 import { buildCrossAskSessionIdFilter } from '../services/thread-scope.js';
+import { parseThreadOrigin } from '../services/thread-origin.js';
 import { pickAvailableAiTool } from '../services/ai-tool-availability.js';
 import { decideAskReadOnlyEnforcement } from '../services/ask-guard.js';
 import { buildCrossAskScopeIdBase, parseCrossAskScopeGeneration, CROSS_ASK_SCOPE_ID_PREFIX, resolveCrossAskResumeMaxTurns } from '../services/cross-ask-resume-rules.js';
@@ -41,13 +47,13 @@ import { resetCrossAskMemory, purgeCrossAskScopesForRevokedGrant } from '../serv
 import { requireSystemAdmin, type MinimalRequest } from '../services/system-admin.js';
 import archiver from 'archiver';
 import { DEFAULT_RULES_TEMPLATE } from '../services/agreement-template.js';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, DEFAULT_ALLOWED_TOOLS_WINDOWS, type AiTool, resolveMessageCost, resolveUsageModel } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, DEFAULT_ALLOWED_TOOLS_WINDOWS, type AiTool, resolveMessageCost, resolveDisplayModel } from '@devrelay/shared';
 import {
   getLinkedPlatforms,
   validateAndConsumeLinkCode,
   unlinkPlatform,
 } from '../services/platform-link.js';
-import { encodeToken, isTraditionalCommand } from '@devrelay/shared';
+import { encodeToken, isTraditionalCommand, outputFileBaseName } from '@devrelay/shared';
 import { buildAgentWsUrl } from '../services/agent-token-url.js';
 import {
   getVapidPublicKey,
@@ -103,6 +109,23 @@ type SessionWithRelations = Session & {
   project: { name: string };
   machine: { name: string; displayName: string | null };
 };
+
+/**
+ * AI 回答契約サイクル（2026-11-23 第3版）: メッセージ履歴 API（`GET /api/sessions/:id/messages` 等）の
+ * 1 行を、AI 応答なら「人間向け本文 + 詳細ページへの案内行」に変換する。user/system 行はそのまま返す
+ * （split 対象は role==='ai' のみ。履歴なので新規トークン発行・新規要約は行わない＝
+ * `resolveStoredDeliveryContent`）。
+ *
+ * リンクは本文に markdown 形式で埋め込む（`shareUrl` フィールドだけに頼ると、そのフィールドを
+ * 知らないクライアント（モバイルアプリ等）でリンクが消えてしまう事故が実機で発覚したため）。
+ * `shareUrl` フィールド自体も互換のため引き続き返す。
+ */
+function applyResponseSplitForHistoryRow(m: { role: string; content: string; summary: string | null; shareToken: string | null; shareExpiresAt: Date | null }): { content: string; shareUrl: string | null } {
+  if (m.role !== 'ai') return { content: m.content, shareUrl: null };
+  const delivery = resolveStoredDeliveryContent({ content: m.content, summary: m.summary, shareToken: m.shareToken, shareExpiresAt: m.shareExpiresAt });
+  const content = delivery.shareUrl ? delivery.chatText + buildShareSuffix('markdown', delivery.shareUrl, delivery.ttlDays ?? 0) : delivery.chatText;
+  return { content, shareUrl: delivery.shareUrl };
+}
 
 export async function apiRoutes(app: FastifyInstance) {
   // すべてのルートに認証を適用
@@ -508,6 +531,54 @@ export async function apiRoutes(app: FastifyInstance) {
     return { success: true, disableAsk };
   });
 
+  // ========================================
+  // プロジェクト設定サイクル（2026-12-05）: 端末/Sandbox/要約を Agent Settings モーダルへ集約するための
+  // 一括取得ルート。個別 GET（/projects/:id/terminal-mode 等）をプロジェクト数 × 3 回呼ぶのを避ける
+  // ためだけの読み取り専用集約で、書き込みは既存の PUT 3本（terminal-mode/sandbox/reply-summary）を
+  // そのまま使う（新しい書き込み経路は作らない）。認可は他の /api/machines/:id/* と同じ
+  // （machine.userId === request.user.id）。
+  // ========================================
+  app.get('/api/machines/:id/project-settings', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { id } = request.params as { id: string };
+
+    const machine = await prisma.machine.findFirst({
+      where: { id, userId, deletedAt: null },
+      select: {
+        id: true,
+        projects: {
+          where: { deletedAt: null },
+          select: {
+            id: true,
+            name: true,
+            displayName: true,
+            terminalMode: true,
+            sandboxEnabled: true,
+            replySummaryEnabled: true,
+          },
+          orderBy: { name: 'asc' },
+        },
+      },
+    });
+    if (!machine) return reply.status(404).send({ error: 'Machine not found' });
+
+    // Sandbox の対応可否はマシン単位で一度だけ判定（既存 GET /projects/:id/sandbox と同じ判定関数）
+    const online = isAgentConnected(machine.id);
+    const sandboxSupported = online && agentHasCapability(machine.id, 'sandbox-host');
+    const sandboxReason: 'ok' | 'offline' | 'unsupported' = !online ? 'offline' : !sandboxSupported ? 'unsupported' : 'ok';
+
+    // 要約の鍵設定有無はユーザー単位で一度だけ判定（既存 GET /projects/:id/reply-summary と同じ）
+    const key = await getApiKeyForReplySummary(userId).catch(() => null);
+
+    return {
+      sandboxSupported,
+      sandboxReason,
+      replySummaryKeyConfigured: !!key,
+      projects: machine.projects,
+    };
+  });
+
   // 個別 Agent 再起動（WebSocket 経由で Agent にリスタート指示を送信）
   app.post('/api/machines/:id/restart', async (request, reply) => {
     // @ts-ignore
@@ -764,6 +835,107 @@ export async function apiRoutes(app: FastifyInstance) {
   });
 
   // ========================================
+  // Sandbox 実行対象（sandboxEnabled）の取得・更新（サイクルSB-1b）
+  // Project 単位の設定。terminal-mode と同形。次回メッセージ送信時から反映される（即時 push はしない）。
+  // ON にするには宛先 Agent が 'sandbox-host' capability を申告していること（未申告なら 409）。
+  // OFF へはいつでも変更できる（非対応になった後も行き止まりにしない）。
+  // ========================================
+  app.get('/api/projects/:projectId/sandbox', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { sandboxEnabled: true, machineId: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    const online = isAgentConnected(project.machineId);
+    const capable = online && agentHasCapability(project.machineId, 'sandbox-host');
+    const reason: 'ok' | 'offline' | 'unsupported' = !online ? 'offline' : !capable ? 'unsupported' : 'ok';
+
+    return { sandboxEnabled: project.sandboxEnabled, supported: capable, reason };
+  });
+
+  app.put('/api/projects/:projectId/sandbox', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const { sandboxEnabled } = (request.body || {}) as { sandboxEnabled?: boolean };
+
+    if (typeof sandboxEnabled !== 'boolean') {
+      return reply.status(400).send({ error: 'sandboxEnabled must be a boolean' });
+    }
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { machineId: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    // ON にする場合のみ、宛先 Agent が対応しているかを確認する（OFF へはいつでも変更できる）。
+    if (sandboxEnabled) {
+      const capable = isAgentConnected(project.machineId) && agentHasCapability(project.machineId, 'sandbox-host');
+      if (!capable) {
+        return reply.status(409).send({ error: 'This agent does not support Sandbox execution' });
+      }
+    }
+
+    await prisma.project.update({
+      where: { id: projectId },
+      data: { sandboxEnabled },
+    });
+
+    return { success: true, sandboxEnabled };
+  });
+
+  // ========================================
+  // 要約スイッチ（replySummaryEnabled）の取得・更新（要約スイッチサイクル、2026-11-28）
+  // Project 単位の設定。terminal-mode/sandbox と同形。既定 false（プロジェクトごとに ON にする）。
+  // OFF のときは AI 回答契約の前置・本文要約・詳細リンク発行のいずれも行わない
+  // （services/response-split.ts・services/agent-manager.ts 側のゲート参照）。
+  // ========================================
+  app.get('/api/projects/:projectId/reply-summary', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { replySummaryEnabled: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    // 鍵未設定のまま ON にしても何も起きないことがあるため、案内用に申告だけ返す（鍵の中身は返さない）。
+    const key = await getApiKeyForReplySummary(userId).catch(() => null);
+
+    return { replySummaryEnabled: project.replySummaryEnabled, keyConfigured: !!key };
+  });
+
+  app.put('/api/projects/:projectId/reply-summary', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const { replySummaryEnabled } = (request.body || {}) as { replySummaryEnabled?: boolean };
+
+    if (typeof replySummaryEnabled !== 'boolean') {
+      return reply.status(400).send({ error: 'replySummaryEnabled must be a boolean' });
+    }
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { id: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    await prisma.project.update({
+      where: { id: projectId },
+      data: { replySummaryEnabled },
+    });
+
+    return { success: true, replySummaryEnabled };
+  });
+
+  // ========================================
   // プロジェクトのビルドログ一覧
   // ========================================
   app.get('/api/projects/:projectId/builds', async (request, reply) => {
@@ -913,6 +1085,9 @@ export async function apiRoutes(app: FastifyInstance) {
         content: true,
         createdAt: true,
         sourceProjectName: true,
+        summary: true,
+        shareToken: true,
+        shareExpiresAt: true,
         files: {
           select: { id: true, filename: true, mimeType: true, size: true, direction: true },
         },
@@ -927,14 +1102,18 @@ export async function apiRoutes(app: FastifyInstance) {
 
     reply.header('Cache-Control', 'no-store');
     return reply.send({
-      messages: result.map(m => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-        createdAt: m.createdAt.toISOString(),
-        files: m.files,
-        sourceProjectName: m.sourceProjectName ?? undefined,
-      })),
+      messages: result.map(m => {
+        const split = applyResponseSplitForHistoryRow(m);
+        return {
+          id: m.id,
+          role: m.role,
+          content: split.content,
+          shareUrl: split.shareUrl,
+          createdAt: m.createdAt.toISOString(),
+          files: m.files,
+          sourceProjectName: m.sourceProjectName ?? undefined,
+        };
+      }),
       hasMore,
     });
   });
@@ -1081,8 +1260,23 @@ export async function apiRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: 'managerRedirect must be true or false' });
     }
 
-    // #372: 組織AIデフォルトでロックされているモデル設定キーは変更を拒否する
-    if (await isModelSettingLocked(userId, key)) {
+    // 応答の書式サイクル: 共有リンクの保存期間（日数）は 1〜365 の整数文字列のみ許可する
+    // （不正値は resolveShareTtlDays() 側でも既定値にフォールバックするが、保存時点で弾いておく）
+    if (key === SettingKeys.RESPONSE_SHARE_TTL_DAYS) {
+      const n = Number.parseInt(value, 10);
+      if (!Number.isFinite(n) || n < 1 || n > 365 || String(n) !== value.trim()) {
+        return reply.status(400).send({ error: 'response_share_ttl_days must be an integer between 1 and 365' });
+      }
+    }
+
+    // 組織プロバイダー強制サイクル: AI プロバイダー設定キーは enum 値のみ許可する
+    // （既存バグ修正: 不正な値を保存すると機能が黙って止まっていた）
+    if (isOrgAiProviderKey(key) && !isValidOrgAiDefaultValue(key, value.trim())) {
+      return reply.status(400).send({ error: `${key} には openai / anthropic / gemini / none のいずれかを指定してください` });
+    }
+
+    // #372: 組織AIデフォルトでロックされているモデル設定キー・AI プロバイダー設定キーは変更を拒否する
+    if (await isAiSettingLocked(userId, key, process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) {
       return reply.status(403).send({ error: 'この設定は組織管理者によりロックされています' });
     }
 
@@ -1105,10 +1299,10 @@ export async function apiRoutes(app: FastifyInstance) {
     const userId = request.user.id;
     const { key } = request.params as { key: string };
 
-    // #372: 組織AIデフォルトでロックされているモデル設定キーは削除も拒否する
+    // #372: 組織AIデフォルトでロックされているモデル設定キー・AI プロバイダー設定キーは削除も拒否する
     // （削除すると undefined になり decideEffectiveModel の org フォールバックは効くが、
     //  ロック中に個人操作を受理したように見せない明示拒否のほうが挙動が分かりやすいため）
-    if (await isModelSettingLocked(userId, key)) {
+    if (await isAiSettingLocked(userId, key, process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) {
       return reply.status(403).send({ error: 'この設定は組織管理者によりロックされています' });
     }
 
@@ -1363,15 +1557,40 @@ export async function apiRoutes(app: FastifyInstance) {
   // サービス再起動（PM2 で管理）
   // ========================================
 
-  // サーバー再起動（システム管理者のみ、#367）
+  /**
+   * サーバー再起動（システム管理者のみ、#367）。
+   *
+   * 再起動耐性サイクル（2026-11-25）: 会話中なら 409 で断る（`force:true` で越えられる。
+   * `POST /api/machines/:id/restart` と同じパターン・同じ純関数を再利用）。通過したら、
+   * まだ正常稼働しているうちに全 WebUI・全 Agent へ予告を配信してから再起動コマンドを叩く
+   * （`restart-notice.ts`）。pm2/nssm の停止猶予設定には一切依存しない。
+   */
   app.post('/api/services/restart/server', async (request, reply) => {
     // FastifyRequest 型は request.user を宣言していない（他ハンドラも @ts-ignore で参照）ため、
     // MinimalRequest への構造的キャストには一段 unknown を挟む必要がある。
     if (!requireSystemAdmin(request as unknown as MinimalRequest, reply)) return;
     try {
-      // バックグラウンドで再起動（レスポンスを返してから再起動）
+      const body = (request.body ?? {}) as { force?: boolean };
+      const query = (request.query ?? {}) as { force?: string };
+      const force = body.force === true || query.force === '1' || query.force === 'true';
+
+      if (isRestartGateEnabled(process.env.DEVRELAY_RESTART_GATE)) {
+        const busyState = await getGlobalBusyState();
+        if (decideManualUpdate({ busy: busyState !== null, force }) === 'hold') {
+          console.log(`⏸️ [restart:server] held: ${formatBusyReason(busyState)} (force=${force})`);
+          return reply.status(409).send({ error: buildBusyHoldApiMessage(busyState) });
+        }
+      }
+
+      const noticeMs = resolveRestartNoticeWaitMs(process.env.DEVRELAY_RESTART_NOTICE_WAIT_MS);
+
+      // バックグラウンドで再起動（レスポンスを返してから再起動）。予告はまだプロセスが正常に
+      // 稼働している今のうちに配信し、その後 noticeMs 待ってから再起動コマンドを叩く。
       setTimeout(async () => {
         try {
+          const sent = broadcastRestartingNotice(noticeMs);
+          console.log(`📢 [restart:server] notice sent: web=${sent.web}, agents=${sent.agents}`);
+          await new Promise(resolve => setTimeout(resolve, noticeMs));
           await execAsync(SERVICE_RESTART_CMD);
         } catch (err) {
           console.error('Failed to restart server:', err);
@@ -1405,8 +1624,13 @@ export async function apiRoutes(app: FastifyInstance) {
         () => 'inactive'
       );
 
+      // 再起動耐性サイクル: 会話中ガードの判断材料を一緒に返す（`restart-when-idle` CLI の
+      // `--status` 表示用。busy 判定自体は会話中ガードと同じ `getGlobalBusyState()` を使う）。
+      const busyState = await getGlobalBusyState();
       return {
         server: serverStatus,
+        busy: busyState !== null,
+        busyReason: formatBusyReason(busyState),
       };
     } catch (err) {
       console.error('Failed to get service status:', err);
@@ -1571,7 +1795,11 @@ export async function apiRoutes(app: FastifyInstance) {
           const durationMs = data.durationMs ?? 0;
 
           usageInfo = {
-            model: resolveUsageModel(data),
+            // 使用モデル誤判定根治サイクル（2026-12-03）: `data.model` は旧 Agent の「先頭キー」
+            // 方式で誤判定されている可能性があるため、`resolveDisplayModel()` で読み出し時に
+            // 補正する（DB の `usageData` 自体は書き換えない）。コスト計算（`resolveMessageCost`）
+            // には手を入れない方針のため、この補正は Model 表示にのみ影響する。
+            model: resolveDisplayModel(data),
             inputTokens,
             outputTokens,
             cacheReadTokens,
@@ -1710,6 +1938,9 @@ export async function apiRoutes(app: FastifyInstance) {
         role: true,
         content: true,
         createdAt: true,
+        summary: true,
+        shareToken: true,
+        shareExpiresAt: true,
         files: {
           select: { id: true, filename: true, mimeType: true, size: true, direction: true },
         },
@@ -1723,13 +1954,17 @@ export async function apiRoutes(app: FastifyInstance) {
     result.reverse();
 
     return reply.send({
-      messages: result.map(m => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-        createdAt: m.createdAt.toISOString(),
-        files: m.files,
-      })),
+      messages: result.map(m => {
+        const split = applyResponseSplitForHistoryRow(m);
+        return {
+          id: m.id,
+          role: m.role,
+          content: split.content,
+          shareUrl: split.shareUrl,
+          createdAt: m.createdAt.toISOString(),
+          files: m.files,
+        };
+      }),
       hasMore,
     });
   });
@@ -1742,9 +1977,13 @@ export async function apiRoutes(app: FastifyInstance) {
    * プロジェクト横断のスレッド一覧（1 project 1 active 前提の解消）
    * @route GET /api/threads?projectId=&limit=
    */
-  app.get('/api/threads', async (request: FastifyRequest<{ Querystring: { projectId?: string; limit?: string } }>, reply: FastifyReply) => {
+  app.get('/api/threads', async (request: FastifyRequest<{ Querystring: { projectId?: string; limit?: string; origin?: string } }>, reply: FastifyReply) => {
     const userId = (request as any).user.id;
     const { projectId } = request.query;
+    const origin = parseThreadOrigin(request.query.origin);
+    if (origin === null) {
+      return reply.status(400).send({ error: 'origin must be interactive or mcp' });
+    }
     const limit = Math.min(50, Math.max(1, parseInt(request.query.limit || '50', 10) || 50));
 
     if (projectId) {
@@ -1773,6 +2012,7 @@ export async function apiRoutes(app: FastifyInstance) {
         userId,
         status: { in: ['active', 'ended'] },
         ...(projectId ? { projectId } : {}),
+        ...(origin ? { origin } : {}),
         // ソフトデリート済みのプロジェクト / マシンに属するスレッドは一覧に出さない。
         // machine は Session.machineId 側で見る（表示する machineName / machineOnline が
         // s.machine 由来のため。project.machine とは別カラムで、乖離しうる）。
@@ -1872,6 +2112,9 @@ export async function apiRoutes(app: FastifyInstance) {
     // ため、未読判定には使えない。詳細は thread-activity.ts のコメント参照）。
     // キルスイッチ OFF 時はクエリ自体を実行しない（レスポンス構造を旧実装と完全に一致させる）。
     const railEnabled = isConversationRailEnabled(process.env.DEVRELAY_CONVERSATION_RAIL);
+    // スレッド状態バッジ: 追加クエリ不要（`Session.execCompletedAt`/`planReadyAt` は既に
+    // 取得済みの `sorted` に含まれ、AI 応答の有無は下の `firstBySessionRole`（既存クエリ）で分かる）。
+    const stateBadgeEnabled = isThreadStateBadgeEnabled(process.env.DEVRELAY_THREAD_STATE_BADGE);
     const nowMs = Date.now();
     type LastAiRow = { sessionId: string; lastAiAt: Date };
     const lastAiRows: LastAiRow[] = !railEnabled || ids.length === 0 ? [] : await prisma.$queryRaw<LastAiRow[]>`
@@ -1908,6 +2151,7 @@ export async function apiRoutes(app: FastifyInstance) {
         machineName: s.machine.displayName ?? s.machine.name,
         machineOnline: connectedAgents.has(s.machineId),
         aiTool: s.aiTool,
+        origin: s.origin,
         status: s.status,
         lastActiveAt: (s.lastActiveAt ?? s.startedAt).toISOString(),
         firstUserMessage,
@@ -1938,6 +2182,14 @@ export async function apiRoutes(app: FastifyInstance) {
         seenAt: railEnabled ? (s.lastSeenAiAt?.toISOString() ?? null) : undefined,
         // Usage 案件必須サイクル: スレッド一覧に案件名を表示するため（null = 案件なし）
         usageCase: s.usageCase ?? null,
+        // スレッド状態バッジ: 'executed' > 'planned' > 'answered'（到達した最上位）。
+        // AI の文章は読まない（thread-state-rules.ts 参照）。キルスイッチ OFF 時は undefined（キー省略）。
+        turnState: resolveThreadState({
+          enabled: stateBadgeEnabled,
+          hasAiMessage: first?.ai !== undefined,
+          execCompletedAt: s.execCompletedAt,
+          planReadyAt: s.planReadyAt,
+        }),
       };
     });
 
@@ -2078,6 +2330,12 @@ export async function apiRoutes(app: FastifyInstance) {
       title: result.title,
       agentScopeId: result.agentScopeId,
     }));
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: このスレッドが実行中でないなら、
+    // 切替先タブに `web:turn:ended(not-running)` を送る。切替前に別スレッドの進捗が
+    // 残ったままこのタブに来ていても（例: 再接続直後の participant 不整合）、ここで確実に回収する。
+    if (!isSessionRunning(sessionId)) {
+      sendWebRawMessage(chatId, { type: 'web:turn:ended', payload: { sessionId, projectId: result.projectId, reason: 'not-running' } });
+    }
 
     return reply.send({
       sessionId,
@@ -2392,11 +2650,14 @@ export async function apiRoutes(app: FastifyInstance) {
       const cacheReadTokens = data.usage?.cache_read_input_tokens ?? 0;
       const cacheCreationTokens = data.usage?.cache_creation_input_tokens ?? 0;
       const durationMs = data.durationMs ?? 0;
-      // 2026-11-25: 旧 Agent は SDK 内部の Haiku（タイトル生成）を model に記録していたため補正する
-      const model = resolveUsageModel(aiMsg.usageData as any);
+      // 使用モデル誤判定根治サイクル（2026-12-03）: 旧 Agent の「先頭キー」方式で誤判定された
+      // 既存 DB 行を読み出し時に補正する（DB の usageData 自体は書き換えない）。
+      const model = resolveDisplayModel(data);
       // 料金可視化サイクル: Claude は SDK 実額（costUSD）、Devin は usageData.tool==='devin' かつ
       // 単価判明時のみ推定値（トークン×公開単価）。それ以外（単価不明・旧データ）は null のまま
       // 返す（$0.00 と誤解させないため。フロント側で「-」表示にする）。
+      // 2026-11-26: `modelUsage[model].costUSD` は実 DB 追跡でセッション累計と確認済みのため、
+      // 「このターン − 同一セッション内で直前の AI ターン」の差分で実費を求める（上記 Step 2.5 参照）。
       const cost = resolveMessageCost(aiMsg.usageData as any, previousUsageByMsgId.get(aiMsg.id));
 
       // 同一セッション内で AI メッセージの直前にある user メッセージを探す
@@ -2617,12 +2878,16 @@ export async function apiRoutes(app: FastifyInstance) {
     archive.append(JSON.stringify(content, null, 2), { name: `${folderName}/report.json` });
 
     // 画像ファイル
+    // 2026-11-22: file.filename は `/` 区切りの相対パスを持ちうるため basename 化する
+    // （ZIP エントリ名としてそのまま連結すると `..` 等でフォルダ外への脱出が成立しうる。
+    // HTML 側（dev-report-generator.ts）も同じ outputFileBaseName() で揃えており、
+    // images/ 配下のファイル名は一致する）
     for (const section of content.sections) {
       for (const imgRef of section.imageRefs) {
         const file = imageMap.get(imgRef.fileId);
         if (file) {
           archive.append(Buffer.from(file.content), {
-            name: `${folderName}/images/${file.filename}`,
+            name: `${folderName}/images/${outputFileBaseName(file.filename)}`,
           });
         }
       }
@@ -2969,6 +3234,7 @@ export async function apiRoutes(app: FastifyInstance) {
             machineName: m.project.machine.displayName ?? m.project.machine.name,
             machineId: m.project.machine.id,
             machineStatus: m.project.machine.status,
+            isReviewer: m.isReviewer,
             // 以下はクロスユーザー行のみ付与する（同一ユーザー行では一切キーを付けない）
             ...(isCrossUser ? {
               crossUser: true,
@@ -3115,6 +3381,34 @@ export async function apiRoutes(app: FastifyInstance) {
     });
 
     return reply.send({ id: member.id });
+  });
+
+  /** Team の一回レビュー担当を設定する。Team ごとに 1 プロジェクトだけ選べる。 */
+  app.put('/api/teams/:teamId/reviewer', async (request, reply) => {
+    const userId = (request as any).user.id as string;
+    const { teamId } = request.params as { teamId: string };
+    const { memberId } = request.body as { memberId?: string | null };
+
+    const team = await prisma.team.findUnique({ where: { id: teamId } });
+    if (!team || team.userId !== userId) {
+      return reply.status(404).send({ error: 'Team not found' });
+    }
+
+    if (memberId !== null && memberId !== undefined) {
+      // レビューは所有者自身の独立プロジェクトだけに限定する。クロスユーザー共有のプロジェクトへ
+      // 会話ログを渡さないため、UI を迂回した呼び出しでもここで止める。
+      const member = await prisma.teamMember.findFirst({
+        where: { id: memberId, teamId, project: { machine: { userId } } },
+        select: { id: true },
+      });
+      if (!member) return reply.status(400).send({ error: 'Reviewer must be a project owned by this user in this team' });
+    }
+
+    await prisma.$transaction([
+      prisma.teamMember.updateMany({ where: { teamId }, data: { isReviewer: false } }),
+      ...(memberId ? [prisma.teamMember.update({ where: { id: memberId }, data: { isReviewer: true } })] : []),
+    ]);
+    return reply.send({ success: true, reviewerMemberId: memberId ?? null });
   });
 
   /** チームからメンバー削除 */
@@ -3714,6 +4008,9 @@ export async function apiRoutes(app: FastifyInstance) {
         content: true,
         createdAt: true,
         sourceProjectName: true,
+        summary: true,
+        shareToken: true,
+        shareExpiresAt: true,
         session: { select: { agentScopeId: true } },
         files: {
           select: { id: true, filename: true, mimeType: true, size: true, direction: true },
@@ -3731,10 +4028,12 @@ export async function apiRoutes(app: FastifyInstance) {
     return reply.send({
       messages: result.map(m => {
         const generation = parseCrossAskScopeGeneration(m.session.agentScopeId ?? '', scopeIdBase);
+        const split = applyResponseSplitForHistoryRow(m);
         return {
           id: m.id,
           role: m.role,
-          content: m.content,
+          content: split.content,
+          shareUrl: split.shareUrl,
           createdAt: m.createdAt.toISOString(),
           files: m.files,
           sourceProjectName: m.sourceProjectName ?? undefined,

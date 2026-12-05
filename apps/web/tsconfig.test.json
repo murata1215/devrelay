@@ -44,8 +44,19 @@
     "src/lib/cross-ask-rules.ts",
     "src/lib/chat-scroll-rules.ts",
     "src/lib/tab-order-rules.ts",
+    "src/lib/tab-preview-rules.ts",
+    "src/lib/tab-close-rules.ts",
+    "src/lib/server-filter-rules.ts",
+    "src/lib/composer-draft-rules.ts",
     "src/lib/theme-rules.ts",
     "src/lib/enter-send-rules.ts",
-    "src/lib/mobile-layout-rules.ts"
+    "src/lib/mobile-layout-rules.ts",
+    "src/lib/sandbox-toggle-rules.ts",
+    "src/lib/reply-summary-toggle-rules.ts",
+    "src/lib/project-settings-rules.ts",
+    "src/lib/project-connect-rules.ts",
+    "src/lib/send-target-rules.ts",
+    "src/lib/session-info-rules.ts",
+    "src/lib/progress-lifecycle-rules.ts"
   ]
 }

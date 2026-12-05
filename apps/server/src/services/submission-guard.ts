@@ -29,8 +29,13 @@ export type ApproveRejectCode =
  *
  * gemini は本サイクルで Agent 側（`agents/*\/src/services/ai-runner.ts` の gemini 分岐）が
  * `--session-id` / `--resume` を使った resume に対応したため、claude/codex と同じ「対応済み」側に含めた。
+ *
+ * opencode CLI 統合サイクル（2026-12-02）: `opencode run --format json` の NDJSON は全イベント行に
+ * `sessionID` を含み（実機確認済み）、Agent 側が最初の1行で `result.extractedSessionId` を確定できる
+ * （codex の `thread.started` 待ちより単純）。resume は保存済みセッション ID（`--session`）経由のため
+ * 対応済み側に含める。
  */
-export const PLAN_RESUME_CAPABLE_AI_TOOLS: readonly string[] = ['claude', 'codex', 'gemini'];
+export const PLAN_RESUME_CAPABLE_AI_TOOLS: readonly string[] = ['claude', 'codex', 'gemini', 'opencode'];
 
 /**
  * approve_implementation の所有検証（core#336 で新設）。

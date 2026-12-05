@@ -39,7 +39,7 @@ import {
 import { prisma } from '../db/client.js';
 import { resolveAgentRepoAuthFromEnv, decideRepoAuthRateLimit } from './agent-repo-rules.js';
 import { appendSessionOutput, finalizeProgress, broadcastToSession, clearSessionsForMachine, restoreSessionParticipantsForMachine, sendMessage, getSessionParticipants, getSessionContextInfo, notifySessionsForMachine } from './session-manager.js';
-import { sendWebRawMessage, broadcastWebRawMessage } from '../platforms/web.js';
+import { sendWebRawMessage, broadcastWebRawMessage, broadcastWebRawMessageToUser } from '../platforms/web.js';
 import { sendDiscordToolApproval, resolveDiscordToolApproval, sendDiscordToolApprovalAuto } from '../platforms/discord.js';
 import { sendTelegramToolApproval, resolveTelegramToolApproval, sendTelegramToolApprovalAuto } from '../platforms/telegram.js';
 import { summarizeBuildOutput } from './build-summarizer.js';
@@ -50,25 +50,37 @@ import { buildToolApprovalPromptPayload, type ToolApprovalPromptPayloadWithSessi
 import Anthropic from '@anthropic-ai/sdk';
 import { getUserSetting, getApiKeyForProvider, getApiKeyForTerminalAi, SettingKeys, resolveModelForTool, resolveSessionLanguage } from './user-settings.js';
 import { buildBacklogPromptLine } from './backlog.js';
+import { isBriefReplyEnabled, shouldPrependBriefReplyLine, BRIEF_REPLY_PROMPT_LINE } from './brief-reply-rules.js';
+import { isThreadStateBadgeEnabled, hasPlanMarkerLine, stripPlanMarkerLine, PLAN_MARKER_PROMPT_LINE } from './thread-state-rules.js';
+import { decideSandboxDispatch } from './sandbox-dispatch-rules.js';
 import { pickAvailableAiTool } from './ai-tool-availability.js';
-import { isModelSelectableAiTool, isLanguage, DEFAULT_CHAT_LANGUAGE, tChat, type Language, UTILITY_MODEL_ANTHROPIC } from '@devrelay/shared';
+import { isModelSelectableAiTool, isLanguage, DEFAULT_CHAT_LANGUAGE, tChat, type Language, UTILITY_MODEL_ANTHROPIC, resolveDisplayModel } from '@devrelay/shared';
 import OpenAI from 'openai';
 import { generateToolRule } from './tool-format.js';
 import { processMessageFilesEmbedding } from './embedding-service.js';
 import { processTurnKnowledge } from './knowledge-service.js';
 import { isKnowledgeEnabled } from './knowledge-rank.js';
 import { maybeGenerateThreadAutoTitle } from './thread-auto-title.js';
+import { endReviewRun } from './review-run-state.js';
 import { checkIpAllowed } from './org-control.js';
 import { resolvePermissionPolicy } from './permission-policy.js';
 import type { ManagementInfo } from '@devrelay/shared';
 import { decideClaudeAuthUpdate } from './claude-auth-precedence.js';
 import { validateOAuthCode } from './claude-login-code.js';
+import { sanitizeOutputRelPath } from './attachment-validation.js';
 import { shouldRecordPlanAiSession, buildPlanAiSessionWhere } from './submission-guard.js';
 import { normalizeStopReason, isStopReasonTruncated } from './stop-reason.js';
 import { truncateOnLineBoundary } from './content-truncate.js';
 import { stripProgressMarkers } from './progress-markers.js';
 import { inFlightTurns } from './in-flight-turns.js';
 import { isUpdateBusyGuardEnabled } from './update-busy-rules.js';
+import {
+  isOrgIsolationFixesEnabled,
+  decideApprovalActor,
+  decideApprovalFallbackTargets,
+  resolveAgentFrameMismatchPolicy,
+  decideAgentFrame,
+} from './org-isolation-guard.js';
 
 /** サーバーが要求する最小プロトコルバージョン（これ未満の Agent は会話制限） */
 const MIN_PROTOCOL_VERSION = 0; // TODO: revert to 1 after agent update
@@ -317,6 +329,10 @@ const needsSessionRestart = new Set<string>();
 export function setupAgentWebSocket(connection: { socket: WebSocket }, req: FastifyRequest) {
   const ws = connection.socket;
   let machineId: string | null = null;
+  // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #3）: agent:connect の認証処理
+  // （await 中）に後続フレームが割り込んで未認証のまま処理されてしまうレースを防ぐため、
+  // 進行中の認証 Promise を保持する。
+  let authPromise: Promise<string | null> | null = null;
 
   console.log('🔌 New agent connection attempt');
 
@@ -324,12 +340,44 @@ export function setupAgentWebSocket(connection: { socket: WebSocket }, req: Fast
     try {
       const message: AgentMessage = JSON.parse(data.toString());
 
+      if (message.type !== 'agent:connect' && authPromise) {
+        // handleAgentConnect は reject しない設計のため catch は防御のみ
+        try { await authPromise; } catch { /* no-op */ }
+      }
+
+      if (message.type !== 'agent:connect') {
+        // サイクルO1 段階0: 認証済み machineId（この接続で agent:connect が確定させた値）と
+        // 自己申告の payload.machineId を照合する。未認証なら拒否、不一致は既定で上書きする
+        // （実測: インストーラ提供機は config.machineId が常に空文字、devrelay setup 提供機は
+        // ローカル生成 nanoid を送り続けるため、reject を既定にすると AI 応答が届かなくなる）。
+        const rawPayload = (message as unknown as { payload?: Record<string, unknown> }).payload;
+        const payloadMachineId = typeof rawPayload?.machineId === 'string' ? rawPayload.machineId : undefined;
+        const decision = decideAgentFrame({
+          enabled: isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES),
+          frameType: message.type,
+          authenticatedMachineId: machineId,
+          payloadMachineId,
+          mismatchPolicy: resolveAgentFrameMismatchPolicy(process.env.DEVRELAY_AGENT_FRAME_MISMATCH),
+        });
+        if (decision.action === 'reject') {
+          console.warn(`⚠️ [agent-frame] rejected ${message.type}: ${decision.reason}`);
+          return;
+        }
+        if (decision.mismatched) {
+          console.warn(`⚠️ [agent-frame] machineId mismatch normalized: ${message.type} (authenticated=${machineId?.substring(0, 8)}..., payload=${payloadMachineId ? payloadMachineId.substring(0, 8) + '...' : 'empty'})`);
+        }
+        if (rawPayload && 'machineId' in rawPayload) {
+          rawPayload.machineId = decision.machineId;
+        }
+      }
+
       switch (message.type) {
         case 'agent:connect':
           // handleAgentConnect が DB の machine.id を返す（token 無効時は null）
           // payload.machineId は Agent config 由来で空文字の場合があるため使わない
           // req.ip は組織 IP アクセス制限（#285）のチェックに使用
-          machineId = await handleAgentConnect(ws, message.payload, req.ip) ?? machineId;
+          authPromise = handleAgentConnect(ws, message.payload, req.ip);
+          machineId = await authPromise ?? machineId;
           break;
 
         case 'agent:disconnect':
@@ -872,10 +920,17 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
     const lang = await resolveSessionLanguage(sessionId);
     const mark = truncated ? tChat(lang, 'buildStatus.truncatedMark', { stopReason: sr }) : '';
 
+    // スレッド状態バッジ（プラン作成済み/実行済み/回答済み）: 保存前にプラン印の行を取り除く
+    // （画面に生の HTML コメント行がそのまま出ないようにする。exec ターンには印を前置していない
+    // ため通常は no-op）。印の有無の判定は取り除く前の raw `output` に対して行う。
+    const stateBadgeEnabled = isThreadStateBadgeEnabled(process.env.DEVRELAY_THREAD_STATE_BADGE);
+    const planMarkerPresent = stateBadgeEnabled && !isExec && hasPlanMarkerLine(output);
+    const outputForSave = stateBadgeEnabled ? stripPlanMarkerLine(output) : output;
+
     // Save final output to DB（usageData がある場合は JSON として保存、出力ファイルも同時保存）
     // contextInfo（📊 Rate Limit 等）を含めて保存（WS 配信内容と DB 内容を一致させる）
     const contextPrefix = getSessionContextInfo(sessionId);
-    const contentWithContext = contextPrefix + mark + output;
+    const contentWithContext = contextPrefix + mark + outputForSave;
     const aiMessage = await prisma.message.create({
       data: {
         sessionId,
@@ -883,9 +938,13 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
         content: contentWithContext,
         platform: 'system',
         usageData: usageData ?? undefined,
+        // 2026-11-22: filename（サブフォルダ再帰収集により `/` 区切りの相対パスを持つ）を
+        // sanitizeOutputRelPath() で正規化する。agent:ai:output はこれまで filename を
+        // 一切検証せず保存していたため、改変・バグのある Agent が `..` を送った場合に
+        // 下流（dev-report の ZIP 展開等）で脱出が成立し得た境界を閉じる。
         files: files && files.length > 0 ? {
           create: files.map(f => ({
-            filename: f.filename,
+            filename: sanitizeOutputRelPath(f.filename),
             mimeType: f.mimeType,
             size: f.size,
             content: Buffer.from(f.content, 'base64'),
@@ -894,6 +953,34 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
         } : undefined,
       }
     });
+
+    // スレッド状態バッジ（プラン作成済み/実行済み/回答済み）: サーバー自身が検知した事実のみを
+    // 記録する。`execCompletedAt`/`planReadyAt`=null のときだけ更新する atomic claim
+    // （`shouldRecordPlanAiSession` と同じ「最初に到達した時刻」規約。既に `executed` なら
+    // `planReadyAt` を立てても表示状態は変わらないため、書き込みを省くついでに判定も先に行う）。
+    if (stateBadgeEnabled) {
+      if (isExec) {
+        try {
+          const updated = await prisma.session.updateMany({
+            where: { id: sessionId, execCompletedAt: null },
+            data: { execCompletedAt: new Date() },
+          });
+          if (updated.count > 0) console.log(`🟢 execCompletedAt recorded: session=${sessionId}`);
+        } catch (err) {
+          console.error('❌ Could not save execCompletedAt:', (err as Error).message);
+        }
+      } else if (planMarkerPresent) {
+        try {
+          const updated = await prisma.session.updateMany({
+            where: { id: sessionId, execCompletedAt: null, planReadyAt: null },
+            data: { planReadyAt: new Date() },
+          });
+          if (updated.count > 0) console.log(`🟡 planReadyAt recorded: session=${sessionId}`);
+        } catch (err) {
+          console.error('❌ Could not save planReadyAt:', (err as Error).message);
+        }
+      }
+    }
 
     // 出力ファイルの埋め込みを非同期生成（fire-and-forget）
     if (files && files.length > 0) {
@@ -915,7 +1002,15 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
     }
 
     if (usageData) {
-      const models = usageData.modelUsage ? Object.keys(usageData.modelUsage).join(', ') : 'unknown';
+      // 使用モデル誤判定根治サイクル（2026-12-03）: 本体モデルを先頭に、
+      // modelUsage に混ざった他のモデル（タイトル生成の Haiku 等）も括弧書きで出す。
+      const mainModel = resolveDisplayModel(usageData);
+      const otherModels = usageData.modelUsage
+        ? Object.keys(usageData.modelUsage).filter((k) => k !== mainModel)
+        : [];
+      const models = mainModel
+        ? mainModel + (otherModels.length > 0 ? ` (+${otherModels.join(', ')})` : '')
+        : 'unknown';
       console.log(`💾 Usage data saved: duration=${usageData.durationMs}ms, models=${models}`);
     }
 
@@ -968,7 +1063,10 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
     // Finalize progress with final message（DB メッセージ ID を付与して WS 配信）
     // #377: マークは DB 保存内容（contentWithContext）と同様にここでも先頭に付与する
     // （mark + contextPrefix... にすると DB と Discord/Web で並び順が食い違うため、常に mark を output 側に付ける）
-    await finalizeProgress(sessionId, mark + output, files, aiMessage.id);
+    // スレッド状態バッジ: ライブ配信にも DB と同じ outputForSave（プラン印除去済み）を使う
+    // （DB 保存内容と配信内容を一致させる既存方針。印が生のまま画面に出る事故を防ぐ）。
+    await finalizeProgress(sessionId, mark + outputForSave, files, aiMessage.id);
+    endReviewRun(sessionId);
   } else {
     // Append partial output to progress buffer
     appendSessionOutput(sessionId, output);
@@ -1524,6 +1622,8 @@ export async function sendPromptToAgent(
   // #309: aiTool 引数が未指定（ask/teamexec/MCP 経由）の場合、DB の Session.aiTool にフォールバックする。
   // これが無いと model 解決がツール判定できず常に claude 用キーを読んでしまう（#306 時点の潜在バグ）。
   let terminalMode = false;
+  let sandboxEnabled = false;
+  let replySummaryEnabled = false;
   let resolvedAiTool: AiTool = aiTool ?? 'claude';
   let sessionAiToolForFallback: AiTool | undefined;
   let projectDefaultAiForFallback: AiTool | undefined;
@@ -1531,9 +1631,12 @@ export async function sendPromptToAgent(
   try {
     const session = await prisma.session.findUnique({
       where: { id: sessionId },
-      select: { aiTool: true, usageCase: true, project: { select: { terminalMode: true, defaultAi: true } } },
+      select: { aiTool: true, usageCase: true, project: { select: { terminalMode: true, sandboxEnabled: true, replySummaryEnabled: true, defaultAi: true } } },
     });
     terminalMode = !!session?.project?.terminalMode;
+    sandboxEnabled = !!session?.project?.sandboxEnabled;
+    // 要約スイッチサイクル（2026-11-28）: このクエリに相乗りさせ、新規 DB 問い合わせを増やさない。
+    replySummaryEnabled = !!session?.project?.replySummaryEnabled;
     backlogUsageCase = session?.usageCase ?? null;
     if (!aiTool && session?.aiTool) {
       resolvedAiTool = session.aiTool as AiTool;
@@ -1542,6 +1645,13 @@ export async function sendPromptToAgent(
     projectDefaultAiForFallback = session?.project?.defaultAi as AiTool | undefined;
   } catch {
     // DB 失敗時は false / デフォルト aiTool のまま（既存挙動を維持）
+  }
+
+  // サイクルSB-1b: Sandbox が ON のプロジェクトだが、宛先 Agent が 'sandbox-host' capability を
+  // 未申告（Windows 以外・古い版）なら送信を拒否する（fail-closed。sandboxEnabled=false のときは
+  // このチェック自体が常に許可するため、既存の全ターンに影響しない）。
+  if (!decideSandboxDispatch({ sandboxEnabled, capabilityDeclared: agentHasCapability(machineId, 'sandbox-host') }).allowed) {
+    throw new Error(tChat(resolvedLanguage, 'sandbox.capabilityMissing'));
   }
 
   // 2026-10-02 実機事故の対策: Agent が resolveEffectiveAiTool() で要求ツールを未インストールの
@@ -1572,13 +1682,39 @@ export async function sendPromptToAgent(
   // #332: permissionPolicy 未指定時は 'interactive' に解決して常に明示値を送る
   const resolvedPermissionPolicy = permissionPolicy ?? 'interactive';
 
+  let promptToSend = prompt;
+
+  // 応答の書式サイクル（2026-11-23）: チャット本文を短く・結論先出しにするための暫定前置き
+  // （サーバー側、Agent 更新 `u` 不要）。terminalMode / クロスユーザー ask（statePolicy あり）/
+  // 引継ぎターンには付けない。既定 ON（DEVRELAY_BRIEF_REPLY=0 で無効化）。
+  // 要約スイッチサイクル（2026-11-28）: 本契約文は「本文用要約はサーバー側で別に作る」と
+  // 宣言する内容のため、プロジェクトの要約スイッチが OFF のときは送らない（要約しないのに
+  // 送ると実態と異なる指示になるため）。
+  if (
+    isBriefReplyEnabled(process.env.DEVRELAY_BRIEF_REPLY) &&
+    replySummaryEnabled &&
+    shouldPrependBriefReplyLine({ terminalMode, hasStatePolicy: !!scopeOptions?.statePolicy, handoverTurn: !!scopeOptions?.handoverTurn })
+  ) {
+    promptToSend = `${BRIEF_REPLY_PROMPT_LINE}\n\n${promptToSend}`;
+  }
+
+  // スレッド状態バッジ（プラン作成済み/実行済み/回答済み）: この送信経路は常に plan ターン
+  // （exec は execConversation() が別経路で送るため、ここを通らない）。AI 自身に
+  // 「計画の提示か、質問の回答か」を機械可読な印で申告させる（文章の意味は読まない）。
+  // ガード条件は BRIEF_REPLY と同じ（terminalMode へは書式指示を打ち込ませない等）。
+  if (
+    isThreadStateBadgeEnabled(process.env.DEVRELAY_THREAD_STATE_BADGE) &&
+    shouldPrependBriefReplyLine({ terminalMode, hasStatePolicy: !!scopeOptions?.statePolicy, handoverTurn: !!scopeOptions?.handoverTurn })
+  ) {
+    promptToSend = `${PLAN_MARKER_PROMPT_LINE}\n\n${promptToSend}`;
+  }
+
   // Backlog 連携（2026-11-21）: スレッドの案件が課題キーなら、AI に「このスレッドの課題」を 1 行で知らせる。
   // クロスユーザー ask（statePolicy あり）と引継ぎターンには付けない。失敗しても送信は続ける。
-  let promptToSend = prompt;
   // 端末モード（PTY へ打ち込む）にも付けない。
   if (backlogUsageCase && !terminalMode && !scopeOptions?.statePolicy && !scopeOptions?.handoverTurn) {
     const line = await buildBacklogPromptLine(userId, backlogUsageCase).catch(() => null);
-    if (line) promptToSend = `${line}\n\n${prompt}`;
+    if (line) promptToSend = `${line}\n\n${promptToSend}`;
   }
 
   // サイクル3.1: 実行中ターン台帳に登録。解除は handleAiOutput(isComplete) / handleAiCancelled /
@@ -1595,7 +1731,7 @@ export async function sendPromptToAgent(
       // 未インストールの要求ツールを別ツールへ無断で差し替えた後も、サーバーは古いツール名を
       // 送り続けてしまう。Agent 再起動直後の sessionInfoMap 消失時の自動初期化でも resolveEffectiveAiTool()
       // を経ずに payload.aiTool がそのまま採用されるため、ここで実態に合わせておく必要がある）
-      sessionId, prompt: promptToSend, userId, files, missedMessages, projectPath, aiTool: resolvedAiTool, terminalMode, forceNewSession,
+      sessionId, prompt: promptToSend, userId, files, missedMessages, projectPath, aiTool: resolvedAiTool, terminalMode, sandboxEnabled, forceNewSession,
       model: resolvedModel, language: resolvedLanguage, permissionPolicy: resolvedPermissionPolicy,
       agentScopeId: scopeOptions?.agentScopeId,
       resumeSessionId: scopeOptions?.resumeSessionId,
@@ -1701,7 +1837,17 @@ export function executeCrossProjectQuery(
         undefined, // language
         resolvePermissionPolicy('ask'),
         statePolicy || agentScopeId ? { statePolicy, agentScopeId } : undefined,
-      );
+      ).catch((err: Error) => {
+        // サイクルSB-1b: sendPromptToAgent が同期 throw ではなく reject で失敗を返す経路が
+        // 増えたため（Sandbox capability 未申告の拒否）、runHandoverTurn と同じく確実に
+        // pendingCrossQueries を解放して呼び出し元へ伝える（無いと timeoutMs まで無言で待つ）。
+        const pending = pendingCrossQueries.get(sessionId);
+        if (pending) {
+          clearTimeout(pending.timeout);
+          pendingCrossQueries.delete(sessionId);
+          pending.reject(err);
+        }
+      });
     }, 500);
   });
 }
@@ -1744,7 +1890,17 @@ export function executeCrossProjectExec(
     startSession(machineId, sessionId, projectName, projectPath, aiTool);
     // 少し待ってから exec 送信（セッション登録のタイミング確保）
     setTimeout(() => {
-      execConversation(machineId, sessionId, projectPath, userId, instruction);
+      // サイクルSB-1b: execConversation が reject で失敗を返す経路が増えたため
+      // （Sandbox capability 未申告の拒否）、runHandoverTurn と同じく確実に
+      // pendingCrossQueries を解放して呼び出し元へ伝える（無いと timeoutMs まで無言で待つ）。
+      execConversation(machineId, sessionId, projectPath, userId, instruction).catch((err: Error) => {
+        const pending = pendingCrossQueries.get(sessionId);
+        if (pending) {
+          clearTimeout(pending.timeout);
+          pendingCrossQueries.delete(sessionId);
+          pending.reject(err);
+        }
+      });
     }, 500);
   });
 }
@@ -2302,11 +2458,30 @@ export async function execConversation(
   // `a` で選択した AI ツール（例: Devin CLI）が無視されてしまう。
   const session = await prisma.session.findUnique({
     where: { id: sessionId },
-    select: { aiTool: true, project: { select: { terminalMode: true, defaultAi: true } } },
+    select: { aiTool: true, project: { select: { terminalMode: true, sandboxEnabled: true, defaultAi: true } } },
   });
   const terminalMode = !!session?.project?.terminalMode;
+  const sandboxEnabled = !!session?.project?.sandboxEnabled;
   // #309: aiTool 対応の model 解決に使う（未取得時は 'claude' フォールバック、Agent 側の既定と一致させる）
   const requestedAiTool = (session?.aiTool as AiTool | undefined) ?? 'claude';
+
+  // #316: language 未指定時は UserSettings.language で補完する（単一情報源方式、#306 と同じ設計）
+  // サイクルSB-1b: 下の Sandbox 拒否メッセージでも使うため、model 解決より前に出す。
+  let resolvedLanguage = language;
+  if (resolvedLanguage === undefined) {
+    try {
+      const stored = await getUserSetting(userId, SettingKeys.LANGUAGE);
+      resolvedLanguage = isLanguage(stored) ? stored : DEFAULT_CHAT_LANGUAGE;
+    } catch {
+      resolvedLanguage = DEFAULT_CHAT_LANGUAGE;
+    }
+  }
+
+  // サイクルSB-1b: Sandbox が ON のプロジェクトだが、宛先 Agent が 'sandbox-host' capability を
+  // 未申告なら送信を拒否する（sendPromptToAgent と同じ判定。sandboxEnabled=false のときは常に許可）。
+  if (!decideSandboxDispatch({ sandboxEnabled, capabilityDeclared: agentHasCapability(machineId, 'sandbox-host') }).allowed) {
+    throw new Error(tChat(resolvedLanguage, 'sandbox.capabilityMissing'));
+  }
 
   // 2026-10-02 実機事故の対策: sendPromptToAgent と同じく、Agent が resolveEffectiveAiTool() で
   // 未インストールの要求ツールを別ツールへ差し替える場合に備え、サーバー側も申告された
@@ -2324,16 +2499,6 @@ export async function execConversation(
       resolvedModel = await resolveModelForTool(userId, resolvedAiTool, 'exec');
     } catch {
       // 取得失敗時は従来どおり undefined = SDK/CLI デフォルト
-    }
-  }
-  // #316: language 未指定時は UserSettings.language で補完する（単一情報源方式、#306 と同じ設計）
-  let resolvedLanguage = language;
-  if (resolvedLanguage === undefined) {
-    try {
-      const stored = await getUserSetting(userId, SettingKeys.LANGUAGE);
-      resolvedLanguage = isLanguage(stored) ? stored : DEFAULT_CHAT_LANGUAGE;
-    } catch {
-      resolvedLanguage = DEFAULT_CHAT_LANGUAGE;
     }
   }
 
@@ -2355,6 +2520,7 @@ export async function execConversation(
       skipPermissions: machine?.skipPermissions ?? false,
       disableAsk: machine?.disableAsk ?? false,
       terminalMode,
+      sandboxEnabled,
       model: resolvedModel,
       // 2026-10-02 修正: 差し替え後の resolvedAiTool を送る（生の session.aiTool のままだと
       // Agent が実際に使うツールと食い違ったログ・診断になる。Agent 側は handleConversationExec で
@@ -2764,7 +2930,7 @@ async function handleToolApprovalRequest(payload: ToolApprovalRequestPayload) {
       broadcastToolApprovalToWeb(sessionId, {
         type: 'web:tool:approval:resolved',
         payload: { requestId, behavior: 'deny', projectId },
-      });
+      }, pending.userId);
       resolveToolApprovalOnPlatforms(sessionId, requestId, 'deny');
     }
   }, TOOL_APPROVAL_TIMEOUT);
@@ -2824,7 +2990,7 @@ async function handleToolApprovalRequest(payload: ToolApprovalRequestPayload) {
   broadcastToolApprovalToWeb(sessionId, {
     type: 'web:tool:approval',
     payload: approvalPayload,
-  });
+  }, userId);
   broadcastToolApprovalToPlatforms(sessionId, approvalPayload);
 
   // FCM プッシュ通知 + 通知レコード作成（モバイルアプリ用）
@@ -2855,9 +3021,10 @@ async function handleToolApprovalAuto(payload: ToolApprovalAutoPayload) {
   const reason = payload.reason;
 
   // セッションの projectId を取得（WebUI のタブルーティング用）
+  // サイクルO1 段階0: フォールバック配信先の判定用に userId も同じクエリに相乗りさせる（新規クエリ無し）
   const session = await prisma.session.findUnique({
     where: { id: sessionId },
-    select: { project: { select: { id: true } } },
+    select: { project: { select: { id: true } }, userId: true },
   });
   const projectId = session?.project?.id;
 
@@ -2872,7 +3039,7 @@ async function handleToolApprovalAuto(payload: ToolApprovalAutoPayload) {
   broadcastToolApprovalToWeb(sessionId, {
     type: 'web:tool:approval:auto',
     payload: { toolName, toolInput, projectId, status, reason },
-  });
+  }, session?.userId);
   // #332: Discord/Telegram への通知は従来どおり「自動承認」のみ（deny 用の文言は用意していないため、
   // deny は DB 記録 + WebUI 通知のみで足りるとして対象外。プラットフォーム関数のシグネチャは変更しない）
   if (status === 'auto') {
@@ -2882,15 +3049,31 @@ async function handleToolApprovalAuto(payload: ToolApprovalAutoPayload) {
 
 /**
  * WebUI/Discord/Telegram からのツール承認応答を処理し、Agent に転送する
+ * @param actorUserId 応答した人の DevRelay userId（WebUI のみ渡す。Discord/Telegram は
+ *   DevRelay userId を持たないため未指定のままでよい＝従来どおり誰でも応答できる）
  * @returns 処理成功なら true、requestId が見つからなければ false
  */
 export function handleToolApprovalUserResponse(
   requestId: string,
-  response: { behavior: 'allow' | 'deny'; message?: string; approveAll?: boolean; alwaysAllow?: boolean; answers?: Record<string, string> }
+  response: { behavior: 'allow' | 'deny'; message?: string; approveAll?: boolean; alwaysAllow?: boolean; answers?: Record<string, string> },
+  actorUserId?: string
 ): boolean {
   const pending = pendingToolApprovalRequests.get(requestId);
   if (!pending) {
     console.log(`⚠️ Unknown tool approval requestId: ${requestId}`);
+    return false;
+  }
+
+  // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #2）: WebUI からの応答は承認の所有者
+  // （pending.userId、machine.userId から解決済み）本人のものだけを受理する。
+  // pending から削除せず・Agent にも転送せず、本人がその後も正しく応答できる状態を保つ。
+  const actorDecision = decideApprovalActor({
+    enabled: isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES),
+    pendingUserId: pending.userId,
+    actorUserId,
+  });
+  if (actorDecision.action === 'deny') {
+    console.warn(`⚠️ Tool approval response denied: actor mismatch (requestId=${requestId.substring(0, 8)}..., pendingUserId=${pending.userId?.substring(0, 8)}..., actorUserId=${actorUserId?.substring(0, 8)}...)`);
     return false;
   }
 
@@ -2929,7 +3112,7 @@ export function handleToolApprovalUserResponse(
   broadcastToolApprovalToWeb(pending.sessionId, {
     type: 'web:tool:approval:resolved',
     payload: { requestId, behavior: response.behavior, projectId: pending.projectId },
-  });
+  }, pending.userId);
   resolveToolApprovalOnPlatforms(pending.sessionId, requestId, response.behavior);
 
   return true;
@@ -2938,29 +3121,47 @@ export function handleToolApprovalUserResponse(
 /**
  * 指定セッションの保留中ツール承認一覧を取得する（WS 再接続時・//connect 時の復元用）
  * メモリ Map から直接ペイロードを構築（DB round-trip 不要、DB 保存失敗時でも復元可能）
+ *
+ * @param requestUserId 指定すると `entry.userId` が解決済み（machine.userId が取れた）かつ
+ *   不一致のエントリを除外する。`entry.userId` が未解決（極端なケース）のものは従来どおり残す
+ *   （後方互換・fail-open。呼び出し元が自分の再接続復元用に使う限り、本人以外の userId が
+ *   混入することはそもそも無い想定）
  */
-export function getPendingToolApprovalsForSession(sessionId: string): ToolApprovalPromptPayloadWithSession[] {
+export function getPendingToolApprovalsForSession(sessionId: string, requestUserId?: string): ToolApprovalPromptPayloadWithSession[] {
   const results: ToolApprovalPromptPayloadWithSession[] = [];
   for (const [requestId, entry] of pendingToolApprovalRequests) {
-    if (entry.sessionId === sessionId) {
-      results.push(buildToolApprovalPromptPayload({
-        requestId,
-        toolName: entry.toolName,
-        toolInput: entry.toolInput,
-        sessionId: entry.sessionId,
-        projectId: entry.projectId,
-        isQuestion: entry.isQuestion,
-      }));
+    if (entry.sessionId !== sessionId) continue;
+    if (
+      isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES) &&
+      requestUserId &&
+      entry.userId &&
+      entry.userId !== requestUserId
+    ) {
+      continue;
     }
+    results.push(buildToolApprovalPromptPayload({
+      requestId,
+      toolName: entry.toolName,
+      toolInput: entry.toolInput,
+      sessionId: entry.sessionId,
+      projectId: entry.projectId,
+      isQuestion: entry.isQuestion,
+    }));
   }
   return results;
 }
 
 /**
  * セッションの全 Web 参加者に ServerToWebMessage を送信するヘルパー
- * 参加者が見つからない場合は全 Web クライアントにフォールバックブロードキャスト
+ * 参加者が見つからない場合のフォールバック挙動は `ownerUserId` と `decideApprovalFallbackTargets()` で決める。
+ *
+ * サイクルO1 段階0（doc/org-isolation-survey.md 6-1）: 従来は参加者が見つからない場合、
+ * 無条件で「全 Web クライアント」へブロードキャストしていた（requestId を含む承認カードが
+ * 他組織・他ユーザーのタブにも届き、横取り承認が可能だった）。既定（キルスイッチ ON）では
+ * セッション所有者（`ownerUserId`）の全タブにのみ限定し、所有者不明時は送らない。
+ * キルスイッチ OFF のときだけ従来どおり全体へ配信する。
  */
-function broadcastToolApprovalToWeb(sessionId: string, message: ServerToWebMessage) {
+function broadcastToolApprovalToWeb(sessionId: string, message: ServerToWebMessage, ownerUserId?: string | null) {
   const participants = getSessionParticipants(sessionId);
   const webParticipants = participants.filter(p => p.platform === 'web');
 
@@ -2971,11 +3172,28 @@ function broadcastToolApprovalToWeb(sessionId: string, message: ServerToWebMessa
       console.log(`⏱️ [APPROVAL] broadcast to chatId=${chatId.substring(0, 20)}... sent=${sent}`);
     }
     console.log(`🔐 Tool approval broadcast: ${webParticipants.length} web participant(s) for session ${sessionId.substring(0, 8)}...`);
-  } else {
-    // 参加者なし → 全 Web クライアントにフォールバック（参加者管理の不整合を回避）
+    return;
+  }
+
+  // 参加者なし → フォールバック。mode の決定だけが目的のため allChatIds は使わない
+  // （'owner' は broadcastWebRawMessageToUser() が webClients を自前で絞り込む。'broadcast' は
+  // 旧実装どおり broadcastWebRawMessage() を使う。'none' は何も送らない）。
+  const plan = decideApprovalFallbackTargets({
+    enabled: isOrgIsolationFixesEnabled(process.env.DEVRELAY_ORG_ISOLATION_FIXES),
+    ownerUserId,
+    allChatIds: [],
+  });
+  if (plan.mode === 'none') {
+    console.warn(`⚠️ Tool approval fallback skipped: owner unknown for session ${sessionId.substring(0, 8)}... (no participants found)`);
+    return;
+  }
+  if (plan.mode === 'broadcast') {
     const sent = broadcastWebRawMessage(message);
     console.log(`⚠️ Tool approval fallback broadcast: ${sent} web client(s) (no participants found for session ${sessionId.substring(0, 8)}...)`);
+    return;
   }
+  const sent = broadcastWebRawMessageToUser(ownerUserId as string, message);
+  console.log(`⚠️ Tool approval fallback broadcast (owner-only): ${sent} web client(s) for session ${sessionId.substring(0, 8)}...`);
 }
 
 /**

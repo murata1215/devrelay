@@ -421,6 +421,81 @@ describe('decideThreadRowAction（B1: readOnly のとき絶対に server-switch 
       }
     }
   });
+
+  test('displayedSessionId 未指定時は全既存ケースで現行と完全同一（回帰固定、B1 の核心を再実行）', () => {
+    const sessionIds = ['s1', 's2', ''];
+    const currentIds = [null, undefined, 's1', 's2', 'other'];
+    const switchingVals = [true, false];
+    const readOnlyVals = [true, false];
+    for (const sessionId of sessionIds) {
+      for (const currentSessionId of currentIds) {
+        for (const switching of switchingVals) {
+          for (const readOnly of readOnlyVals) {
+            const withDisplayed = decideThreadRowAction({ sessionId, currentSessionId, readOnly, switching });
+            const withoutDisplayed = decideThreadRowAction({ sessionId, currentSessionId, displayedSessionId: undefined, readOnly, switching });
+            assert.deepEqual(withDisplayed, withoutDisplayed);
+          }
+        }
+      }
+    }
+  });
+});
+
+describe('decideThreadRowAction（スレッド宛先バグ根治サイクル 2026-11-30: displayedSessionId による再同期）', () => {
+  test('ハイライトは一致・窓の中身が食い違う・readOnly=false → server-switch（再同期を許す）', () => {
+    const action = decideThreadRowAction({
+      sessionId: 's1',
+      currentSessionId: 's1',
+      displayedSessionId: 's2',
+      readOnly: false,
+      switching: false,
+    });
+    assert.deepEqual(action, { kind: 'server-switch', sessionId: 's1' });
+  });
+
+  test('ハイライトは一致・窓の中身が食い違う・readOnly=true → local-select（B1 不変条件を維持、server-switch は返さない）', () => {
+    const action = decideThreadRowAction({
+      sessionId: 's1',
+      currentSessionId: 's1',
+      displayedSessionId: 's2',
+      readOnly: true,
+      switching: false,
+    });
+    assert.deepEqual(action, { kind: 'local-select', sessionId: 's1' });
+  });
+
+  test('ハイライトも窓の中身も一致 → noop already-current（再同期しない）', () => {
+    const action = decideThreadRowAction({
+      sessionId: 's1',
+      currentSessionId: 's1',
+      displayedSessionId: 's1',
+      readOnly: false,
+      switching: false,
+    });
+    assert.deepEqual(action, { kind: 'noop', reason: 'already-current' });
+  });
+
+  test('displayedSessionId:null（プロジェクト横断表示）は再同期対象にしない', () => {
+    const action = decideThreadRowAction({
+      sessionId: 's1',
+      currentSessionId: 's1',
+      displayedSessionId: null,
+      readOnly: false,
+      switching: false,
+    });
+    assert.deepEqual(action, { kind: 'noop', reason: 'already-current' });
+  });
+
+  test('sessionId !== currentSessionId のときは displayedSessionId があっても従来判定のまま', () => {
+    const action = decideThreadRowAction({
+      sessionId: 's1',
+      currentSessionId: 's2',
+      displayedSessionId: 's3',
+      readOnly: false,
+      switching: false,
+    });
+    assert.deepEqual(action, { kind: 'server-switch', sessionId: 's1' });
+  });
 });
 
 describe('buildProjectSelectorOptions（F2/F3: displayName ?? name を各行に適用）', () => {

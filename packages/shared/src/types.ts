@@ -53,11 +53,23 @@ export const PROTOCOL_VERSION = 1;
  * `hooks.PreToolUse` を実装できるため）。`agents/windows` は `claude` CLI を直接 spawn する構造の
  * ため in-process フックを実装できず、申告しない（'cross-ask-isolation' と同じ fail-closed 方針で、
  * サーバーは未申告 Agent へのクロスユーザー ask を断る。`cross-ask-isolation-rules.ts` 参照）。
+ *
+ * 'sandbox-host' = サイクルSB-1b（2026-11-23）: Sandbox 実行（Claude Agent SDK の
+ * `spawnClaudeCodeProcess` で起動を Windows サービス `NT SERVICE\devrelay-sandbox` に委譲し、
+ * 外向き通信を許可リストに限定する機能、SB-1a-1/1a-2）に対応していることをサーバーに保証する。
+ * **実行時に `process.platform === 'win32'` のときだけ申告する**（`agents/linux` パッケージは
+ * Linux でもビルド・実行されるため、他の capability と異なりパッケージ単位の固定リストでは
+ * 表現できない。`shouldDeclareSandboxHostCapability()` 参照）。`agents/macos`・`agents/windows`
+ * （Electron 版）は常に申告しない（Sandbox Host 自体が Windows + `agents/linux` 専用のため）。
+ * サーバーは `Project.sandboxEnabled=true` のプロジェクトへの指示を、宛先 Agent が本 capability を
+ * 未申告の場合は送信せず拒否する（'cross-ask-isolation' と同じ fail-closed 方針。制限なしで
+ * 実行してしまう事故を防ぐため）。
  */
-export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make';
+export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host';
 
-/** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源） */
-export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make'];
+/** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源）。
+ *  'sandbox-host' は実行時条件付きのため、ここには含めず各 Agent の接続処理側で個別に扱う。 */
+export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make'];
 
 /**
  * 案C′（クロス ask のセッション継続）サイクルC1: 一時セッションの状態ポリシー。
@@ -167,7 +179,7 @@ export interface Project {
   lastUsed?: Date;
 }
 
-export type AiTool = 'claude' | 'gemini' | 'codex' | 'aider' | 'devin';
+export type AiTool = 'claude' | 'gemini' | 'codex' | 'aider' | 'devin' | 'opencode';
 
 /** AI API プロバイダー（API キー管理・機能別プロバイダー選択で使用） */
 export type AiProvider = 'openai' | 'anthropic' | 'gemini' | 'none';
@@ -466,7 +478,20 @@ export type ServerToAgentMessage =
   | { type: 'server:capability:sync'; payload: { trigger?: 'idle' | 'manual' } }
   | { type: 'server:raw:prompt'; payload: RawPromptPayload }
   | { type: 'server:repo:auth'; payload: RepoAuthResponsePayload }
-  | { type: 'server:handover:apply'; payload: HandoverApplyPayload };
+  | { type: 'server:handover:apply'; payload: HandoverApplyPayload }
+  | { type: 'server:restarting'; payload: ServerRestartingPayload };
+
+/**
+ * サーバー再起動の予告（再起動資産性サイクル、2026-11-25）。
+ * サーバーがまだ正常稼働しているうち（停止信号を受ける前）に送る best-effort な予告で、
+ * Agent はこれを受けて次の再接続を早める（バックオフをリセットし、初回待ちを短くする）。
+ * 届かなくても実害はない（Agent の既存の無期限リトライが代わりに復帰させる）ため、
+ * 新しい capability は設けない（未対応の旧 Agent は単に無視する）。
+ */
+export interface ServerRestartingPayload {
+  /** 予告からプロセス終了までのおおよその待ち時間（ms）。Agent 側の表示用（UI は持たないため現状未使用） */
+  noticeMs: number;
+}
 
 /**
  * スレッド引継ぎ（`n` コマンド）: 引継ぎ書を `<projectPath>/doc/handover/` に置き、
@@ -633,6 +658,8 @@ export interface ConversationExecPayload {
   disableAsk?: boolean;
   /** 端末インタフェースモード（PTY 経由で claude --continue 起動、Project 単位） */
   terminalMode?: boolean;
+  /** サイクルSB-1b: Sandbox 実行対象かどうか（Project.sandboxEnabled をサーバーが転送、Project 単位） */
+  sandboxEnabled?: boolean;
   /** Claude SDK モデル指定（例: 'sonnet', 'opus', 'haiku'） */
   model?: string;
   /**
@@ -886,6 +913,8 @@ export interface AiPromptPayload {
   aiTool?: AiTool;
   /** 端末インタフェースモード（Project.terminalMode をサーバーが転送、Project 単位の設定） */
   terminalMode?: boolean;
+  /** サイクルSB-1b: Sandbox 実行対象かどうか（Project.sandboxEnabled をサーバーが転送、Project 単位の設定） */
+  sandboxEnabled?: boolean;
   /** MCP 経由の新規 submit: 前回セッションの JSONL 注入・resume をスキップ */
   forceNewSession?: boolean;
   /** Claude SDK モデル指定（例: 'sonnet', 'opus', 'haiku'）。省略時は SDK デフォルト */
@@ -929,6 +958,17 @@ export interface AiPromptPayload {
 // -----------------------------------------------------------------------------
 
 /**
+ * raw-completion がリクエストで受け付ける思考量（Claude SDK `Options.effort` / Codex
+ * `-c model_reasoning_effort=` へそのまま渡す）。SDK の `EffortLevel`（`sdk.d.ts`）と同一の 5 値。
+ * `thinking`/`maxThinkingTokens`（deprecated）は使わない — effort 1本に統一する設計判断
+ * （`rules/project.md` の raw-completion 節参照）。
+ */
+export type RawEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** `RawEffort` として許可する値の一覧（サーバー側検証・Agent 側テストへ注入する単一情報源） */
+export const RAW_EFFORTS: readonly RawEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
  * raw-completion の Server → Agent プロンプト送信ペイロード。
  * `sessionId` は `raw_` プレフィックス固定（`apps/server/src/services/raw-completion-guard.ts` の
  * `buildRawSessionId` で生成）。
@@ -952,6 +992,13 @@ export interface RawPromptPayload {
    * （`connection.ts` の `handleRawPrompt` が分岐。`ai-runner.ts` は 0 行変更）。
    */
   ai?: 'claude' | 'codex';
+  /**
+   * 思考量（省略時は何も指定しない＝従来どおりの挙動）。`ai==='claude'` なら SDK
+   * `Options.effort` へ、`ai==='codex'` なら `-c model_reasoning_effort="<値>"` へそのまま渡る。
+   * 未対応の旧 Agent は capability `raw-completion-effort` 未申告としてサーバー側で弾かれるため、
+   * この値が Agent に届く時点で対応済みであることが保証されている。
+   */
+  effort?: RawEffort;
   /**
    * Agent 側のタイムアウト予算（ミリ秒）。Server 側の `timeoutS` より短く設定し
    * （実装プランの「timeout の歪み」対策、目安 90%）、Agent の `finally` 応答が
@@ -1011,6 +1058,7 @@ export type UserCommand =
   | { type: 'select'; number: number }
   | { type: 'status' }
   | { type: 'recent' }
+  | { type: 'review' }  // Team のレビュアーへ一度だけ ask し、元の AI に再考させる
   | { type: 'continue' }  // 前回の接続先に再接続
   | { type: 'clear' }     // 会話履歴をクリア
   // プラン実行（会話履歴リセットポイント）。prompt 付きで直接指示も可
@@ -1185,7 +1233,11 @@ export interface ToolApprovalPromptPayload {
 
 /** ブラウザ → サーバー */
 export type WebClientMessage =
-  | { type: 'web:command'; payload: { text: string; files?: FileAttachment[]; projectId?: string } }
+  // スレッド宛先バグ根治サイクル（2026-11-30）: sessionId は任意。未指定の旧クライアントは
+  // 従来どおりサーバーの ChannelSession.currentSessionId で宛先が決まる（完全後方互換）。
+  // 指定された場合は「クライアントが見ているスレッドが正」として検証・優先される
+  // （services/thread-target-guard.ts 参照）。
+  | { type: 'web:command'; payload: { text: string; files?: FileAttachment[]; projectId?: string; sessionId?: string } }
   | { type: 'web:tool:approval:response'; payload: { requestId: string; behavior: 'allow' | 'deny'; approveAll?: boolean; alwaysAllow?: boolean; answers?: Record<string, string> } }
   | { type: 'web:assist'; payload: VoiceAssistRequestPayload }
   | { type: 'web:ping' }
@@ -1203,21 +1255,30 @@ export type WebClientMessage =
  * apps/web/src/hooks/useWebSocket.ts 側で独自に再宣言されていた型ドリフトを解消）
  */
 export type ServerToWebMessage =
-  | { type: 'web:response'; payload: { message: string; files?: FileAttachment[]; projectId?: string; sessionId?: string; messageId?: string } }
+  | { type: 'web:response'; payload: { message: string; files?: FileAttachment[]; projectId?: string; sessionId?: string; messageId?: string; shareUrl?: string } }
   | { type: 'web:progress'; payload: { output: string; elapsed: number; projectId?: string; sessionId?: string } }
   | { type: 'web:session_info'; payload: { projectId: string; sessionId: string; title?: string; agentScopeId?: string } }
   | { type: 'web:user_message'; payload: { content: string; files?: FileAttachment[]; projectId?: string; sessionId?: string; messageId?: string } }
   | { type: 'web:tool:approval'; payload: ToolApprovalPromptPayload }
   | { type: 'web:tool:approval:resolved'; payload: { requestId: string; behavior: 'allow' | 'deny'; projectId?: string } }
   | { type: 'web:tool:approval:auto'; payload: { toolName: string; toolInput: Record<string, unknown>; projectId?: string; status?: string; reason?: string } }
-  | { type: 'web:error'; payload: { error: string } }
+  // スレッド宛先バグ根治サイクル（2026-11-30）: projectId/sessionId は任意。送信拒否
+  // （例: 宛先スレッドが見つからない・他人のもの）を正しいタブに表示するために使う。
+  // 省略時は従来どおり現在アクティブなタブに表示する（fail-open）。
+  | { type: 'web:error'; payload: { error: string; projectId?: string; sessionId?: string } }
   | { type: 'web:assist:response'; payload: VoiceAssistResponsePayload }
   | { type: 'web:pong' }
   // 高辻ナレッジ サイクル4: ナレッジ回答（RAG）のストリーミング配信。answerId で複数の進行中
   // 回答（新しい検索で前の回答が破棄される場合等）を区別する。
   | { type: 'knowledge:answer:delta'; payload: { answerId: string; text: string } }
   | { type: 'knowledge:answer:done'; payload: KnowledgeAnswerDonePayload }
-  | { type: 'knowledge:answer:error'; payload: { answerId: string; message: string } };
+  | { type: 'knowledge:answer:error'; payload: { answerId: string; message: string } }
+  | { type: 'web:server:restarting'; payload: ServerRestartingPayload }
+  // ゴースト進捗ボックス根治サイクル（2026-12-03）: `sessionParticipants` 登録に依存しない
+  // ターン終了シグナル。`web:response` が参加者不在等で届かなかった場合でも、セッション
+  // 所有者の全タブへこのフレームが届けば `Tab.progress` を確実にクリアできる（negative ack）。
+  // `reason` は診断用（UI 分岐には使わない）。
+  | { type: 'web:turn:ended'; payload: { sessionId: string; projectId?: string; reason: 'completed' | 'stopped' | 'not-running' } };
 
 /**
  * `knowledge:answer:done` の payload（1 件の根拠ソース）。`sourceType` は D7: ソース非依存の契約。

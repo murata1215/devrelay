@@ -38,6 +38,19 @@ export async function orgMemberUserIds(organizationId: string): Promise<string[]
   return members.map((m) => m.userId);
 }
 
+/**
+ * 案件タグ組織設定サイクル（2026-12-05）: 指定ユーザーの所属組織の `usageCaseMode`（未所属・未設定なら null）。
+ * DB 取得のみを担当し、環境変数との優先順位判定は呼び出し側が `decideUsageCaseMode()` で行う
+ * （`org-ai-defaults.ts` の `resolveOrgAiContext()` と同じ分担）。
+ */
+export async function resolveOrgUsageCaseMode(userId: string): Promise<string | null> {
+  const membership = await prisma.organizationMember.findUnique({
+    where: { userId },
+    select: { organization: { select: { usageCaseMode: true } } },
+  });
+  return membership?.organization.usageCaseMode ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // キャッシュ（グループ・案件の変更時は clearUsageCache() で全部捨てる）
 // ---------------------------------------------------------------------------

@@ -1,14 +1,24 @@
 import type { FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import type { FileAttachment, WebClientMessage, ServerToWebMessage } from '@devrelay/shared';
-import { redactChatInput } from '@devrelay/shared';
+import { redactChatInput, tChat, DEFAULT_CHAT_LANGUAGE } from '@devrelay/shared';
 import { parseCommandWithNLP } from '../services/command-parser.js';
-import { executeCommand, getUserContext, handleProjectConnect } from '../services/command-handler.js';
-import { getActiveProgressForChatId, getSessionParticipants, removeWebParticipantFromAllSessions } from '../services/session-manager.js';
+import { executeCommand, getUserContext, handleProjectConnect, switchChatToThread } from '../services/command-handler.js';
+import { getActiveProgressForChatId, getSessionParticipants, removeWebParticipantFromAllSessions, isSessionRunning } from '../services/session-manager.js';
 import { handleToolApprovalUserResponse, getPendingToolApprovalsForSession, isAgentConnected } from '../services/agent-manager.js';
 import { handleVoiceAssist } from '../services/voice-assist.js';
 import { buildSessionInfoPayload } from '../services/thread-routing.js';
 import { decideSessionInfoPush } from '../services/thread-reestablish.js';
+import { parseClientChatIdUserId } from '../services/org-isolation-guard.js';
+import {
+  planWebCommandTarget,
+  decideValidatedTarget,
+  shouldApplyProjectHint,
+  decideConnectExplicit,
+  rejectionMessageKey,
+  isWebCommandTargetEnabled,
+  isSessionInfoSelfOnlyEnabled,
+} from '../services/thread-target-guard.js';
 import {
   isWebCommandPersistEnabled,
   shouldPersistWebCommandTurn,
@@ -31,7 +41,7 @@ const webClients = new Map<string, WebSocket>();
 const typingStates = new Map<string, boolean>();
 
 /** WS 不在時の未送信レスポンスキュー: chatId -> メッセージ配列 */
-const pendingMessages = new Map<string, Array<{ message: string; files?: FileAttachment[]; projectId?: string; messageId?: string; sessionId?: string }>>();
+const pendingMessages = new Map<string, Array<{ message: string; files?: FileAttachment[]; projectId?: string; messageId?: string; sessionId?: string; shareUrl?: string }>>();
 
 /**
  * スレッド管理 サイクル6（事象2対策）: `web:command` 処理の前後で `context.currentSessionId` が
@@ -66,9 +76,14 @@ async function emitSessionInfoIfChanged(userId: string, chatId: string, beforeSe
     agentScopeId: sessionForInfo.agentScopeId,
   });
 
-  // 送信元タブ自身に加え、同一セッションの他 web 参加者（別ブラウザタブ）にも再送する。
-  const participants = getSessionParticipants(afterSessionId);
-  const targetChatIds = new Set<string>([chatId, ...participants.filter(p => p.platform === 'web').map(p => p.chatId)]);
+  // スレッド宛先バグ根治サイクル（2026-11-30）: 既定では送信元タブ自身にのみ再送する。
+  // 他ブラウザタブへの無条件ファンアウトは「別スレッドを見ている他タブを、頼んでもいないのに
+  // 動かす」経路になっており、窓とハイライトの食い違いの供給源の一つだった
+  // （cycle6 事象2 の本来の対象は送信元タブの tab.sessionId 取りこぼし対策のため、
+  // 他タブへの波及は副作用でしかない）。キルスイッチ OFF で従来どおり全 web 参加者へファンアウトする。
+  const targetChatIds = isSessionInfoSelfOnlyEnabled(process.env.DEVRELAY_SESSION_INFO_SELF_ONLY)
+    ? new Set<string>([chatId])
+    : new Set<string>([chatId, ...getSessionParticipants(afterSessionId).filter(p => p.platform === 'web').map(p => p.chatId)]);
   for (const targetChatId of targetChatIds) {
     pushSessionInfoToChat(targetChatId, payload);
   }
@@ -151,6 +166,12 @@ export async function setupWebClientWebSocket(
     console.log(`📨 Flushed ${queued.length} pending message(s) for ${chatId}`);
   }
 
+  // スレッド管理 cycle1: chatId の「今の current session」は ChannelSession が正（getUserContext 経由）。
+  // 1 chatId は複数セッションに参加しうるため（複数プロジェクトタブ）、Map 走査で最初の1件を
+  // 誤って使わないよう、この単一情報源（context.currentSessionId）だけを使う（S1〜S8 対策）。
+  const initialContext = await getUserContext(userId, 'web', chatId);
+  const sessionId = initialContext.currentSessionId ?? null;
+
   // アクティブな進捗があれば即座に送信（WS 切断中の進捗ロスト復元）
   // 2026-09-30 バグ修正: sessionId を payload に含める。この復元フレームは
   // getActiveProgressForChatId() が「chatId が参加している最初に見つかったセッション」を
@@ -164,16 +185,17 @@ export async function setupWebClientWebSocket(
       payload: { output: progress.output, elapsed: progress.elapsed, projectId: progress.projectId ?? undefined, sessionId: progress.sessionId },
     });
     console.log(`📊 Restored active progress for ${chatId}`);
+  } else if (sessionId && !isSessionRunning(sessionId)) {
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: このタブが participant から外れている間に
+    // 完了した可能性があるため（`removeWebParticipantFromAllSessions()` は切断時に必ず participant を
+    // 消すが、再接続では自動復帰しない）、現在表示中スレッドが実行中でないことを明示的に伝える。
+    // ブラウザ側に残った `Tab.progress`（ゴースト）をここで確実に回収する。
+    sendJson(ws, { type: 'web:turn:ended', payload: { sessionId, reason: 'not-running' } });
   }
 
   // 保留中のツール承認/質問カードを復元（リロード時に承認操作を継続可能にする）
-  // スレッド管理 cycle1: chatId の「今の current session」は ChannelSession が正（getUserContext 経由）。
-  // 1 chatId は複数セッションに参加しうるため（複数プロジェクトタブ）、Map 走査で最初の1件を
-  // 誤って使わないよう、この単一情報源（context.currentSessionId）だけを使う（S1〜S8 対策）。
-  const initialContext = await getUserContext(userId, 'web', chatId);
-  const sessionId = initialContext.currentSessionId ?? null;
   if (sessionId) {
-    const pendingApprovals = getPendingToolApprovalsForSession(sessionId);
+    const pendingApprovals = getPendingToolApprovalsForSession(sessionId, userId);
     for (const approval of pendingApprovals) {
       sendJson(ws, { type: 'web:tool:approval', payload: approval });
     }
@@ -201,17 +223,103 @@ export async function setupWebClientWebSocket(
           // 記録しておき、処理後に emitSessionInfoIfChanged() で変化を検知する。
           const beforeSessionId = context.currentSessionId ?? null;
 
+          // スレッド宛先バグ根治サイクル（2026-11-30）: クライアントが「いま見ているスレッド」を
+          // payload.sessionId で宣言した場合、それを検証してから以降の処理を行う
+          // （誤配送より送信拒否を優先。doc/devlog/2026-11-30_thread_target.md 参照）。
+          // 未指定（旧クライアント）・キルスイッチ OFF なら DB アクセス無しで use-context のまま
+          // 現行の ChannelSession 経由決定に完全に委譲する（後方互換）。
+          const threadTargetEnabled = isWebCommandTargetEnabled(process.env.DEVRELAY_WEB_COMMAND_TARGET);
+          const targetPlan = planWebCommandTarget({
+            enabled: threadTargetEnabled,
+            requestedSessionId: msg.payload.sessionId,
+            contextSessionId: context.currentSessionId ?? null,
+          });
+          let targetFinalAction: typeof targetPlan.action | 'switch' | 'reject' = targetPlan.action;
+
+          if (targetPlan.action === 'validate') {
+            const targetSession = await prisma.session.findUnique({
+              where: { id: targetPlan.sessionId },
+              select: { id: true, userId: true, projectId: true, machineId: true, status: true },
+            });
+            const validated = decideValidatedTarget({
+              requestedSessionId: targetPlan.sessionId,
+              session: targetSession,
+              requestUserId: userId,
+              hintProjectId: msg.payload.projectId ?? null,
+            });
+            targetFinalAction = validated.action;
+            if (validated.action === 'reject') {
+              const lang = context.language ?? DEFAULT_CHAT_LANGUAGE;
+              sendJson(ws, {
+                type: 'web:error',
+                payload: {
+                  error: tChat(lang, rejectionMessageKey(validated.reason)),
+                  projectId: msg.payload.projectId,
+                  sessionId: targetPlan.sessionId,
+                },
+              });
+              break;
+            }
+            // switch: context は switchChatToThread() 内部で同一オブジェクト参照のまま
+            // 更新される（getUserContext/updateUserContext がメモリ Map 上の同一オブジェクトを
+            // Object.assign で書き換えるため、以降 context.currentSessionId は検証済みの値になる）。
+            await switchChatToThread({ userId, platform: 'web', chatId, sessionId: validated.sessionId });
+          }
+
           // projectId ヒント: クライアントが送信した projectId とコンテキストが一致しない場合、自動切り替え
-          // タブ切替直後のレースコンディションを防止（//connect が先に到着しない場合に対応）
+          // タブ切替直後のレースコンディションを防止（//connect が先に到着しない場合に対応）。
+          // 宛先スレッドが既に確定/拒否されている場合（上記で switch/reject）は撃たない
+          // （無言で別スレッドへ上書きし直す事故を防ぐ。shouldApplyProjectHint 参照）。
           const hintProjectId = msg.payload.projectId;
-          if (hintProjectId && hintProjectId !== context.lastProjectId) {
+          if (hintProjectId && hintProjectId !== context.lastProjectId && shouldApplyProjectHint(targetFinalAction)) {
             await handleProjectConnect(hintProjectId, context);
           }
 
           // サイドバーからの直接接続コマンド: //connect <projectId>
           if (text?.startsWith('//connect ')) {
             const projectId = text.slice('//connect '.length).trim();
-            const response = await handleProjectConnect(projectId, context);
+
+            // スレッド宛先バグ根治サイクル（2026-11-30）: `//connect` が選択中スレッドを
+            // 無言で「最新 active」へフォールバックしてしまう既存バグの対策。
+            // payload.sessionId が同送されていれば接続先プロジェクトに対して検証し、
+            // 検証OKなら handleProjectConnect の第3引数（explicitSessionId、既存の受け口）へ渡す。
+            // 検証NGなら接続自体を行わない（未指定なら従来どおり null＝現行の
+            // resolvePreferredThreadId(context.currentSessionId) 経路に委譲、完全後方互換）。
+            let explicitSessionId: string | null = null;
+            const connectRequestedSessionId = msg.payload.sessionId;
+            if (threadTargetEnabled && connectRequestedSessionId) {
+              const connectProject = await prisma.project.findUnique({
+                where: { id: projectId },
+                select: { machineId: true },
+              });
+              const connectSession = await prisma.session.findUnique({
+                where: { id: connectRequestedSessionId },
+                select: { id: true, userId: true, projectId: true, machineId: true, status: true },
+              });
+              const connectDecision = decideConnectExplicit({
+                enabled: true,
+                requestedSessionId: connectRequestedSessionId,
+                session: connectSession,
+                requestUserId: userId,
+                projectId,
+                projectMachineId: connectProject?.machineId ?? '',
+              });
+              if (connectDecision.action === 'reject') {
+                const lang = context.language ?? DEFAULT_CHAT_LANGUAGE;
+                sendJson(ws, {
+                  type: 'web:error',
+                  payload: {
+                    error: tChat(lang, rejectionMessageKey(connectDecision.reason)),
+                    projectId,
+                    sessionId: connectRequestedSessionId,
+                  },
+                });
+                break;
+              }
+              explicitSessionId = connectDecision.explicitSessionId;
+            }
+
+            const response = await handleProjectConnect(projectId, context, explicitSessionId);
             if (response) {
               // projectId を含めて送信（クライアントで正しいタブにルーティング）
               sendJson(ws, { type: 'web:response', payload: { message: response, projectId } });
@@ -236,7 +344,7 @@ export async function setupWebClientWebSocket(
               });
 
               // //connect 後に保留中の承認/質問カードを復元（新タブ対応）
-              const pendingApprovals = getPendingToolApprovalsForSession(updatedContext.currentSessionId);
+              const pendingApprovals = getPendingToolApprovalsForSession(updatedContext.currentSessionId, userId);
               for (const approval of pendingApprovals) {
                 sendJson(ws, { type: 'web:tool:approval', payload: approval });
               }
@@ -381,12 +489,14 @@ export async function setupWebClientWebSocket(
         }
         case 'web:tool:approval:response':
           // WebUI からのツール承認応答を agent-manager に転送（alwaysAllow, answers も含む）
+          // サイクルO1 段階0（doc/org-isolation-survey.md 3-B #2）: 自分の userId を渡し、
+          // pending の持ち主と一致しない場合は agent-manager 側で黙って捨てる
           handleToolApprovalUserResponse(msg.payload.requestId, {
             behavior: msg.payload.behavior,
             approveAll: msg.payload.approveAll,
             alwaysAllow: msg.payload.alwaysAllow,
             answers: msg.payload.answers,
-          });
+          }, userId);
           break;
         case 'web:assist': {
           // Voice Assist: 音声発話を AI で処理して構造化レスポンスを返す
@@ -441,15 +551,18 @@ export async function setupWebClientWebSocket(
  * @param sessionId スレッド管理 cycle1: クライアント側ルーティング用（サイクル3で使用。追加のみ、配送先自体は
  *   従来どおり participant ベース。packages/shared の型は cycle3 で追従するため、ここでは
  *   sendJson の unknown 型を経由して追加プロパティとして載せる）
+ * @param shareUrl AI 回答契約サイクル（2026-11-23）: 詳細ページの URL（AI が「詳細」を分けて
+ *   書いた場合のみ）。`message` 本文には混ぜず別フィールドで渡し、WebUI がリンク/ボタンとして
+ *   描画する（Discord/Telegram は本文にテキストで連結するため扱いが異なる）。
  */
-export async function sendWebMessage(chatId: string, message: string, files?: FileAttachment[], projectId?: string | null, messageId?: string, sessionId?: string) {
+export async function sendWebMessage(chatId: string, message: string, files?: FileAttachment[], projectId?: string | null, messageId?: string, sessionId?: string, shareUrl?: string) {
   const ws = webClients.get(chatId);
   if (ws && ws.readyState === ws.OPEN) {
-    sendJson(ws, { type: 'web:response', payload: { message, files, projectId: projectId ?? undefined, messageId, sessionId } });
+    sendJson(ws, { type: 'web:response', payload: { message, files, projectId: projectId ?? undefined, messageId, sessionId, shareUrl } });
   } else {
     // WS 不在 → キューに保存（再接続時にフラッシュ）
     const queue = pendingMessages.get(chatId) || [];
-    queue.push({ message, files, projectId: projectId ?? undefined, messageId, sessionId });
+    queue.push({ message, files, projectId: projectId ?? undefined, messageId, sessionId, shareUrl });
     pendingMessages.set(chatId, queue);
     console.log(`📥 Queued message for offline client ${chatId} (${queue.length} pending)`);
   }
@@ -502,6 +615,25 @@ export function sendWebRawMessage(chatId: string, message: ServerToWebMessage): 
 export function broadcastWebRawMessage(message: ServerToWebMessage): number {
   let sent = 0;
   for (const [chatId, ws] of webClients) {
+    if (ws.readyState === ws.OPEN) {
+      sendJson(ws, message);
+      sent++;
+    }
+  }
+  return sent;
+}
+
+/**
+ * サイクルO1 段階0（doc/org-isolation-survey.md 3-B #2 / 6-1）: 指定した userId の
+ * 全タブ（複数ブラウザタブ）にのみ ServerToWebMessage を送信する。
+ * `broadcastWebRawMessage()` の全体配信を「セッション所有者本人のタブだけ」に絞るための
+ * ヘルパー（ツール承認のフォールバック配信、参加者が見つからない場合に使用）。
+ * @returns 送信したクライアント数
+ */
+export function broadcastWebRawMessageToUser(userId: string, message: ServerToWebMessage): number {
+  let sent = 0;
+  for (const [chatId, ws] of webClients) {
+    if (parseClientChatIdUserId(chatId) !== userId) continue;
     if (ws.readyState === ws.OPEN) {
       sendJson(ws, message);
       sent++;

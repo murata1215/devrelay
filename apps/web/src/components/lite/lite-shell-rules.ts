@@ -325,13 +325,34 @@ export type ThreadRowAction =
   | { kind: 'server-switch'; sessionId: string }
   | { kind: 'noop'; reason: 'already-current' | 'switching' };
 
+/**
+ * スレッド宛先バグ根治サイクル（2026-11-30）: `displayedSessionId`（= いまチャット窓が実際に
+ * 表示しているスレッド）が `optional` 入力として追加された。`sessionId === currentSessionId`
+ * （ハイライトは既に一致）だが `displayedSessionId` がそれと食い違っている場合だけ、
+ * 再クリックでの再同期を許す（既存の `decideThreadRowAction` は `already-current` を理由に
+ * noop を返し続け、窓とハイライトの食い違いをユーザーが自力で直せない既存バグがあった）。
+ *
+ * `displayedSessionId` 未指定（`/lite` の `readOnly` 経路）は**戻り値がバイト単位で現行と同一**
+ * （`typeof displayedSessionId === 'string'` の判定に一度も入らないため）。
+ * 判定順は現行のまま変更しない（`already-current` を `switching` より先に見る）ため、再同期分岐は
+ * `already-current` ブロックの内側に置く（ここより後ろの `switching`/`readOnly` 分岐には影響しない）。
+ */
 export function decideThreadRowAction(input: {
   sessionId: string;
   currentSessionId?: string | null;
+  /** いまチャット窓が実際に表示しているスレッド。未指定なら従来判定（displayedSessionId 無視） */
+  displayedSessionId?: string | null;
   readOnly: boolean;
   switching: boolean;
 }): ThreadRowAction {
-  if (input.sessionId === input.currentSessionId) return { kind: 'noop', reason: 'already-current' };
+  if (input.sessionId === input.currentSessionId) {
+    if (typeof input.displayedSessionId === 'string' && input.displayedSessionId !== input.sessionId) {
+      return input.readOnly
+        ? { kind: 'local-select', sessionId: input.sessionId }
+        : { kind: 'server-switch', sessionId: input.sessionId };
+    }
+    return { kind: 'noop', reason: 'already-current' };
+  }
   if (input.switching) return { kind: 'noop', reason: 'switching' };
   if (input.readOnly) return { kind: 'local-select', sessionId: input.sessionId };
   return { kind: 'server-switch', sessionId: input.sessionId };

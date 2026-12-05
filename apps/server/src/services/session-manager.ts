@@ -21,7 +21,8 @@ import {
   startTypingIndicator as startWebTyping,
   stopTypingIndicator as stopWebTyping,
   sendWebMessageWithId,
-  editWebMessage
+  editWebMessage,
+  broadcastWebRawMessageToUser
 } from '../platforms/web.js';
 import { sendPushNotificationForSession } from './push-notification-service.js';
 import { sendFcmNotificationForSession } from './fcm-service.js';
@@ -30,9 +31,14 @@ import { decideProgressTimeoutAction } from './progress-timeout.js';
 import { resolveProgressRecipients } from './progress-recipients.js';
 import { shouldShowCancelHint } from './progress-cancel-hint.js';
 import { isEphemeralSessionId, decideNewSessionScopeId, resolveOutboundAgentScopeId, inheritScopeForReestablishedSession } from './thread-scope.js';
+import { buildShareSuffix } from './response-share-rules.js';
+import { resolveLiveDeliveryContent } from './response-split.js';
+import { endReviewRun } from './review-run-state.js';
 import { resolveChatSessionId } from './thread-routing.js';
 import { inFlightTurns } from './in-flight-turns.js';
 import { isUpdateBusyGuardEnabled } from './update-busy-rules.js';
+import { isRearmRequireInFlightEnabled, shouldRearmTracker } from './late-output-rules.js';
+import { isTurnEndSignalEnabled, decideTurnEndEmit } from './turn-end-signal.js';
 // import { sendLineMessage } from '../platforms/line.js';
 
 // Active sessions: sessionId -> Session participants
@@ -116,8 +122,11 @@ const MAX_OUTPUT_LINES = 15;
  */
 const PROGRESS_TIMEOUT = Number(process.env.DEVRELAY_PROGRESS_TIMEOUT_MS) || 300_000;
 /** #337: ハードタイムアウト（既定150分）。マシンが online でも無条件でタイムアウト確定する安全網。
- *  #366: Agent 側 loop-guard の wall-clock（既定120分）より必ず後に発火させること。 */
-const PROGRESS_HARD_TIMEOUT = Number(process.env.DEVRELAY_PROGRESS_HARD_TIMEOUT_MS) || 9_000_000;
+ *  #366: Agent 側 loop-guard の wall-clock（既定120分）より必ず後に発火させること。
+ *  再起動耐性サイクル: `turn-recovery.ts` が「サーバー再起動前から実行中だったターン」を
+ *  見分ける基準としても再利用するため export する（同じ「まだ実行中とみなせる期間」の定義を
+ *  2箇所に複製しないため）。 */
+export const PROGRESS_HARD_TIMEOUT = Number(process.env.DEVRELAY_PROGRESS_HARD_TIMEOUT_MS) || 9_000_000;
 
 // Restore session participants from ChannelSession on server startup
 export async function restoreSessionParticipants() {
@@ -265,6 +274,7 @@ export async function createSession(
       machineId,
       projectId,
       aiTool,
+      origin: options?.origin ?? 'interactive',
       status: 'active',
       title: options?.title ?? undefined,
       // スレッド一覧（GET /api/threads）は `lastActiveAt desc nulls last` で DB 側ソートするため、
@@ -450,12 +460,12 @@ export async function startTypingForSession(sessionId: string) {
 }
 
 // Start progress tracking for a session
-export async function startProgressTracking(sessionId: string) {
-  const participants = sessionParticipants.get(sessionId) || [];
-
-  // Clean up any existing tracker
-  stopProgressTracking(sessionId);
-
+/**
+ * `ProgressTracker` の骨格を作る（projectId/machineId/language の解決のみ。I/O あり）。
+ * `startProgressTracking()`（新規ターン開始）と `ensureTrackerForLateOutput()`（再起動耐性
+ * サイクル: tracker 不在で出力を受けたときの再構築）の共通部分をここに一本化する。
+ */
+async function buildTrackerSkeleton(sessionId: string): Promise<ProgressTracker> {
   // projectId / machineId をキャッシュから取得（どちらか欠けていれば DB から同時に解決、#337）
   let projectId = sessionProjectMap.get(sessionId) ?? null;
   let machineId = sessionMachineMap.get(sessionId) ?? null;
@@ -477,7 +487,7 @@ export async function startProgressTracking(sessionId: string) {
   const language: Language = await resolveSessionLanguage(sessionId);
 
   const now = Date.now();
-  const tracker: ProgressTracker = {
+  return {
     messages: new Map(),
     outputBuffer: '',
     contextInfo: '',
@@ -489,6 +499,16 @@ export async function startProgressTracking(sessionId: string) {
     machineId,
     lastOutputAt: now,
   };
+}
+
+export async function startProgressTracking(sessionId: string) {
+  const participants = sessionParticipants.get(sessionId) || [];
+
+  // Clean up any existing tracker（新しいターンの開始準備であり終了ではないのでシグナルは送らない）
+  stopProgressTracking(sessionId, { emitTurnEnd: false });
+
+  const tracker = await buildTrackerSkeleton(sessionId);
+  const { projectId, language } = tracker;
 
   // Send initial progress message to all participants
   // 2026-09-30: 開始直後は elapsed=0 のため shouldShowCancelHint() は常に false（案内行なし）。
@@ -576,12 +596,68 @@ async function onProgressTimeout(sessionId: string): Promise<void> {
 
   console.warn(`⏱️ Progress timeout for session ${sessionId} (${PROGRESS_TIMEOUT / 1000}s since last output, reason=${decision.reason})`);
   const minElapsed = Math.round(PROGRESS_TIMEOUT / 60000);
-  finalizeProgress(sessionId, tChat(tracker.language, 'progress.timeout', { min: minElapsed }));
+  await finalizeProgress(sessionId, tChat(tracker.language, 'progress.timeout', { min: minElapsed }));
+  endReviewRun(sessionId);
+}
+
+/**
+ * 再起動耐性サイクル（2026-11-25）: tracker が無いセッションに出力を受けたときに作り直す。
+ *
+ * サーバー再起動（または `finalizeProgress`/Agent 切断時の回収漏れ）で `progressTrackers` から
+ * 消えた後も、Agent 側は同じターンの出力を送り続ける。従来はここで「⚠️ No tracker found」と
+ * ログに出すだけで出力を捨てていたため、再起動後に届いた途中出力は蓄積されず、進捗表示
+ * （実行中... N分経過）も無応答タイムアウトの安全網も再武装されなかった。
+ *
+ * `startProgressTracking()` と異なり、ここでは初回進捗メッセージを送らない
+ * （この関数は「出力が届いた後」に呼ばれる反応的な再構築であり、まだ誰も接続していない
+ * 可能性がある起動直後でも安全に呼べるようにするため。次の `updateProgressMessages()` の
+ * 定期実行時点でその時の `sessionParticipants` に配信される）。
+ *
+ * `DEVRELAY_PROGRESS_REARM=0` で無効化できる（従来どおり出力を捨てるだけに戻すキルスイッチ）。
+ *
+ * 追補（2026-12-02）: 「AI実行完了後に届いた、完了とは無関係の遅延出力」でゴーストの tracker が
+ * 作られてしまう事故が実機で発生したため、実行中ターン台帳（`inFlightTurns`）にこのセッションの
+ * エントリが無い（＝サーバー視点では既にターンが完了している）ときは再武装しない
+ * （`shouldRearmTracker()`、`DEVRELAY_REARM_REQUIRE_INFLIGHT=0` で無効化できる）。
+ */
+export async function ensureTrackerForLateOutput(sessionId: string): Promise<ProgressTracker | null> {
+  if (process.env.DEVRELAY_PROGRESS_REARM === '0') return null;
+  const existing = progressTrackers.get(sessionId);
+  if (existing) return existing;
+
+  const tracker = await buildTrackerSkeleton(sessionId);
+  // この間に別経路（通常の ai:output 連打等）が先に tracker を作っていたら、それを尊重する
+  // （上書きすると出力を取りこぼす可能性があるため）。
+  const raced = progressTrackers.get(sessionId);
+  if (raced) return raced;
+
+  const turnInFlight = tracker.machineId != null
+    && inFlightTurns.getStartedAt(tracker.machineId, sessionId) !== undefined;
+  if (!shouldRearmTracker({
+    requireInFlightEnabled: isRearmRequireInFlightEnabled(process.env.DEVRELAY_REARM_REQUIRE_INFLIGHT),
+    inFlightTurnsTracked: isUpdateBusyGuardEnabled(process.env.DEVRELAY_UPDATE_BUSY_GUARD),
+    turnInFlight,
+  })) {
+    console.log(`🔇 Not re-arming progress tracker for session ${sessionId} (no in-flight turn recorded, late output dropped)`);
+    return null;
+  }
+
+  tracker.updateInterval = setInterval(() => {
+    updateProgressMessages(sessionId);
+  }, PROGRESS_UPDATE_INTERVAL);
+  progressTrackers.set(sessionId, tracker);
+  armProgressTimeout(sessionId);
+  console.log(`🔁 Re-armed progress tracker for session ${sessionId} (late output after tracker loss)`);
+  return tracker;
 }
 
 // Add output to the buffer
-export function appendSessionOutput(sessionId: string, output: string) {
-  const tracker = progressTrackers.get(sessionId);
+export async function appendSessionOutput(sessionId: string, output: string): Promise<void> {
+  let tracker = progressTrackers.get(sessionId);
+  if (!tracker) {
+    console.log(`⚠️ No tracker found for session ${sessionId} — attempting to re-arm`);
+    tracker = await ensureTrackerForLateOutput(sessionId) ?? undefined;
+  }
   if (tracker) {
     // タイムアウトタイマーをリセット（最後の出力から PROGRESS_TIMEOUT に延長、#337 で一本化）
     armProgressTimeout(sessionId);
@@ -597,7 +673,7 @@ export function appendSessionOutput(sessionId: string, output: string) {
       console.log(`📝 Buffer updated: ${tracker.outputBuffer.length} chars total`);
     }
   } else {
-    console.log(`⚠️ No tracker found for session ${sessionId}`);
+    console.log(`⚠️ Could not re-arm tracker for session ${sessionId}, output dropped`);
   }
 }
 
@@ -687,8 +763,40 @@ export function getActiveProgressForChatId(chatId: string): { output: string; el
   return null;
 }
 
+/**
+ * ゴースト進捗ボックス根治サイクル（2026-12-03）: `sessionParticipants` 登録に依存しない
+ * ターン終了シグナル（`web:turn:ended`）をセッション所有者の全ブラウザタブへ送る。
+ *
+ * `finalizeProgress()`/`stopProgressTracking()` と異なり、こちらは「その瞬間 participant で
+ * あるかどうか」を一切見ない（`broadcastWebRawMessageToUser()` はセッション所有者の
+ * 全 `web:<userId>:<tabId>` 接続へ無条件に届ける）。WS 再接続直後や `//connect` 処理中など、
+ * ブラウザタブが一時的に participant から外れている窓に `web:response` が落ちても、
+ * このシグナルは別経路で届くため `Tab.progress` を回収できる。
+ * DB 参照が失敗しても黙って諦める（fail-open。配信失敗でターン完了処理自体を止めない）。
+ */
+function emitTurnEnded(sessionId: string, reason: 'completed' | 'stopped', opts?: { suppressed?: boolean }): void {
+  const enabled = isTurnEndSignalEnabled(process.env.DEVRELAY_TURN_END_SIGNAL);
+  if (decideTurnEndEmit({ enabled, suppressed: opts?.suppressed ?? false }) === 'skip') return;
+  const projectId = sessionProjectMap.get(sessionId);
+  prisma.session.findUnique({ where: { id: sessionId }, select: { userId: true, projectId: true } })
+    .then(session => {
+      if (!session) return;
+      broadcastWebRawMessageToUser(session.userId, {
+        type: 'web:turn:ended',
+        payload: { sessionId, projectId: projectId ?? session.projectId, reason },
+      });
+    })
+    .catch(() => {});
+}
+
 // Stop progress tracking and clean up
-export function stopProgressTracking(sessionId: string) {
+/**
+ * @param opts.emitTurnEnd 既定 true。`startProgressTracking()` 冒頭の「新しいターンを始める前の
+ *   既存 tracker 掃除」はターンの終了ではないため、そこだけ `false` を渡して抑止する
+ *   （`decideTurnEndEmit()` の `suppressed` に対応）。
+ */
+export function stopProgressTracking(sessionId: string, opts?: { emitTurnEnd?: boolean }) {
+  const suppressed = opts?.emitTurnEnd === false;
   const tracker = progressTrackers.get(sessionId);
   if (tracker) {
     if (tracker.updateInterval) {
@@ -699,6 +807,7 @@ export function stopProgressTracking(sessionId: string) {
     }
     progressTrackers.delete(sessionId);
   }
+  emitTurnEnded(sessionId, 'stopped', { suppressed });
 }
 
 /**
@@ -783,6 +892,27 @@ export async function finalizeProgress(sessionId: string, finalMessage: string, 
       messageToSend = tracker.contextInfo + finalMessage;
     }
 
+    // AI 回答契約サイクル（2026-11-23 第3版）: AI が境界行で区切った「詳細」（境界行が無ければ
+    // 個人の AI プロバイダー設定で生成した要約）を、WebUI・Discord・Telegram 共通で詳細ページへ
+    // 切り出す（プラットフォームでの出し分けはしない。詳細の有無だけで決まる）。chatText は
+    // 人間向け本文、shareUrl は詳細ページの URL。push/FCM/通知も chatText を使う（🔧 等の進捗
+    // ノイズが混じらない・詳細の技術情報で埋まらない）。
+    const delivery = await resolveLiveDeliveryContent(messageToSend, sessionId, messageId);
+    const chatText = delivery.chatText;
+    // リンクは本文に埋め込む（Discord/Telegram は専用の装飾、WebUI/Lite は markdown リンク）。
+    // `shareUrl` を別フィールドだけに頼ると、そのフィールドを知らないクライアント（モバイル
+    // アプリ等）でリンクが消えてしまう事故が実機で発覚したため、本文内にも必ず入れる
+    // （`shareUrl` フィールド自体は将来の専用 UI 用に引き続き渡す）。
+    const discordMessageToSend = delivery.shareUrl
+      ? chatText + buildShareSuffix('discord', delivery.shareUrl, delivery.ttlDays ?? 0)
+      : chatText;
+    const telegramMessageToSend = delivery.shareUrl
+      ? chatText + buildShareSuffix('telegram', delivery.shareUrl, delivery.ttlDays ?? 0)
+      : chatText;
+    const webMessageToSend = delivery.shareUrl
+      ? chatText + buildShareSuffix('markdown', delivery.shareUrl, delivery.ttlDays ?? 0)
+      : chatText;
+
     // Delete progress messages and send final response
     for (const { platform, chatId } of participants) {
       const msgInfo = tracker?.messages.get(chatId);
@@ -794,13 +924,13 @@ export async function finalizeProgress(sessionId: string, finalMessage: string, 
           // Edit progress message to show completion, or send new message
           if (msgInfo && !files?.length) {
             // Edit existing message with final content
-            await editDiscordMessage(chatId, msgInfo.messageId as string, messageToSend);
+            await editDiscordMessage(chatId, msgInfo.messageId as string, discordMessageToSend);
           } else {
             // Delete progress message and send new one with files
             if (msgInfo) {
               await editDiscordMessage(chatId, msgInfo.messageId as string, tChat(tracker?.language ?? DEFAULT_CHAT_LANGUAGE, 'progress.complete'));
             }
-            await sendDiscordMessage(chatId, messageToSend, files);
+            await sendDiscordMessage(chatId, discordMessageToSend, files);
           }
         } else if (platform === 'telegram') {
           stopTelegramTyping(chatId);
@@ -808,19 +938,19 @@ export async function finalizeProgress(sessionId: string, finalMessage: string, 
           // Edit progress message to show completion, or send new message
           if (msgInfo && !files?.length) {
             // Edit existing message with final content
-            await editTelegramMessage(chatId, msgInfo.messageId as number, messageToSend);
+            await editTelegramMessage(chatId, msgInfo.messageId as number, telegramMessageToSend);
           } else {
             // Delete progress message and send new one with files
             if (msgInfo) {
               await editTelegramMessage(chatId, msgInfo.messageId as number, tChat(tracker?.language ?? DEFAULT_CHAT_LANGUAGE, 'progress.complete'));
             }
-            await sendTelegramMessage(chatId, messageToSend, files);
+            await sendTelegramMessage(chatId, telegramMessageToSend, files);
           }
         } else if (platform === 'web') {
           stopWebTyping(chatId);
           // tracker の projectId がない場合は sessionProjectMap からフォールバック
           const finalProjectId = tracker?.projectId ?? sessionProjectMap.get(sessionId);
-          await sendWebMessage(chatId, messageToSend, files, finalProjectId, messageId, sessionId);
+          await sendWebMessage(chatId, webMessageToSend, files, finalProjectId, messageId, sessionId, delivery.shareUrl ?? undefined);
         }
       } catch (err) {
         // D1: 1 participant への配信失敗（例: Discord 到達不可）で tracker 回収自体を止めない。
@@ -829,10 +959,11 @@ export async function finalizeProgress(sessionId: string, finalMessage: string, 
       }
     }
 
-    // プッシュ通知（タブが閉じていても届く）
-    sendPushNotificationForSession(sessionId, messageToSend).catch(() => {});
+    // プッシュ通知（タブが閉じていても届く）。chatText を使う（詳細側の技術情報・進捗ノイズで
+    // 通知本文が埋まらないようにする。truncateSafe 等での切り詰め前提と相性がよい）。
+    sendPushNotificationForSession(sessionId, chatText).catch(() => {});
     // FCM プッシュ通知（モバイルアプリ用）
-    sendFcmNotificationForSession(sessionId, messageToSend).catch(() => {});
+    sendFcmNotificationForSession(sessionId, chatText).catch(() => {});
 
     // 通知レコード作成（モバイルアプリの通知一覧用）
     prisma.session.findUnique({ where: { id: sessionId }, include: { project: true } })
@@ -841,13 +972,17 @@ export async function finalizeProgress(sessionId: string, finalMessage: string, 
           const projectName = session.project?.displayName || session.project?.name || 'Unknown';
           // 切り詰めは createNotification 側（truncateSafe）に任せる。ここで slice すると絵文字を分断する
           // 依頼2: 通知一覧からスレッド直行できるよう対象 sessionId を記録する
-          createNotification(session.userId, 'response', session.projectId, projectName, `✅ ${projectName}`, messageToSend, sessionId).catch(() => {});
+          createNotification(session.userId, 'response', session.projectId, projectName, `✅ ${projectName}`, chatText, sessionId).catch(() => {});
         }
       })
       .catch(() => {});
   } finally {
     // D1: 配信が何件失敗しても、tracker と inFlightTurns の回収は必ず行う。
     progressTrackers.delete(sessionId);
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: sessionParticipants に依存しない
+    // 終了シグナル。上の participants ループで `web:response` が 1 通も届かなかった場合
+    // （再接続直後などで対象タブが participant から外れていた）でも、これで `Tab.progress` を回収できる。
+    emitTurnEnded(sessionId, 'completed');
     if (isUpdateBusyGuardEnabled(process.env.DEVRELAY_UPDATE_BUSY_GUARD)) {
       // D4: タイムアウト finalize 経路（onProgressTimeout）はこれまで inFlightTurns を解除していなかった。
       // handleAiOutput(isComplete) 経路からの呼び出しでは既に agent-manager.ts 側で end() 済みだが、

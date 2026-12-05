@@ -303,17 +303,98 @@ describe('ナレッジ画面の新規文字列はハードコード日本語ゼ�
 // スレッドタイトル自動命名（0033、2026-11-21）で、AI 応答受信の 8 秒後にスレッド一覧を取り直す
 // `handleWsMessage` を追加したため、ChatPage の行数ピンを実測値（4422 → 4439）に更新した。
 //
-// スマホ対応（2026-11-22）で、ヘッダーのトグルを renderHeaderToggles() にまとめ（PC 横並び／スマホ「⋯」メニュー）、
-// スレッド一覧のスマホ用ドロワー・承認/Docs の全画面シートを追加したため、ChatPage の行数ピンを実測値に更新した
-// （直前の HEAD 時点で既に 4454 行とピン 4439 がずれていた分も含め 4439 → 4640）。
+// Backlog 課題一覧の担当プルダウン・チャット左上の「# ホスト名/プロジェクト名」表示（2026-11-21、
+// commit 96a1f47）で ChatPage.tsx が変更されたが、このピンの更新が漏れていた（機能側は無関係・
+// 本家 pull 後の `pnpm test` で発覚）。実測値（4439 → 4454）に更新した。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は無変更のため据え置き。
+//
+// Pulse（会話履歴レール）タブ増殖バグの根治サイクル（2026-11-22）で、プロジェクトタブバーの
+// 多段折り返し化（flex-wrap）・VS Code 方式のプレビュータブ（tab-preview-rules.ts 新設）・
+// タブの一括クローズ（tab-close-rules.ts 新設・右クリックメニュー）・出力ファイル表示の
+// basename 化・動画/音声インライン再生（.devrelay-output サブフォルダ収集サイクル由来）を
+// ChatPage.tsx に追加したため、行数ピンを実測値（4454 → 4675）に更新した（前回のピン更新
+// 4654 はこのサイクルのコミット前に既に古くなっていた＝更新漏れ）。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き。
 
-describe('ChatPage.tsx / LitePage.tsx は本サイクルで無変更（プラン制約。0 行変更）', () => {
+// AI 回答契約サイクル（2026-11-23 第3版）: 当初 `MessageRow` に `message.shareUrl` 用の専用リンクを
+// 追加した（4675 → 4689）が、本文に markdown 形式でリンクを埋め込む方式に変更したため撤去し、
+// 実測値（4689 → 4677）に更新した。LitePage.tsx は REST 履歴の `normalized` マッピングに
+// `shareUrl` を1行追加したままのため 714 で据え置き。renderMarkdown 出現数・components/lite/* の
+// ファイル数は無変更のため据え置き（LiteMessageList.tsx も専用リンクを撤去したが対象外）。
+
+// サイクルSB-1b（画面の Sandbox スイッチ）: 「端末」トグルの隣に「Sandbox」トグル（Project 単位、
+// sandboxStateMap/handleToggleSandbox/decideSandboxToggle）を追加したため、行数ピンを実測値
+// （4677 → 4727）に更新した。LitePage.tsx・renderMarkdown 出現数・components/lite/* は
+// 本サイクルでも無変更のため据え置き（Sandbox スイッチは classic のみ、Lite には置かない）。
+
+// MCP スレッド分離（2026-11-26）: MCP の分類はプロジェクト内のスレッド欄で扱い、Pulse は
+// リアルタイムの会話・稼働状態を追うため従来どおり維持する。
+//
+// 再起動耐性サイクル（2026-11-25）: サーバー再起動予告バナー（`web:server:restarting` 受信時の
+// `serverRestarting` state・ヘッダー直下のバナー表示）を追加したため、行数ピンを実測値
+// （countLines は split('\n').length＝末尾改行込みで wc -l + 1。4728 → 4683）に更新した。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
+// （予告バナーは classic のみ、Lite には置かない）。
+
+// 要約スイッチサイクル（2026-11-28）: 「Sandbox」トグルの隣に「要約」トグル（Project 単位、
+// replySummaryStateMap/handleToggleReplySummary/decideReplySummaryToggle）を追加したため、
+// 行数ピンを実測値（4683 → 4733）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き（要約トグルは classic のみ、
+// Lite には置かない。Sandbox スイッチと同じ扱い）。
+
+// 入力下書きのスレッド単位化サイクル（2026-11-30）: 添付ファイルのグローバル state
+// `pendingFiles` を Tab 単位（composer-draft-rules.ts の parkAndRestoreDraft 経由）へ移し、
+// スレッド切替時に下書き（テキスト＋添付）を退避・復元するようにしたため、
+// 行数ピンを実測値（4733 → 4830）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き（Lite は今回スコープ外）。
+
+// スレッド宛先バグ根治サイクル（2026-11-30）: 左のハイライトとチャット窓の中身・実際の送信先
+// スレッドが食い違う既存バグの根治（doc/devlog/2026-11-30_thread_target.md）。
+// `//connect` 5 箇所の生 sendCommand を `planAndExecuteProjectSwitch`/`executeProjectSwitchPlan`
+// へ一本化（project-connect-rules.ts）、`handleSend`/`handleCancelClick` に宛先 fail-closed 判定
+// （send-target-rules.ts）、`handleSessionInfo` に窓とハイライトの再同期判定（session-info-rules.ts）
+// を追加したため、行数ピンを実測値（4830 → 4959）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き（Lite は `switchThread` を送信前に必ず
+// 呼ぶ既存の規律で同じ問題を回避済みのため今回スコープ外）。
+
+// Pulse 覗き見タブバー広がりバグ根治サイクル（2026-12-02）: アクティブサーバー絞り込みの
+// 追従判定を `server-filter-rules.ts`（新規）へ切り出し、`followActiveServerForProject` に
+// `intent` 引数を追加・`visibleTabs` を `selectVisibleTabs` 経由に変更・プレビュー昇格4箇所
+// （promoteTab/★/リネーム/D&D）に追従呼び出しを追加したため、行数ピンを実測値
+// （4959 → 4999、countLines は split('\n').length のため末尾改行込みで wc -l + 1）に更新した。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
+// （絞り込み自体は classic 専用の概念で Lite に無いため）。
+
+// ゴースト進捗ボックス根治サイクル（2026-12-03）: 「処理中...」が消えないバグの根治で
+// `updateProgressOnTab`/`clearProgressOnTab` の書き換え・`handleTurnEnded`/自己修復ウォッチドッグの
+// 新設・`handleSessionInfo` への古い進捗リセット追加・`isProgressHealFlagEnabled` 等を
+// ChatPage.tsx に追加したため、行数ピンを実測値（4999 → 5098）に更新した。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き。
+
+// プロジェクト設定サイクル（2026-12-05）: チャットヘッダーに常時表示していた「端末/Sandbox/要約」
+// トグル3本（sandboxStateMap/replySummaryStateMap/terminalModeMap と対応する useEffect・
+// handleToggleTerminalMode/handleToggleSandbox/handleToggleReplySummary）を撤去し、
+// Agent Settings モーダル（MachinesPage.tsx）の「プロジェクト設定」セクションへ移設した。
+// 代わりにヘッダー右側へ ⚙ ボタン（/machines?settings=<machineId> への遷移）を1つ追加したため、
+// 行数ピンを実測値（5098 → 4976）に更新した。自動承認/Ask無効（Machine 単位）は変更していない。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
+// （端末/Sandbox/要約トグルは元々 classic 専用で Lite には無かったため、Lite 側の変更は発生しない）。
+//
+// 本家マージ（2026-12-05）: 別セッションで並行していたスマホ対応（ヘッダートグルを
+// renderHeaderToggles() にまとめ PC 横並び／スマホ「⋯」メニュー化、スレッド一覧のスマホ用
+// ドロワー、タブバーへの data-tab-id 付与・選択中タブへの自動スクロール等）を本家 main と
+// マージ。プロジェクト設定サイクルで renderHeaderToggles() から撤去済みだった「端末」トグル
+// 項目は本サイクルの対象外のため削除し、⚙ ボタンは両レイアウトで常時表示のまま維持した。
+// 行数ピンを実測値（4976 → 5171）に更新した。LitePage.tsx・renderMarkdown 出現数・
+// components/lite/* は本サイクルでも無変更のため据え置き。
+
+describe('ChatPage.tsx / LitePage.tsx の構造ガード', () => {
   test('ChatPage.tsx の行数が変わっていない', () => {
-    assert.equal(countLines('src/pages/ChatPage.tsx'), 4640, 'ChatPage.tsx の行数が変わっている。本サイクルは 0 行変更の制約');
+    assert.equal(countLines('src/pages/ChatPage.tsx'), 5171, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
   });
 
   test('LitePage.tsx の行数が変わっていない', () => {
-    assert.equal(countLines('src/pages/LitePage.tsx'), 713, 'LitePage.tsx の行数が変わっている。本サイクルは 0 行変更の制約');
+    assert.equal(countLines('src/pages/LitePage.tsx'), 714, 'LitePage.tsx の行数が変わっている。本サイクルは 0 行変更の制約');
   });
 
   test('ChatPage.tsx 内の renderMarkdown 出現数が変わっていない', () => {

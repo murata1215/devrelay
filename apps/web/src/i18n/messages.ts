@@ -129,6 +129,12 @@ export const messages = {
   'settings.managerRedirect.description': { en: 'When enabled, you will be redirected to the Manager app automatically right after signing in.', ja: '有効にすると、ログイン成功直後に自動的に Manager アプリへ遷移します。' },
   'settings.managerRedirect.saved': { en: 'Saved', ja: '保存しました' },
   'settings.managerRedirect.saveFailed': { en: 'Failed to save this setting', ja: 'この設定の保存に失敗しました' },
+  'settings.shareTtl.title': { en: 'Share link expiry (Discord/Telegram)', ja: '共有リンクの保存期間（Discord/Telegram）' },
+  'settings.shareTtl.description': { en: 'How many days the public "full text" link attached to Discord/Telegram replies stays valid. Leave blank to use the organization default.', ja: 'Discord/Telegram の返信に添える「全文はこちら」公開リンクを何日間有効にするか。空にすると組織の既定値を使います。' },
+  'settings.shareTtl.placeholder': { en: '30 (default)', ja: '30（既定）' },
+  'settings.shareTtl.unit': { en: 'days', ja: '日間' },
+  'settings.shareTtl.saved': { en: 'Saved', ja: '保存しました' },
+  'settings.shareTtl.saveFailed': { en: 'Failed to save this setting', ja: 'この設定の保存に失敗しました' },
   'settings.title': { en: 'Settings', ja: '設定' },
   'settings.tabs.general': { en: 'General', ja: '一般' },
   'settings.tabs.ai': { en: 'AI', ja: 'AI' },
@@ -173,7 +179,10 @@ export const messages = {
   'chat.connecting': { en: 'Connecting...', ja: '接続中...' },
   'chat.connected': { en: 'Connected', ja: '接続中' },
   'chat.disconnected': { en: 'Disconnected...', ja: '切断中...' },
+  // 再起動耐性サイクル（2026-11-25）: サーバー再起動予告バナー
+  'chat.serverRestarting': { en: 'Server is restarting… reconnecting automatically.', ja: 'サーバー再起動中… 自動で戻ります。' },
   'chat.processing': { en: 'Processing...', ja: '処理中...' },
+  'chat.detailLink': { en: 'View details', ja: '詳細を見る' },
   // 2026-09-30: 進捗表示の停止ボタン（ProgressIndicator）。confirm は誤クリック防止の2回目確認、
   // requesting は送信済みで応答待ち、stalled は45秒待っても応答が無い場合の再試行案内。
   'chat.stop': { en: 'Stop', ja: '停止' },
@@ -186,10 +195,35 @@ export const messages = {
   'chat.showAgents': { en: 'Use `m` to show the agent list and get started', ja: '`m` でエージェント一覧を表示して開始できます' },
   'chat.keyboardHint': { en: 'Shift+Enter for a new line, Enter to send, Ctrl+V to paste an image', ja: 'Shift+Enter で改行、Enter で送信、Ctrl+V で画像貼り付け' },
   'chat.sendMessage': { en: 'Enter a message and send it', ja: 'メッセージを入力して送信してください' },
+  // スレッド宛先バグ根治サイクル（2026-11-30）: 左のハイライトと窓の中身が食い違っている間だけ出る
+  // 送信拒否の案内（send-target-rules.ts `decideSendTarget` の blocked）。入力は消さない。
+  'chat.sendBlockedDesync': { en: 'This thread’s view is out of sync. Please try sending again.', ja: 'このスレッドの表示が同期中です。もう一度送信してください。' },
+  'chat.sendBlockedLoading': { en: 'The thread is still loading. Please try again shortly.', ja: 'スレッドの読み込み中です。少し待ってから送信してください。' },
   'chat.send': { en: 'Send', ja: '送信' },
   'chat.autoApprove': { en: 'Auto-approve', ja: '自動承認' },
   'chat.disableAsk': { en: 'Disable Ask', ja: 'Ask無効' },
   'chat.terminal': { en: 'Terminal', ja: '端末' },
+  // プロジェクト設定サイクル（2026-12-05）: 端末トグルの title 用（Agent Settings モーダルへ移設）
+  'chat.terminalOn': { en: 'Terminal: ON (launches claude --continue via PTY)', ja: '端末: ON（PTY経由で claude --continue を起動）' },
+  'chat.terminalOff': { en: 'Terminal: OFF', ja: '端末: OFF' },
+  // サイクルSB-1b: Sandbox スイッチ（Project 単位）
+  'chat.sandbox': { en: 'Sandbox', ja: 'Sandbox' },
+  'chat.sandboxOn': { en: 'Sandbox: ON', ja: 'Sandbox: ON' },
+  'chat.sandboxOff': { en: 'Sandbox: OFF', ja: 'Sandbox: OFF' },
+  'chat.sandboxOffline': { en: 'Sandbox: the agent is offline', ja: 'Sandbox: この Agent はオフラインです' },
+  'chat.sandboxUnsupported': { en: 'Sandbox: this agent does not support it', ja: 'Sandbox: この Agent は対応していません' },
+  // 要約スイッチサイクル（2026-11-28）: 要約スイッチ（Project 単位）
+  'chat.replySummary': { en: 'Summary', ja: '要約' },
+  'chat.replySummaryOn': { en: 'Summary: ON (replies are summarized, full text in a detail link)', ja: '要約: ON（本文は要約、詳細リンクに全文）' },
+  'chat.replySummaryOff': { en: 'Summary: OFF (replies are shown in full)', ja: '要約: OFF（回答をそのまま表示）' },
+  'chat.replySummaryNoKey': { en: 'Summary: no AI provider key configured for it (Settings → AI Provider Settings → "Reply Summary")', ja: '要約: 要約用の AI プロバイダーが未設定です（設定画面「AI Provider Settings」の「返事の要約」で設定してください）' },
+  // プロジェクト設定サイクル（2026-12-05）: チャットヘッダーから Agent Settings モーダルへの導線
+  'chat.openAgentSettings': { en: 'Open agent settings', ja: 'エージェント設定を開く' },
+  // プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダルの「プロジェクト設定」セクション
+  'agentSettings.projectSection': { en: 'Project Settings', ja: 'プロジェクト設定' },
+  'agentSettings.projectSectionHint': { en: 'Configure these per project on this agent.', ja: 'このエージェントのプロジェクトごとに設定します。' },
+  'agentSettings.projectColumn': { en: 'Project', ja: 'プロジェクト' },
+  'agentSettings.noProjects': { en: 'No projects found on this agent yet.', ja: 'このエージェントにはまだプロジェクトがありません。' },
   'thread.panelTitle': { en: 'Threads', ja: 'スレッド' },
   'thread.new': { en: '+ New', ja: '＋ 新規' },
   'thread.creating': { en: 'Creating...', ja: '作成中...' },
@@ -212,6 +246,13 @@ export const messages = {
   'thread.switchFailed': { en: 'Failed to switch thread', ja: 'スレッドの切替に失敗しました' },
   'thread.renameFailed': { en: 'Failed to rename thread', ja: 'スレッド名の変更に失敗しました' },
   'thread.timeJustNow': { en: 'just now', ja: 'たった今' },
+  // スレッド状態バッジ（プラン作成済み/実行済み/回答済み）
+  'thread.stateExecuted': { en: 'Executed', ja: '実行済' },
+  'thread.stateExecutedHint': { en: 'exec has run in this thread', ja: 'このスレッドで exec を実行しました' },
+  'thread.statePlanned': { en: 'Plan', ja: 'プラン' },
+  'thread.statePlannedHint': { en: 'A plan was proposed, waiting for exec', ja: 'プランが提示されました（exec 待ち）' },
+  'thread.stateAnswered': { en: 'Answered', ja: '回答済' },
+  'thread.stateAnsweredHint': { en: 'Answered a question (nothing to execute)', ja: '質問に答えました（実行するものはありません）' },
   // 会話履歴レール（右レール第3タブ）。既存の 'Servers'/'Agents' タブラベルは
   // ハードコード英語のまま据え置き（日本語化は要望外の見た目変更になるため別途判断に委ねる）、
   // 新タブのみ i18n キーを使う。

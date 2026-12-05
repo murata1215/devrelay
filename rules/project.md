@@ -98,6 +98,83 @@ WebUI classic（`ChatPage.tsx`）の進捗表示（「処理中...(NNNs)」）�
 
 ---
 
+## 入力下書き（テキスト＋添付）はスレッド単位・`sessionId` ではなく `draftSessionId` をキーにする（2026-11-30）
+
+WebUI classic（`ChatPage.tsx`）のチャット入力欄の下書き（打ちかけのテキスト・貼り付けた画像）は、
+スレッド（sessionId）を切り替えても消えずについてくる既存バグがあった。原因は保持単位が
+スレッド単位になっていなかったこと: 入力テキストは `Tab.inputText`（タブ=projectId 単位）、
+添付ファイルは ChatPage 全体で1つの**グローバル state**（`pendingFiles`）に置かれていた。
+
+この2つをスレッド単位の下書き（`Tab.pendingFiles` + `Tab.composerDrafts`）へ移すにあたり、
+**退避先のキーに `Tab.sessionId` を使ってはいけない**。`sessionId` はサーバー主導で書き換わることがある:
+
+- `POST /api/sessions/:id/switch`（`apps/server/src/routes/api.ts`）は `pushSessionInfoToChat()`
+  （WS push）を `reply.send()` より先に実行する。ブラウザは REST の応答を受けて切替処理
+  （`switchTabToThread()`）を呼ぶより前に `web:session_info` を受け取り、`Tab.sessionId` が
+  切替先へ書き換わっていることがある
+- `emitSessionInfoIfChanged`（`apps/server/src/platforms/web.ts`）は同一セッションを開いている
+  **他ブラウザタブにもファンアウト**する（自分が何もしなくても変わる）
+- `//connect`（タブ切替・再接続のたび）でも飛ぶ
+
+`sessionId` を退避キーに使うと、この到着順次第で「切替先の下書きを切替先に戻すだけの空振り」になり、
+下書きがスレッドについてきたまま＝**到着順依存の間欠バグ**になる。
+
+対策は `Tab` に `draftSessionId`（いま画面に見えている下書きが、どのスレッドのものか）を別途持ち、
+`sessionId` とは独立に動かすこと:
+- サーバー主導の `sessionId` 変更（`handleSessionInfo`）は**下書きを一切動かさない**
+  （初回の `null → 実値` だけを埋める）
+- ユーザー操作によるスレッド切替（`switchTabToThread`）だけが退避・復元を行い、
+  退避キーは常に `draftSessionId` から作る（`parkAndRestoreDraft()`、同一キーなら恒等を返すため
+  二重適用・到着順レースに耐える）
+- 実装は `apps/web/src/lib/composer-draft-rules.ts`（純関数、冒頭に上記の背景を記載）。
+  退避中の下書きにはメモリ暴走防止の上限（件数・バイト数）を設けている
+- Lite 画面（`LitePage.tsx` の `composerBody`）は今回対象外。同症状のテキストのみ残るが、
+  添付機能が無く実害が小さいこと・スレッド選択が URL 駆動の別 effect であることから見送った
+
+---
+
+## 宛先スレッドは「クライアントが見ているスレッドが正」・ずれていたら送信拒否（2026-11-30）
+
+WebUI classic で、左のスレッド一覧のハイライトと、チャット窓の中身と、実際に AI プロンプトが
+送られるスレッドの 3 つが食い違う既存バグがあった（詳細 `doc/devlog/2026-11-30_thread_target.md`）。
+真因は `web:command` の payload に宛先スレッドが一切含まれておらず、サーバーが
+`ChannelSession.currentSessionId`（ブラウザタブ単位で**1本のみ**）だけで宛先を決めていたこと。
+WebUI 側はプロジェクトタブごとに `Tab.sessionId` を持つのに、サーバー側は 1 本しか覚えられない
+この非対称が、`//connect`（プロジェクトタブ切替）のたびにユーザーの選択スレッドを無言で
+「最新 active」へ落とす・窓とハイライトが食い違ったまま放置される、の直接原因だった。
+
+対策方針は**「誤配送より送信拒否を優先する」**（fail-closed）:
+
+- クライアントが `web:command` の payload に `sessionId`（いま見ているスレッド）を宣言できる
+  ようにし（`packages/shared/src/types.ts`、省略時は従来どおり後方互換）、サーバーは
+  `apps/server/src/services/thread-target-guard.ts` でそれを検証してから実行する。
+  検証NG（存在しない・他人のもの・一時セッション・プロジェクト不一致）なら**推測で現行の
+  宛先へ送らず、`web:error` で拒否する**。`not-found`/`not-owner` は同一文言で返す（既存の
+  「他人のリソースは 404」規約のチャット版、他人のスレッドの存在を漏らさないため）
+- `status:'ended'` は拒否しない。一覧から選んで表示しているスレッドは「使う意思表示」であり、
+  `POST /api/sessions/:id/switch` が既にこの意味論で復活させている（整合性）
+- `//connect` の無言フォールバックは `decideConnectExplicit()` で構造的に到達不能にする:
+  `payload.sessionId` を接続先プロジェクトに対して検証し、検証を通った ID だけが
+  `handleProjectConnect()` の第3引数（既存の受け口）へ渡る。`machineId` まで検証することで
+  「検証を通った ID は必ず `decideConnectTarget()` の candidates かended候補に含まれる」が
+  保証され、無言フォールバックのロジック自体（`thread-routing.ts`）は一切変更不要になった
+- WebUI 側は宛先を 2 箇所から推測しない。ハイライト（`Tab.sessionId`）と窓の中身
+  （`Tab.historySessionId`）が食い違っている間は、送信も `//connect` も行わず
+  （`apps/web/src/lib/send-target-rules.ts`/`project-connect-rules.ts`）、`web:session_info`
+  受信時に本文を `loadHistory(..., 'replace')` で入れ直して自己修復する
+  （`apps/web/src/lib/session-info-rules.ts`）。入力下書きの不変条件（上記セクション）は
+  そのまま維持——`handleSessionInfo` は下書きを一切動かさない
+- プロジェクトタブ切替は、宛先スレッドが既知なら `//connect`（WS 文字列コマンド）ではなく
+  `POST /api/sessions/:id/switch`（REST、既存の所有者チェック・ended 復活・404 fail-closed）に
+  寄せる（`project-connect-rules.ts` の `decideProjectSwitchPlan()`）。宛先未確定・Agent 再接続時
+  （participant 再登録・`startAgentSession` が必要）は従来どおり `//connect` を使う
+
+キルスイッチはサーバー側 `DEVRELAY_WEB_COMMAND_TARGET`/`DEVRELAY_SESSION_INFO_SELF_ONLY`
+（既定 ON）、WebUI 側 `localStorage['devrelay-thread-target']`（`'0'` で OFF、再ビルド不要）。
+DB 変更・Agent 側変更なし。
+
+---
+
 ## Sites access log の除外条件は UA 完全一致で書く・roll 値は scan budget から逆算する（Phase 1-B B2-4, 2026-09-23）
 
 DevRelay Sites の自前ヘルスチェッカー（`health-checker.ts` の UA `DevRelay-Sites/1.0`）は
@@ -347,7 +424,10 @@ DevRelay 自身のサーバーやエージェントを修正した場合：
 - **ソースコード（`.ts` ファイル等）を変更して `pnpm build` を実際に実行した場合のみ**、再起動案内を出す
 - ドキュメント（`.md`）のみの変更ではビルド・再起動案内は **不要**
 
-理由：自分自身を再起動すると WebSocket 接続が切れ、応答が途中で消失するため。
+理由：自分自身の再起動は人間が判断・実行すること（再起動タイミング・影響範囲は人間が握る）。
+技術的には、再起動耐性サイクル（2026-11-25）により接続断での応答消失は解消済み
+（予告配信・Agent 側送信キュー・起動時のターン復元。`doc/devlog/2026-11-25_restart_resilience.md`）
+だが、それでも AI が自分の判断で自分自身を落とすことはしない。
 
 ### ChannelSession の stale レコード防止
 
@@ -478,6 +558,30 @@ Codex CLI（`codex`）は `codex exec`（非対話サブコマンド）を使う
 - **Linux 実行環境の前提**: `codex exec` の非対話サンドボックスは bubblewrap（`bwrap`）に依存する。Ubuntu 24.04+ で `kernel.apparmor_restrict_unprivileged_userns=1` の場合、`bubblewrap` パッケージ導入だけでは不十分で `/etc/apparmor.d/bwrap` に `userns,` を許可するプロファイルを追加し `apparmor_parser -r` で反映する必要がある（Ubuntu の bubblewrap パッケージは AppArmor プロファイルを同梱しない）
 - Server / WebUI / DB は変更不要（`Session.aiTool` は String 型、`AI_TOOL_NAMES` で動的表示）— ただし `apps/server/src/services/command-parser.ts` の `ai:`/`a` コマンド許可リストに `devin` が漏れていた別バグを同時修正
 
+### opencode CLI 統合（非対話 run パターン）（2026-12-02）
+
+opencode CLI（npm `opencode-ai`、v1.19.6 実機確認）は `opencode run --format json`（非対話サブコマンド）を使う。実機調査（opencode 専用端末への `ask_project` 依頼2回）で仕様を確認してから実装した。
+
+- 実行（plan）: `opencode run --format json --agent plan [-m <provider/model>] [--session <id>]`
+- 実行（exec）: `opencode run --format json --agent build --auto [-m <provider/model>] [--session <id>]`
+- プロンプト: 必ず stdin 経由（非 TTY なら全文読み込みをバイナリのコードで確認済み。argv に埋め込まない — gemini/codex と同じ理由）
+- **権限は env レベルで強制（CLI フラグだけでは不十分）**: `--agent plan` は組み込み既定で `edit` のみ deny し **`bash` は allow のまま**（実機確認済み。モデルが自発的に bash へ切り替えてファイルを書く迂回を確認済み）。`OPENCODE_PERMISSION='{"bash":"deny","edit":"deny","webfetch":"deny","patch":"deny"}'` を env に明示することで構造的に強制できる（`write` という名前のキーは存在するが単独では効かない。`edit` を使うこと）。exec ターンは env を上書きしない（`build` の既定 allow-all に委ねる。`--auto` は事実上 no-op だが将来の既定変更への保険として付与を継続）
+- **NDJSON（1行1イベント）**: トップレベル `type` はアンダースコア表記（`step_start`/`text`/`tool_use`/`step_finish`/`error`）、`part.type` はハイフン表記（`step-start` 等）で**表記が違う**。真のストリーミング（到着時刻をずらして実機確認済み。一括ダンプではない）
+- **セッション ID**: 全イベント行の `sessionID` に載る（codex の `thread.started` 待ちより簡単）。外部からの新規 ID 指定は不可（`--session` は既存 ID の継続専用）。`.devrelay/opencode-session-id` に保存、`x` でクリア
+- **usage/cost は加算が必要**: 1ターンで `step_finish` が複数回出ることを実機確認済み（ツール呼び出しを挟むターンでは「ツール実行ステップ」と「最終テキストステップ」で各々出る）。上書きだと過小評価になる。`tokens.reasoning` は `output` とは別フィールドだが課金上は output と合算される（`cost = input×単価in + (output+reasoning)×単価out + cache.read×単価cacheR + cache.write×単価cacheW` が実測コストと完全一致することを検算済み）
+- **コストは計算不要**: `step_finish.part.cost` が USD 実額（単価テーブルとの一致を検算済み）。`modelUsage[model].costUSD` にそのまま乗せれば `resolveMessageCost()`（`model-pricing.ts`）が無改造で解決する（Devin のような単価推定テーブルは不要。Claude 方式に近い）
+- **`tool_use` の `part` キー**（実機確認済み）: `part.tool`（文字列）/`part.callID`/`part.state.status`/`part.state.input`/`part.state.output`/`part.state.metadata`/`part.time.{start,end}`
+- **`error` の構造**（実機確認済み）: `error.name`/`error.data.message`/`error.data.ref`
+- **`--format json` でも非 JSON 行が来うる**: セッション未検出（`--session` に無効な ID）は ANSI 色付きのプレーンテキストが stderr に出て exit 1（`Error: Session not found`）。NDJSON パーサは JSON.parse 失敗時に行全体をエラーテキストとして扱うフォールバックが必須
+- resume 空振り対策: resume したセッションが見つからない（stderr に `Session not found`）→ セッション ID を破棄し `resumeFailed` を立てて汎用リトライ（新規セッション）に委譲（codex と同一設計）
+- 30秒ハートビート（`⏳ opencode 実行中...`）: 実機レイテンシ実測で単発ターンあたり約4.4〜5.1秒かかるため（サーバー側 5 分無出力タイムアウトの誤爆防止）
+- PATH: コマンドのディレクトリを自動追加（dirname が `.` のときは追加しない、#344 と同じ PATH 汚染ガード）。Windows は npm グローバルインストールの `opencode.cmd` シム実行のため `shell: true` が必須（codex と同じ使い分け）
+- `OPENCODE_DISABLE_AUTOUPDATE=1` を必ず付与する（`opencode upgrade --2` が存在し、常駐機で勝手に走ると破壊的）
+- モデル: `-m <provider/model>` 形式（`opencode-go/glm-5.3-flash` 等）。opencode 自身のゲートウェイ（`opencode`＝無料枠、`opencode-go`＝有料枠の2プロバイダーのみ、Anthropic/OpenAI 直キーではない）。カタログに載せる前に実機疎通確認必須（過去複数回「実機で試さずカタログに書いて事故った」規約のため、他ツールと同じ）。カタログは14件（モデルカタログ拡張サイクル、2026-12-03。無料枠 `opencode/*` も疎通確認済み・問題なく使える）
+  - **リージョン制限（2026-12-03 判明）**: `opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・`opencode-go/longcat-2.5` は実機疎通確認で `APIError`（statusCode 400、`This OpenCode Go model is hosted outside Europe and the United States. Select Global at https://opencode.ai/console/.../settings/privacy#regions to use it.`）で失敗する。**認証エラーでもモデル不在エラーでもない** — opencode.ai コンソールの組織設定（プライバシー/リージョン、既定で EU/US 外ホストのモデルをブロック）が原因で、ローカルの config/認証ファイルとは無関係。ユーザーがコンソールでリージョンを Global に変更すれば解消するため、この3件は意図的にカタログへ追加していない（DevRelay 側の対応は不要）
+- **`ENFORCED_READONLY_AI_TOOLS`（`ask-guard.ts`）に claude/codex と同列で追加**: `OPENCODE_PERMISSION` は claude の plan-gate-hook（SDK PreToolUse フック）とは異なるカテゴリ（codex の `sandbox_mode="read-only"` と同じ「CLI/プロセス外機構」）のため、capability 申告によるゲートは不要（opencode は本サイクルで新設されたツールのため、この強制を実装していない Agent が `session.aiTool === 'opencode'` を持つことは構造的に発生しない）
+- Server / WebUI / DB は変更不要（`Session.aiTool` は String 型、`AI_TOOL_NAMES` で動的表示）。純粋関数（argv/env 決定・NDJSON パース・usage 加算・異常系分類）は `packages/shared/src/opencode-args.ts` に集約（`gemini-args.ts` と同じ方針、3 エージェントでのコピペ実装の発散を防ぐ）
+
 ### ファイル出力指示（OUTPUT_DIR_INSTRUCTION）
 
 ユーザー向けの成果物ファイルは、原則 `.devrelay-output/` に保存すると自動送信される（`output-collector.ts` の `collectOutputFiles()` がディレクトリを走査）。
@@ -491,7 +595,7 @@ Agent 起動時に `which`/`where` で全既知 AI ツールを検出し、confi
 - **追加のみ、削除しない**: CLI が一時的に PATH にない環境（Docker、SSH 等）で設定が消えないように
 - **既存設定を上書きしない**: ユーザーがカスタムパス（`/usr/local/bin/claude-nightly` 等）を設定していたら維持
 - **config.yaml に永続化**: 検出結果を保存し、次回起動時の再検出コストを削減
-- 対象ツール: claude, gemini, codex, aider, devin（`KNOWN_AI_TOOLS` 配列で管理）
+- 対象ツール: claude, gemini, codex, aider, devin, opencode（`KNOWN_AI_TOOLS` 配列で管理）
 
 ### AskUserQuestion 無効化（disableAsk）
 
@@ -690,7 +794,7 @@ AI SDK/CLI モードで使うモデルを Plan/Exec 別に選択する仕組み�
 - **ask/teamexec/MCP 経由の model 欠落 (#306)**: 直接メッセージ・`x`(exec) は `command-handler.ts` が UserSettings から `model` を解決して渡すが、クロスプロジェクト経路（`ask`/`teamexec` → `agent-manager.ts` の `executeCrossProjectQuery`/`executeCrossProjectExec`）と MCP 経由（`mcp/tools.ts` の `submit_instruction`/`approve_implementation`）は呼び出し時に `model` 引数を渡していなかった。Agent 側 `ai-runner.ts` は `model: options.model` を無条件代入するため、`undefined` のまま送られると Claude SDK が UserSettings を無視して自前のデフォルトモデル（1M コンテキストβ対応アカウントでは `opus-4-6[1m]`）を選択していた。**設計判断（呼び出し元4箇所を直さず送信関数1点に既定値解決を集約）**: `sendPromptToAgent`/`execConversation` 自身が `model===undefined` の時だけ `getUserSetting(userId, CLAUDE_MODEL_PLAN/EXEC)` で補完する方式にした。呼び出し元ごとに引数を追加する方式だと将来の新経路（4例目以降）でまた同じ穴が空く（#86→#90, #293→#304 と同型の分散同期漏れ）。切り分けの教訓: モデル不一致は「累積トークン量」ではなく「送信経路（直接 or ask/teamexec/MCP）」で先に疑うべきだった — 累積トークンが少ない（111.7K）クロスプロジェクト実行でも `[1m]` になっていたことが決め手になった
 - **codex/gemini/devin への拡張 (#309)**: `AVAILABLE_MODELS`/`CLAUDE_MODEL_OPTIONS` を `packages/shared/src/constants.ts` の `AI_MODEL_CATALOG`（4 ツール × モデル候補）に統合し、server/web の重複定義を削除。UserSettings キーは `<tool>_model_<mode>` 規則（`codex_model_plan` 等）で `modelSettingKey`/`resolveModelForTool` ヘルパに集約。`sendPromptToAgent`/`execConversation` の #306 修正が claude 決め打ちだった潜在バグ（aiTool を見ず常に claude キーを読む）も同時修正。Agent 側フラグは各 CLI の実運用に合わせて分岐: **codex は `-c model="..."`**（`sandbox_mode` と同じ理由で `codex exec resume` に `-m` が無いため新規/resume 両方で `-c` に統一）、**gemini は `-m`**、**devin は `--model`**（fuzzy 名可）。`isUnsafeModelId`/`safeModelArg()` で危険文字（`"`/空白/`;`/`$`/バッククォート/改行）を二重サニタイズ。**Windows Electron GUI agent (`agents/windows`) は claude ですら `model` が配線されておらず**（macos/linux は #251 で対応済みだったが windows だけ漏れていた）、`SendPromptOptions`/`connection.ts` に `model` を新規追加して解消
 - **#309 が誘発した本番障害 (#310)**: web が `@devrelay/shared` に初めて依存した際、Vite の CJS 変換が pnpm workspace のシンボリックリンクに対応しておらず `app.devrelay.io` が全画面白画面になった。詳細は「shared パッケージ制約」節を参照
-- **Claude Fable 5.1 追加 (#353)**: `AI_MODEL_CATALOG.claude` の先頭に `claude-fable-5-1` を追加（2026-09-01 リリース、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）。依頼時の「公式ラインナップは Fable 5.1/Opus 5/Sonnet 5/Haiku 4.5 の4モデル」という前提は Anthropic の deprecation table 実測で誤りと判明（`claude-fable-5`/`claude-opus-4-8` もどちらも Active）だったため**削除は0件**（`l` はカタログ外 ID もそのまま指定できる設計のため、実在しないモデルを消す以外の理由で削除する積極的な動機がない）。Fable 5.1 の breaking changes 3点（`tool_choice` 強制エラー・旧モデルの thinking block 非対応・過去ターン編集で thinking block 無効化）はいずれも該当コード0件（DevRelay は `tool_choice`/`thinking`/`budget_tokens` を一切使わず、messages 配列も手編集しない）。副次発見として、カタログ**外**で要約/解析用に7箇所ハードコードされていた `'claude-haiku-4-5-20251001'`（`chat-provider.ts`/`build-summarizer.ts`/`conversation-summarizer.ts`/`natural-language-parser.ts`/`dev-report-generator.ts`/`agent-manager.ts`×2）を値そのままで `UTILITY_MODEL_ANTHROPIC` 定数（`packages/shared/src/constants.ts`）に集約——この7箇所は全て `temperature` を渡しており、Opus 4.7 以降は `temperature` で400エラーになるため、退役日が近い（≥2026-10-15、カタログ内最短）からといって安易に新モデルへ差し替えると一斉に壊れる。実際のモデル差し替えは本サイクルのスコープ外（値は無変更）。`command-handler.ts` の `handleModelList()`（`l`）にカタログ外 ID 警告を追加（保存値は書き換えない、表示のみ）。既定モデルはそもそも存在しない（`resolveModelForTool()` は未設定時 `undefined` を返し Agent が CLI 引数自体を省略）ため「既定を変えるか」は不要判断。Agent（3 OS）・DB・WebUI 個別コードは無変更（`SettingsPage.tsx` はカタログ import 経由で自動追従）。料金テーブル・Flutter UI は元々リポジトリに存在せず新設もしていない
+- **Claude Fable 5.1 追加 (#353)**: `AI_MODEL_CATALOG.claude` の先頭に `claude-fable-5-1` を追加（2026-09-01 リリース、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）。依頼時の「公式ラインナップは Fable 5.1/Opus 5/Sonnet 5/Haiku 4.5 の4モデル」という前提は Anthropic の deprecation table 実測で誤りと判明（`claude-fable-5`/`claude-opus-4-8` もどちらも Active）だったため**削除は0件**（`l` はカタログ外 ID もそのまま指定できる設計のため、実在しないモデルを消す以外の理由で削除する積極的な動機がない）。Fable 5.1 の breaking changes 3点（`tool_choice` 強制エラー・旧モデルの thinking block 非対応・過去ターン編集で thinking block 無効化）はいずれも該当コード0件（DevRelay は `tool_choice`/`thinking`/`budget_tokens` を一切使わず、messages 配列も手編集しない。**09-25 サイクルで raw-completion が任意の `effort` を受け付けるようになったが、`effort` は `thinking`/`budget_tokens` とは別軸の SDK パラメータであり本文言と矛盾しない。詳細は「raw-completion（ゲーム席用の素の completion API）」節参照**）。副次発見として、カタログ**外**で要約/解析用に7箇所ハードコードされていた `'claude-haiku-4-5-20251001'`（`chat-provider.ts`/`build-summarizer.ts`/`conversation-summarizer.ts`/`natural-language-parser.ts`/`dev-report-generator.ts`/`agent-manager.ts`×2）を値そのままで `UTILITY_MODEL_ANTHROPIC` 定数（`packages/shared/src/constants.ts`）に集約——この7箇所は全て `temperature` を渡しており、Opus 4.7 以降は `temperature` で400エラーになるため、退役日が近い（≥2026-10-15、カタログ内最短）からといって安易に新モデルへ差し替えると一斉に壊れる。実際のモデル差し替えは本サイクルのスコープ外（値は無変更）。`command-handler.ts` の `handleModelList()`（`l`）にカタログ外 ID 警告を追加（保存値は書き換えない、表示のみ）。既定モデルはそもそも存在しない（`resolveModelForTool()` は未設定時 `undefined` を返し Agent が CLI 引数自体を省略）ため「既定を変えるか」は不要判断。Agent（3 OS）・DB・WebUI 個別コードは無変更（`SettingsPage.tsx` はカタログ import 経由で自動追従）。料金テーブル・Flutter UI は元々リポジトリに存在せず新設もしていない
 - **Claude Opus 5.5 追加**: `AI_MODEL_CATALOG.claude` に `claude-opus-5-5` を `claude-fable-5-1` の直後に追加（2026-09-22 リリース、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=`medium`）。公式 Models overview では Opus 5.5 が「ほとんどのワークロードの既定候補」に格上げされ、Fable 5/Opus 5/Opus 4.8 が legacy 扱いに移ったが、**削除は0件**（#353 と同じ判断。legacy でも Active＝利用可能なため）。移行ガイドの breaking changes（`tool_choice` 強制エラー・`thinking`/`budget_tokens` 拒否・prefill 廃止）は #353 と同様すべて該当コード0件。**#353 と異なり、今回はカタログ追加だけでは機能しなかった**: 同梱 Claude Code 2.1.278（SDK `0.3.278`）は `claude-opus-5-5` を拒否する（実測: `API Error: 400 Claude Code 2.1.278 does not support this model; version 2.1.280 or newer is required`）ため、`@anthropic-ai/claude-agent-sdk` を `0.3.282`（同梱 CC 2.1.282）へバンプし、`agents/{linux,macos}/tests/sdk-version.test.mjs` の `MIN_CLAUDE_CODE_VERSION` を `2.1.251`→`2.1.280` に引き上げた（サイクル SDK-2 と同じ「ソース変更ゼロで吸収される」設計を確認）。副次修正として、raw-completion のモデル名解決（`findModelUsageKeyMatchingRequest()`／`resolveRawUsedModel()`、server・agents/linux・agents/macos の3箇所）が単純な前方一致だったため `claude-opus-5` 指定時に `claude-opus-5-5` へ誤マッチしうる問題を発見・修正——前方一致を `-YYYYMMDD` 形式の日付サフィックスのみに限定した（実害は表示のみで優先度1の `lastAssistantModel`/`usageData.model` が通常勝つため低頻度だが、Opus 5.5 登場で初めて顕在化する曖昧さのため同サイクルで修正）
 - **Claude Sonnet 5.5 / Haiku 5.5 / Fable 5.2 追加（2026-11-26）**: ユーザー依頼を機に公式実測（platform.claude.com）で3モデルとも Active と判明し `AI_MODEL_CATALOG.claude` に追加（`claude-sonnet-5-5`=$2/$10・2026-09-28、`claude-haiku-5-5`=$0.10/$0.50・2026-10-07、`claude-fable-5-2`=$8/$40・2026-11-09。旧モデル削除は0件）。**今回は Opus 5.5 サイクルのような hard 400 ではなく soft warning だった**: 同梱 CC 2.1.282（SDK 0.3.282）に新モデルを指定しても応答は返るが `[claude-code:unrecognized_model]`（コンテキスト窓 200k 前提で auto-compact）という警告が出る。standalone Claude Code 2.1.330 では警告が出ないことを実機確認し、SDK を `0.3.332`（同梱 CC 2.1.332）へバンプ、`MIN_CLAUDE_CODE_VERSION` を `2.1.280`→`2.1.330` に更新。**agents/windows は対象外**（`@anthropic-ai/claude-agent-sdk` を使わず `claude` CLI を直接 spawn するため、Agent 側のバンプは不要。standalone Claude Code 自体の更新で追従する）。Devin も `devin models list --format json` 再実測で3ファミリー追加（24→27件）、`sonnet`/`haiku` エイリアスの解決先移動（Sonnet 5→5.5、Haiku 4.5→5.5。`opus` は不変）を反映したが、同じ実測で判明した `gpt`/`gemini`/`swe` の同種の移動と `codex`/`gpt-5.3-codex` の消滅は Claude 以外のベンダーの専用サイクル（#310 や 2026-10-27 の gemini 調査と同種）に委ね本サイクルでは未対応。詳細 `doc/devlog/2026-11-26_sonnet_5_5_model_refresh.md`
 - Agent 側の `connectToServer()` で旧 WS を `removeAllListeners()` + `terminate()` でクリーンアップしてから新 WS を作成
@@ -702,6 +806,31 @@ AI SDK/CLI モードで使うモデルを Plan/Exec 別に選択する仕組み�
 - **pendingMessages の即座クリア**: WS 切断時に `pendingMessages.delete(chatId)` で即座にクリア。旧実装の 60 秒待機は stale キューのフラッシュによるメッセージ重複を引き起こしていた
 
 ---
+
+## raw-completion（ゲーム席用の素の completion API）
+
+`POST /api/agent/raw-completion`（`apps/server/src/routes/raw-completion-api.ts`）。DevRelay の前置き・
+Agreement・プランモード指示を一切付与しない専用チャネル。`ai`（`"claude"|"codex"`、省略時 `"claude"`）で
+経路を選択する（Phase 2、`raw-completion-ai.ts` の `decideRawAiGate()`）。
+
+- **effort（任意の思考量、09-25 サイクル）**: リクエストの `effort`（`"low"|"medium"|"high"|"xhigh"|"max"`）を
+  受け付け、Claude SDK `Options.effort` / Codex `-c model_reasoning_effort="<値>"` へそのまま渡す
+  （`raw-completion-ai.ts` の `resolveRawEffort()`/`decideRawEffortGate()`、Agent 側 `raw-completion-mode.ts`
+  の `buildRawSdkOverrides()`/`raw-codex-mode.ts` の `buildRawCodexArgs()`）。未指定なら payload にキー
+  自体を乗せず、既存呼び出し元の挙動は一切変わらない。未対応の旧 Agent は capability
+  `raw-completion-effort` 未申告として 400 で弾く（自動フォールバック禁止、codex ゲートと同じ設計）。
+  **`thinking`/`budget_tokens`（#353 の記述参照）は引き続き一切使わない** — `effort` は SDK の別軸の
+  パラメータであり、両者は無関係。
+  - Codex CLI はローカル検証せず値を API へ素通しする。実機プローブで確定した API 許容値は
+    `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`（`doc/changelog.md` #311 にあった「`ultra` も
+    選べる」という記述は実機で `invalid_enum_value` を確認し誤りと判明）。SDK の 5 値
+    （`low`/`medium`/`high`/`xhigh`/`max`）は全て API 許容値の部分集合のため恒等写像で渡せる。
+- **打ち切り時の abort（09-25 サイクル）**: Agent 側タイムアウト（`connection.ts` の `handleRawPrompt`）
+  発火時、504 相当の結果を送った直後に `cancelAiSession(sessionId)` を呼び、実行中の SDK query を
+  実際に abort する（`raw-completion-mode.ts` の `onRawTimeout()`）。従来は 504 を返した後も
+  `claude` サブプロセスが走り続け、サブスク枠を消費し続けていた。`activeSdkAborts`（`ai-runner.ts`）
+  は raw 経路も含め既に sessionId で登録済みのため、新しい配線は不要だった。Codex 経路
+  （`raw-codex-runner.ts`）は元々 SIGTERM→5秒→SIGKILL のエスカレーションを持つため変更していない。
 
 ## Phaser テンプレート対戦基盤
 
@@ -774,7 +903,7 @@ AI SDK/CLI モードで使うモデルを Plan/Exec 別に選択する仕組み�
 | git | 必須（手動インストール） | 必須（手動） | 不足時は中断 |
 | Node.js 20+ | 自動インストール（`~/.devrelay/node`） | 自動インストール（`%APPDATA%\devrelay\node`、#327） | 自動インストール失敗時のみ `$Missing++` |
 | pnpm | 自動インストール（npm→sudo） | 自動インストール（npm） | 自動 |
-| AI CLI（claude/gemini/codex/aider/devin） | 任意（いずれか1つ推奨） | 任意 | 警告のみ・続行 |
+| AI CLI（claude/gemini/codex/aider/devin/opencode） | 任意（いずれか1つ推奨） | 任意 | 警告のみ・続行 |
 
 - **Windows も #327 (2026-08-28) で Node.js 20 未検出時に公式 zip（`node-v20.20.0-win-<x64|arm64>.zip`）を自動インストールするようになった**（Linux/macOS の `install-agent.sh` と同じ設計）。Windows zip は `bin/` を持たず `node.exe` がアーカイブ直下にある点、`npm install -g pnpm` 直後の `$env:Path` 丸ごとリフレッシュがポータブル Node の PATH 先頭付与を消す点の2つが罠（後者は 2026-09-18 のインストーラー修正で「マージ方式」に変更し根治、詳細は下記「pnpm 自動インストールの PATH 罠」参照）
 
@@ -3218,6 +3347,15 @@ Node.js の HTTP ヘッダーは Latin-1 範囲外の文字を受け付けず、
 - 止めるのは AI プロンプトだけ。コマンドかどうかはサーバーと同じ `isTraditionalCommand()` で判定するため、本体を `packages/shared/src/command-classify.ts` に移し、サーバーは再エクスポートにした（基準が二重管理でずれると、WebUI では止まるのにサーバーではコマンド扱い、のような食い違いが起きる）。
 - 案件の状態がまだ読めていない（スレッド未確定）ときは止める側に倒す。案件の取得自体に失敗した（Usage 無効・旧サーバー）ときは欄を出さず止めない。
 - 必須モード `DEVRELAY_USAGE_CASE_REQUIRED` は既定 OFF（同じコードを使う他環境の挙動を変えないため）。会社環境だけ `.env` で ON にする。
+
+## 案件タグを組織単位で「使わない／任意／必須」から選べるようにする（案件タグ組織設定サイクル、2026-12-05）
+
+- ユーザー要望「案件表示するしないって設定でわけれない？」「組織設定に入れたい」への対応。上記の `DEVRELAY_USAGE_CASE_REQUIRED` はサーバー全体の環境変数 1 個しかなく、組織ごとに変えられなかった。
+- 表示の有無と必須の有無を別トグルにせず、`'hidden' / 'optional' / 'required'` の3択ひとつにまとめた（`Organization.usageCaseMode`、DB 0041）。UI・判定が2系統に分かれると食い違いが起きやすいため。
+- 優先順位は 組織設定 → 新環境変数 `DEVRELAY_USAGE_CASE_MODE` → 旧環境変数 `DEVRELAY_USAGE_CASE_REQUIRED=1`（'required' 読み替え） → 既定 'optional'。1 つの純関数 `decideUsageCaseMode()`（`services/usage-rules.ts`）に一本化し、組織未所属ユーザーは組織設定が届かず環境変数側がそのまま効く（`org-ai-defaults.ts` の `resolveOrgAiContext()` と同じ「未所属=制約なし」の設計原則を踏襲）。
+- 旧環境変数は削除せず最下段のフォールバックとして残した（会社環境が既に使用中のため、組織設定を導入しても無指定なら挙動を変えない）。
+- `CaseTagBar`（チャット入力欄の上の「🏷 案件」欄）が `mode === 'hidden'` のとき自分で `null` を返して消える設計にし、`ChatPage.tsx`/`LitePage.tsx` 側は無改造で済ませた（既存コンポーネントが自律的に状態を見て消える形の方が、呼び出し側に条件分岐を足すより壊れにくい）。
+
 ## プランモードの Bash ゲートが SDK 0.3 系で無言に崩れた問題の根治（サイクルS1、2026-11-12）
 
 2026-09-12 の「プランモード書き込みゲート穴の根治（chat 経路）」（上記セクション、`#332`/`#333`）
@@ -3361,3 +3499,26 @@ WebUI チャットで上にスクロールして過去を読んでいる最中�
     叩くとスレッド数に比例して遅くなり API 上限にも近づく（ユーザー指摘で一括問い合わせ案を撤回）。DevRelay が Backlog とやり取りした
     ついで（課題表示・状態変更・スキルの show/move・プロンプト 1 行）に UserSettings `backlog_status_cache` へ控え、一覧はそれを読む。
     Backlog 側で直接変えた分はスレッドを開くまで古いまま、ホバーで「○○時点」を出して鮮度を明示する。DB 変更は避けた。
+
+## 進捗表示を消す手段は「単一経路＋関門の直列」にしない（ゴースト進捗ボックス根治サイクル、2026-12-03）
+
+WebUI の進捗ボックス（`Tab.progress`）が、サーバー側は正常完了していてもブラウザ側だけ残り続ける
+既存バグの根治で得た教訓。真因は「消す手段が `web:response` 受信時の `clearProgressOnTab` 1つだけで、
+かつそれが `sessionParticipants` 登録・`shouldRouteToTab`・`suppressConnectRef` という 3 つの関門を
+**全部直列で**通らないと効かず、どれか 1 つで落ちても復旧手段が無かった」こと。以後、同種の「ある状態を
+消す／終わらせる」設計をするときは次を踏む。
+
+1. **状態を終わらせる通知は、その状態を始めた経路の参加者管理（`sessionParticipants` のような購読リスト）に
+   依存しない独立したシグナルを別に持つ。** 購読リストは再接続で自動復帰しない・疑似クライアント（MCP 等）は
+   そもそも登録されない、といった欠落が起きやすい。`broadcastWebRawMessageToUser()`（ユーザー単位・登録不問の
+   配信、サイクルO1 で導入済み）のような「ユーザー全タブへ無条件」の経路を終了シグナル専用に使う
+   （`turn-end-signal.ts`）。
+2. **ルーティング用の厳密一致フィルタ（sessionId 不一致で drop 等）は、終了シグナルには適用しない。**
+   終了シグナル自身が持つ ID との一致だけで判定し、`shouldRouteToTab` のような汎用ルーティングを通さない。
+3. **「抑止フラグ」は本文の種類を見ずに無条件で効かせない。** `suppressConnectRef` が「`//connect` 送信中は
+   クリアを一切止める」という無条件抑止だったため、割り込んできた本物の回答まで抑止されていた。抑止は
+   「抑止したい本文の種類か」を見てから効かせる（`isConnectAckMessage()` のような判別を挟む）。
+4. **復旧手段ゼロを許さない: スレッド切替・再接続時の negative ack ＋ 時間切れの自己修復を両方持つ。**
+   `POST /…/switch` やソケット再接続のタイミングで「今は実行中でない」を明示的に伝える negative ack と、
+   それも効かなかった場合に備えた一定時間（サーバーの更新間隔の 10 倍程度）での自己失効ウォッチドッグを
+   両方用意する。片方だけでは「新しい関門がもう一つ増えるだけ」になる。

@@ -38,6 +38,24 @@ export const chatMessages = {
   },
   'common.sessionNotFound': { en: '❌ Session not found.', ja: '❌ セッションが見つかりません。' },
 
+  // --- スレッド宛先バグ根治サイクル（2026-11-30）: web:command/`//connect` の宛先スレッド検証 ---
+  // `not-found`/`not-owner` は同一文言（他人のスレッドの存在を漏らさないための既存 404 規約）。
+  // 絵文字を含めない: 本カタログの他キーと異なり、これらは `web:error`（apps/web の
+  // useWebSocket.ts が `❌ ${error}` の形で一律プレフィックスを付ける）専用のため、
+  // ここで付けると「❌ ❌ …」の二重表示になる。
+  'thread.targetNotFound': {
+    en: 'The destination thread was not found. Please select a thread from the list on the left.',
+    ja: '送信先のスレッドが見つかりません。左の一覧から選び直してください。',
+  },
+  'thread.targetUnavailable': {
+    en: 'You cannot send to this thread.',
+    ja: 'このスレッドには送信できません。',
+  },
+  'thread.targetProjectMismatch': {
+    en: 'The destination thread does not belong to this project. Please select a thread again.',
+    ja: '送信先スレッドがこのプロジェクトのものではありません。選び直してください。',
+  },
+
   // --- machine (m) ---
   'machine.notLinked': {
     en: '⚠️ Not linked to a WebUI account.\n\nGet a link code with `link` and enter it on the WebUI Settings page.',
@@ -201,6 +219,12 @@ export const chatMessages = {
   'update.agentOffline': { en: 'Agent is offline', ja: 'Agent がオフラインです' },
   'update.versionCheckTimeout': { en: 'Timed out', ja: 'タイムアウト' },
   'update.required': { en: '⚠️ This agent needs an update. Send `u` to update.', ja: '⚠️ この Agent は更新が必要です。`u` コマンドで更新してください。' },
+  // サイクルSB-1b: Sandbox が ON のプロジェクトだが、宛先 Agent が 'sandbox-host' capability を
+  // 未申告（Windows 以外・古い版）のため送信を拒否した
+  'sandbox.capabilityMissing': {
+    en: '⚠️ Sandbox is ON for this project, but this agent does not support Sandbox execution (Windows + a recent agent version required).',
+    ja: '⚠️ このプロジェクトは Sandbox が ON ですが、この Agent は Sandbox 実行に対応していません（Windows かつ最新版の Agent が必要です）。',
+  },
   // サイクル3.1: 実行中 AI ターンがあるため更新を保留した（D4）。force=true の `u force` で無視できる
   // 2026-10-24: 未知の busy 理由のフォールバック専用に残す（通常は下の理由別キーが使われる）
   'update.deferredBusy': {
@@ -338,6 +362,7 @@ export const chatMessages = {
   'progress.mcpTool': { en: 'MCP tool', ja: 'MCP ツール' },
   'progress.devinRunning': { en: '⏳ Devin running... ({label}{limit})', ja: '⏳ Devin 実行中... ({label}{limit})' },
   'progress.codexRunning': { en: '⏳ Codex running... ({label})', ja: '⏳ Codex 実行中... ({label})' },
+  'progress.opencodeRunning': { en: '⏳ opencode running... ({label})', ja: '⏳ opencode 実行中... ({label})' },
   'progress.runtimeLimitSuffix': { en: ' / limit {min}m', ja: ' / 上限{min}分' },
   'progress.timeout': { en: '⏱️ Timeout: no response from agent ({min} minutes elapsed)', ja: '⏱️ タイムアウト: エージェントから応答がありませんでした（{min}分経過）' },
   'progress.complete': { en: '✅ Done', ja: '✅ 完了' },
@@ -665,6 +690,29 @@ export const chatMessages = {
   'devin.planGuardFailed': {
     en: '⚠️ Plan-turn guard: failed to restore {failed} file(s): {detail}',
     ja: '⚠️ プランターンガード: {failed} 件のファイル復元に失敗しました: {detail}',
+  },
+
+  // --- opencode CLI 統合サイクル（2026-12-02）: opencode の組み込み `plan` エージェントは
+  // `edit` のみ権限レベルで deny し `bash` は allow のまま（実機確認済み）。DevRelay はプランターンで
+  // `OPENCODE_PERMISSION` 環境変数経由で bash/webfetch/patch も明示 deny するため、プランターンでは
+  // bash 系の調査（git log 等）が使えなくなる旨をプロセス寿命中 1 回だけ案内する（#325 静かなフォールバック禁止） ---
+  'opencode.planBashDenied': {
+    en: 'ℹ️ This plan turn runs with `bash`/`webfetch`/`patch` denied for opencode (read-only is structurally enforced; opencode\'s own `read`/`grep`/`glob` tools remain available).',
+    ja: 'ℹ️ このプランターンは opencode の `bash`/`webfetch`/`patch` を構造的に deny して実行しています（読み取り専用の強制のため。opencode 内蔵の `read`/`grep`/`glob` は利用できます）。',
+  },
+  // --- opencode CLI 統合サイクル: 無効なモデル指定時、opencode は stdout に
+  // `{"type":"error","error":{"name":"UnknownError","data":{"message":...}}}` を返す（実機確認済み）。
+  // モデル名そのものはエラーメッセージに出ないため、DevRelay 側で指定したモデル名を文言に含める ---
+  'opencode.modelUnavailable': {
+    en: '❌ opencode failed to start model `{model}` ({message}). Please check the model ID or choose another with `l`.',
+    ja: '❌ opencode がモデル `{model}` の起動に失敗しました（{message}）。モデル ID を確認するか、`l` で別のモデルを選んでください。',
+  },
+  // --- opencode CLI 統合サイクル: resume 先セッションが見つからない場合、opencode は
+  // `--format json` でも非 JSON のプレーンテキスト（`Error: Session not found`）を stderr に出す
+  // （実機確認済み）。DevRelay はセッション ID を破棄し新規セッションにフォールバックする ---
+  'opencode.sessionNotFound': {
+    en: 'ℹ️ The previous opencode session could not be resumed (not found), so a new session was started instead. Conversation context before this point may be missing.',
+    ja: 'ℹ️ 前回の opencode セッションを再開できなかった（見つからない）ため、新規セッションで開始しました。これより前の文脈は失われている可能性があります。',
   },
 
   // --- サイクルG: クロスユーザー ask（別ユーザーのプロジェクトへの質問）は、読み取り専用を

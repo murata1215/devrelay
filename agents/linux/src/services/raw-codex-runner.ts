@@ -17,6 +17,7 @@ import {
   consumeRawCodexLine,
   resolveRawCodexResult,
   type RawCodexResult,
+  type RawEffort,
 } from './raw-codex-mode.js';
 
 /** `codex exec --help` のプローブ結果キャッシュ（プロセス内 1 回だけ実行、既存 codex プローブと同じ流儀） */
@@ -60,6 +61,8 @@ export interface RunRawCodexInput {
   timeoutMs: number;
   /** プロキシ環境変数（`config.proxy.url` から呼び出し元が組み立てたもの） */
   proxyEnv?: Record<string, string>;
+  /** 09-25: 任意の思考量（`buildRawCodexArgs()` へそのまま渡す。対応表は `raw-codex-mode.ts` 参照） */
+  effort?: RawEffort;
 }
 
 /** SIGTERM を送ってから SIGKILL へエスカレーションするまでの猶予（ミリ秒） */
@@ -72,7 +75,7 @@ const KILL_ESCALATION_MS = 5000;
  * @returns `RawCodexResult`（`resolveRawCodexResult()` の戻り値そのもの）
  */
 export function runRawCodex(input: RunRawCodexInput): Promise<RawCodexResult> {
-  const { command, cwd, system, prompt, model, timeoutMs, proxyEnv } = input;
+  const { command, cwd, system, prompt, model, timeoutMs, proxyEnv, effort } = input;
   const support = probeRawCodexSupport(command);
   if (!support.json) {
     return Promise.resolve({
@@ -83,7 +86,7 @@ export function runRawCodex(input: RunRawCodexInput): Promise<RawCodexResult> {
       deniedTools: [],
     });
   }
-  const args = buildRawCodexArgs({ system, model, supportsEphemeral: support.ephemeral });
+  const args = buildRawCodexArgs({ system, model, supportsEphemeral: support.ephemeral, effort });
 
   const codexDir = path.dirname(command);
   const pathSep = process.platform === 'win32' ? ';' : ':';
