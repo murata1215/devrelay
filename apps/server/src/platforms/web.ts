@@ -4,7 +4,7 @@ import type { FileAttachment, WebClientMessage, ServerToWebMessage } from '@devr
 import { redactChatInput, tChat, DEFAULT_CHAT_LANGUAGE } from '@devrelay/shared';
 import { parseCommandWithNLP } from '../services/command-parser.js';
 import { executeCommand, getUserContext, handleProjectConnect, switchChatToThread } from '../services/command-handler.js';
-import { getActiveProgressForChatId, getSessionParticipants, removeWebParticipantFromAllSessions } from '../services/session-manager.js';
+import { getActiveProgressForChatId, getSessionParticipants, removeWebParticipantFromAllSessions, isSessionRunning } from '../services/session-manager.js';
 import { handleToolApprovalUserResponse, getPendingToolApprovalsForSession, isAgentConnected } from '../services/agent-manager.js';
 import { handleVoiceAssist } from '../services/voice-assist.js';
 import { buildSessionInfoPayload } from '../services/thread-routing.js';
@@ -166,6 +166,12 @@ export async function setupWebClientWebSocket(
     console.log(`📨 Flushed ${queued.length} pending message(s) for ${chatId}`);
   }
 
+  // スレッド管理 cycle1: chatId の「今の current session」は ChannelSession が正（getUserContext 経由）。
+  // 1 chatId は複数セッションに参加しうるため（複数プロジェクトタブ）、Map 走査で最初の1件を
+  // 誤って使わないよう、この単一情報源（context.currentSessionId）だけを使う（S1〜S8 対策）。
+  const initialContext = await getUserContext(userId, 'web', chatId);
+  const sessionId = initialContext.currentSessionId ?? null;
+
   // アクティブな進捗があれば即座に送信（WS 切断中の進捗ロスト復元）
   // 2026-09-30 バグ修正: sessionId を payload に含める。この復元フレームは
   // getActiveProgressForChatId() が「chatId が参加している最初に見つかったセッション」を
@@ -179,14 +185,15 @@ export async function setupWebClientWebSocket(
       payload: { output: progress.output, elapsed: progress.elapsed, projectId: progress.projectId ?? undefined, sessionId: progress.sessionId },
     });
     console.log(`📊 Restored active progress for ${chatId}`);
+  } else if (sessionId && !isSessionRunning(sessionId)) {
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: このタブが participant から外れている間に
+    // 完了した可能性があるため（`removeWebParticipantFromAllSessions()` は切断時に必ず participant を
+    // 消すが、再接続では自動復帰しない）、現在表示中スレッドが実行中でないことを明示的に伝える。
+    // ブラウザ側に残った `Tab.progress`（ゴースト）をここで確実に回収する。
+    sendJson(ws, { type: 'web:turn:ended', payload: { sessionId, reason: 'not-running' } });
   }
 
   // 保留中のツール承認/質問カードを復元（リロード時に承認操作を継続可能にする）
-  // スレッド管理 cycle1: chatId の「今の current session」は ChannelSession が正（getUserContext 経由）。
-  // 1 chatId は複数セッションに参加しうるため（複数プロジェクトタブ）、Map 走査で最初の1件を
-  // 誤って使わないよう、この単一情報源（context.currentSessionId）だけを使う（S1〜S8 対策）。
-  const initialContext = await getUserContext(userId, 'web', chatId);
-  const sessionId = initialContext.currentSessionId ?? null;
   if (sessionId) {
     const pendingApprovals = getPendingToolApprovalsForSession(sessionId, userId);
     for (const approval of pendingApprovals) {

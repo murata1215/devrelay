@@ -87,7 +87,10 @@ type ServerToWebMessage =
   | { type: 'knowledge:answer:done'; payload: KnowledgeAnswerDonePayload }
   | { type: 'knowledge:answer:error'; payload: { answerId: string; message: string } }
   // 再起動耐性サイクル（2026-11-25）: サーバーがまだ正常稼働しているうちに送る再起動予告。
-  | { type: 'web:server:restarting'; payload: { noticeMs: number } };
+  | { type: 'web:server:restarting'; payload: { noticeMs: number } }
+  // ゴースト進捗ボックス根治サイクル（2026-12-03）: `sessionParticipants` 登録に依存しない
+  // ターン終了シグナル。`web:response` が参加者不在等で届かなかった場合の回収用（negative ack）。
+  | { type: 'web:turn:ended'; payload: { sessionId: string; projectId?: string; reason: 'completed' | 'stopped' | 'not-running' } };
 
 /** チャットメッセージ */
 export interface ChatMessage {
@@ -109,14 +112,28 @@ export interface ChatMessage {
 export interface ProgressInfo {
   output: string;
   elapsed: number;
+  /** ゴースト進捗ボックス根治サイクル（2026-12-03）: この進捗が属するセッション（受信時点の
+   *  payload.sessionId）。`decideTurnEndedClear()`/`handleSessionInfo` が「どの進捗か」を
+   *  識別するために使う（`ChatPage.tsx` の `updateProgressOnTab` が埋める。省略可＝既存呼び出し元
+   *  に影響しない）。 */
+  sessionId?: string | null;
+  /** 同上: 自己修復ウォッチドッグ（`isProgressStale()`）が使う、クライアントが最後に
+   *  この進捗を受信した時刻（epoch ms）。`ChatPage.tsx` の `updateProgressOnTab` が埋める。 */
+  receivedAt?: number;
 }
 
 /** コールバック設定（projectId: 対象タブ特定用、省略時はアクティブタブ。sessionId: タブ内スレッド特定用、サイクル3） */
 export interface WebSocketCallbacks {
   onMessage?: (msg: Omit<ChatMessage, 'id' | 'timestamp'> & { messageId?: string }, projectId?: string, sessionId?: string) => void;
   onProgress?: (info: ProgressInfo, projectId?: string, sessionId?: string) => void;
-  onProgressClear?: (projectId?: string, sessionId?: string) => void;
+  /** `messageContent` はゴースト進捗ボックス根治サイクル（2026-12-03）で追加（`web:response` の
+   *  本文。`//connect` 応答かどうかを呼び出し側が判定できるようにする）。`web:error` からの
+   *  呼び出しでは省略される（fail-open、本文が無いので判定しない）。 */
+  onProgressClear?: (projectId?: string, sessionId?: string, messageContent?: string) => void;
   onSessionInfo?: (projectId: string, sessionId: string, title?: string, agentScopeId?: string) => void;
+  /** ゴースト進捗ボックス根治サイクル（2026-12-03）: `sessionParticipants` 登録に依存しない
+   *  ターン終了シグナル受信時のコールバック。 */
+  onTurnEnded?: (payload: { sessionId: string; projectId?: string; reason: 'completed' | 'stopped' | 'not-running' }) => void;
   /** ツール承認リクエスト受信時のコールバック */
   onToolApproval?: (prompt: ToolApprovalPrompt) => void;
   /** ツール承認解決（他ブラウザからの応答含む）受信時のコールバック */
@@ -242,7 +259,7 @@ export function useWebSocket(callbacks?: WebSocketCallbacks, options?: UseWebSoc
           const cb = callbacksRef.current;
           switch (msg.type) {
             case 'web:response':
-              cb?.onProgressClear?.(msg.payload.projectId, msg.payload.sessionId);
+              cb?.onProgressClear?.(msg.payload.projectId, msg.payload.sessionId, msg.payload.message);
               if (msg.payload.message) {
                 cb?.onMessage?.({ role: 'system', content: msg.payload.message, files: msg.payload.files, messageId: msg.payload.messageId, shareUrl: msg.payload.shareUrl }, msg.payload.projectId, msg.payload.sessionId);
               }
@@ -271,6 +288,9 @@ export function useWebSocket(callbacks?: WebSocketCallbacks, options?: UseWebSoc
               // 宛先」であり、タブが現在表示している sessionId とは一致しないのが通常
               // （一致したら拒否される理由が無い）。渡すと shouldRouteToTab の sessionId
               // 不一致判定でこのエラー自体が drop されてしまう。projectId だけで届ける（fail-open）。
+              // ゴースト進捗ボックス根治サイクル（2026-12-03）: 送信が拒否された以上この
+              // ターンの進捗は続かないため、進捗ボックスも合わせてクリアする。
+              cb?.onProgressClear?.(msg.payload.projectId);
               cb?.onMessage?.({ role: 'system', content: `❌ ${msg.payload.error}` }, msg.payload.projectId);
               break;
             case 'web:pong':
@@ -289,6 +309,9 @@ export function useWebSocket(callbacks?: WebSocketCallbacks, options?: UseWebSoc
               // 直後の close で指数バックオフに積ませず、短い固定待ちで即再接続させる。
               expectRestartRef.current = true;
               cb?.onServerRestarting?.(msg.payload);
+              break;
+            case 'web:turn:ended':
+              cb?.onTurnEnded?.(msg.payload);
               break;
           }
         } catch {

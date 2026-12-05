@@ -21,7 +21,8 @@ import {
   startTypingIndicator as startWebTyping,
   stopTypingIndicator as stopWebTyping,
   sendWebMessageWithId,
-  editWebMessage
+  editWebMessage,
+  broadcastWebRawMessageToUser
 } from '../platforms/web.js';
 import { sendPushNotificationForSession } from './push-notification-service.js';
 import { sendFcmNotificationForSession } from './fcm-service.js';
@@ -37,6 +38,7 @@ import { resolveChatSessionId } from './thread-routing.js';
 import { inFlightTurns } from './in-flight-turns.js';
 import { isUpdateBusyGuardEnabled } from './update-busy-rules.js';
 import { isRearmRequireInFlightEnabled, shouldRearmTracker } from './late-output-rules.js';
+import { isTurnEndSignalEnabled, decideTurnEndEmit } from './turn-end-signal.js';
 // import { sendLineMessage } from '../platforms/line.js';
 
 // Active sessions: sessionId -> Session participants
@@ -502,8 +504,8 @@ async function buildTrackerSkeleton(sessionId: string): Promise<ProgressTracker>
 export async function startProgressTracking(sessionId: string) {
   const participants = sessionParticipants.get(sessionId) || [];
 
-  // Clean up any existing tracker
-  stopProgressTracking(sessionId);
+  // Clean up any existing tracker（新しいターンの開始準備であり終了ではないのでシグナルは送らない）
+  stopProgressTracking(sessionId, { emitTurnEnd: false });
 
   const tracker = await buildTrackerSkeleton(sessionId);
   const { projectId, language } = tracker;
@@ -761,8 +763,40 @@ export function getActiveProgressForChatId(chatId: string): { output: string; el
   return null;
 }
 
+/**
+ * ゴースト進捗ボックス根治サイクル（2026-12-03）: `sessionParticipants` 登録に依存しない
+ * ターン終了シグナル（`web:turn:ended`）をセッション所有者の全ブラウザタブへ送る。
+ *
+ * `finalizeProgress()`/`stopProgressTracking()` と異なり、こちらは「その瞬間 participant で
+ * あるかどうか」を一切見ない（`broadcastWebRawMessageToUser()` はセッション所有者の
+ * 全 `web:<userId>:<tabId>` 接続へ無条件に届ける）。WS 再接続直後や `//connect` 処理中など、
+ * ブラウザタブが一時的に participant から外れている窓に `web:response` が落ちても、
+ * このシグナルは別経路で届くため `Tab.progress` を回収できる。
+ * DB 参照が失敗しても黙って諦める（fail-open。配信失敗でターン完了処理自体を止めない）。
+ */
+function emitTurnEnded(sessionId: string, reason: 'completed' | 'stopped', opts?: { suppressed?: boolean }): void {
+  const enabled = isTurnEndSignalEnabled(process.env.DEVRELAY_TURN_END_SIGNAL);
+  if (decideTurnEndEmit({ enabled, suppressed: opts?.suppressed ?? false }) === 'skip') return;
+  const projectId = sessionProjectMap.get(sessionId);
+  prisma.session.findUnique({ where: { id: sessionId }, select: { userId: true, projectId: true } })
+    .then(session => {
+      if (!session) return;
+      broadcastWebRawMessageToUser(session.userId, {
+        type: 'web:turn:ended',
+        payload: { sessionId, projectId: projectId ?? session.projectId, reason },
+      });
+    })
+    .catch(() => {});
+}
+
 // Stop progress tracking and clean up
-export function stopProgressTracking(sessionId: string) {
+/**
+ * @param opts.emitTurnEnd 既定 true。`startProgressTracking()` 冒頭の「新しいターンを始める前の
+ *   既存 tracker 掃除」はターンの終了ではないため、そこだけ `false` を渡して抑止する
+ *   （`decideTurnEndEmit()` の `suppressed` に対応）。
+ */
+export function stopProgressTracking(sessionId: string, opts?: { emitTurnEnd?: boolean }) {
+  const suppressed = opts?.emitTurnEnd === false;
   const tracker = progressTrackers.get(sessionId);
   if (tracker) {
     if (tracker.updateInterval) {
@@ -773,6 +807,7 @@ export function stopProgressTracking(sessionId: string) {
     }
     progressTrackers.delete(sessionId);
   }
+  emitTurnEnded(sessionId, 'stopped', { suppressed });
 }
 
 /**
@@ -944,6 +979,10 @@ export async function finalizeProgress(sessionId: string, finalMessage: string, 
   } finally {
     // D1: 配信が何件失敗しても、tracker と inFlightTurns の回収は必ず行う。
     progressTrackers.delete(sessionId);
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: sessionParticipants に依存しない
+    // 終了シグナル。上の participants ループで `web:response` が 1 通も届かなかった場合
+    // （再接続直後などで対象タブが participant から外れていた）でも、これで `Tab.progress` を回収できる。
+    emitTurnEnded(sessionId, 'completed');
     if (isUpdateBusyGuardEnabled(process.env.DEVRELAY_UPDATE_BUSY_GUARD)) {
       // D4: タイムアウト finalize 経路（onProgressTimeout）はこれまで inFlightTurns を解除していなかった。
       // handleAiOutput(isComplete) 経路からの呼び出しでは既に agent-manager.ts 側で end() 済みだが、

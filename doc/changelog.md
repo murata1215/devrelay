@@ -6,6 +6,32 @@
 
 ## 実装済み機能
 
+### ゴースト進捗ボックス根治サイクル (2026-12-03)
+
+- ユーザー報告（MCP `ask_project` 経由のスレッドで、回答は完了しているのに WebUI の
+  「処理中...(Ns)」が消えずに秒数だけ増え続ける）を受け調査。pm2 ログでサーバー側は
+  正常完了・進捗トラッカーも回収済みと確認し、残っていたのはブラウザ側 `Tab.progress`
+  state だけと特定
+- 真因は進捗ボックスを消す唯一の手段 `web:response` が①`sessionParticipants` 登録
+  （WS 再接続で自動復帰しない）②`shouldRouteToTab`（sessionId 不一致で drop）
+  ③`suppressConnectRef`（`//connect` 送信中は本文の種類を見ず無条件でクリア抑止）
+  の3関門を全部通らないと効かず、どれか1つで落ちても復旧手段が皆無だったこと
+- 新規 `apps/server/src/services/turn-end-signal.ts`（純関数）: `sessionParticipants`
+  登録に依存しないターン終了シグナル（`web:turn:ended`）を、tracker 回収のたびに
+  セッション所有者の全ブラウザタブへ無条件配信（`broadcastWebRawMessageToUser()` 流用）
+- `POST /api/sessions/:id/switch`・WS 接続時にも「このスレッドは実行中でない」の
+  negative ack を追加（再接続直後のゴースト回収）
+- 新規 `apps/web/src/lib/progress-lifecycle-rules.ts`（純関数）: `suppressConnect` を
+  本文が実際に接続応答のときだけ効かせるよう修正（関門③の根治本体）、
+  `web:turn:ended` 照合によるゲート非依存クリア、90秒の自己修復ウォッチドッグ
+  （WS 切断中はカウントしない）
+- `handleSessionInfo`（ChatPage.tsx）: セッション切替時に古いセッションの進捗が
+  残っていれば一緒に破棄（残すと session-mismatch で永久に drop される既存の穴）
+- キルスイッチ: `DEVRELAY_TURN_END_SIGNAL`（サーバー、既定 `1`）、
+  `localStorage['devrelay-progress-heal']`（WebUI、既定 ON）
+- DB 変更なし。`pnpm build` 全6ワークスペース green、node --test: shared 214/214・
+  server 2526/2526・web 1256/1256・agents 全 green（詳細 [devlog](devlog/2026-12-03_stale_progress_box.md)）
+
 ### 使用モデル誤判定根治サイクル (2026-12-03)
 
 - ユーザー報告（会話履歴の Model 列がほぼ全行 `haiku-4-5-20251001` になっている）を受け調査。

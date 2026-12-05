@@ -12,7 +12,7 @@ import { isRestartGateEnabled } from '../services/restart-gate-rules.js';
 import { isUpdateBusyGuardEnabled, decideManualUpdate, buildBusyHoldApiMessage, formatBusyReason } from '../services/update-busy-rules.js';
 import { validateCapabilityConfigInput } from '../services/capability-config-rules.js';
 import { encrypt, decrypt, getUserSetting, SettingKeys, getApiKeyForReplySummary } from '../services/user-settings.js';
-import { createSession, resolveScopeOptionsForSession, getProgressTrackerAgeMs, listProgressTrackers } from '../services/session-manager.js';
+import { createSession, resolveScopeOptionsForSession, getProgressTrackerAgeMs, listProgressTrackers, isSessionRunning } from '../services/session-manager.js';
 import { switchChatToThread } from '../services/command-handler.js';
 import { evaluateProjectOwnership, evaluateSessionOwnership, evaluateThreadCreate, evaluateThreadSwitch } from '../services/thread-api-guard.js';
 import { validateThreadTitle } from '../services/thread-title.js';
@@ -28,7 +28,7 @@ import { isThreadStateBadgeEnabled, resolveThreadState } from '../services/threa
 import { isDebugTurnsEnabled } from '../services/debug-turns-rules.js';
 import { resolveAgentRepoUrl, isAgentRepoTokenConfigured } from '../services/agent-repo-rules.js';
 import { inFlightTurns } from '../services/in-flight-turns.js';
-import { pushSessionInfoToChat } from '../platforms/web.js';
+import { pushSessionInfoToChat, sendWebRawMessage } from '../platforms/web.js';
 import { isAiSettingLocked, isOrgAiProviderKey, isValidOrgAiDefaultValue } from '../services/org-ai-defaults.js';
 import { getUnprocessedCounts, generateReport, generateReportHtml, type ReportContent } from '../services/dev-report-generator.js';
 import { canViewMemberHistory, recordSupervisionAudit } from '../services/org-control.js';
@@ -2282,6 +2282,12 @@ export async function apiRoutes(app: FastifyInstance) {
       title: result.title,
       agentScopeId: result.agentScopeId,
     }));
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: このスレッドが実行中でないなら、
+    // 切替先タブに `web:turn:ended(not-running)` を送る。切替前に別スレッドの進捗が
+    // 残ったままこのタブに来ていても（例: 再接続直後の participant 不整合）、ここで確実に回収する。
+    if (!isSessionRunning(sessionId)) {
+      sendWebRawMessage(chatId, { type: 'web:turn:ended', payload: { sessionId, projectId: result.projectId, reason: 'not-running' } });
+    }
 
     return reply.send({
       sessionId,

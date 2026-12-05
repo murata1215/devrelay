@@ -1250,7 +1250,12 @@ export type ServerToWebMessage =
   | { type: 'knowledge:answer:delta'; payload: { answerId: string; text: string } }
   | { type: 'knowledge:answer:done'; payload: KnowledgeAnswerDonePayload }
   | { type: 'knowledge:answer:error'; payload: { answerId: string; message: string } }
-  | { type: 'web:server:restarting'; payload: ServerRestartingPayload };
+  | { type: 'web:server:restarting'; payload: ServerRestartingPayload }
+  // ゴースト進捗ボックス根治サイクル（2026-12-03）: `sessionParticipants` 登録に依存しない
+  // ターン終了シグナル。`web:response` が参加者不在等で届かなかった場合でも、セッション
+  // 所有者の全タブへこのフレームが届けば `Tab.progress` を確実にクリアできる（negative ack）。
+  // `reason` は診断用（UI 分岐には使わない）。
+  | { type: 'web:turn:ended'; payload: { sessionId: string; projectId?: string; reason: 'completed' | 'stopped' | 'not-running' } };
 
 /**
  * `knowledge:answer:done` の payload（1 件の根拠ソース）。`sourceType` は D7: ソース非依存の契約。

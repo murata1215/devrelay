@@ -52,6 +52,14 @@ import { EnterLockToggle } from '../components/EnterLockToggle';
 import { decideProjectSwitchPlan, planAfterSwitchFailure, type ProjectSwitchPlan, type ProjectSwitchTrigger } from '../lib/project-connect-rules';
 import { decideSendTarget, sendBlockedMessageKey } from '../lib/send-target-rules';
 import { decideSessionInfoAction } from '../lib/session-info-rules';
+import {
+  isConnectAckMessage,
+  isProgressHealEnabled,
+  decideProgressClear,
+  decideTurnEndedClear,
+  isProgressStale,
+  DEFAULT_PROGRESS_STALE_AFTER_MS,
+} from '../lib/progress-lifecycle-rules';
 
 /** 1タブあたりの最大メッセージ保持数（超過分は古い方から除去） */
 const MAX_MESSAGES = 50;
@@ -78,6 +86,19 @@ function isThreadTargetFlagEnabled(): boolean {
 function isServerFilterKeepEnabled(): boolean {
   try {
     return localStorage.getItem('devrelay-server-filter-keep') !== '0';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * ゴースト進捗ボックス根治サイクル（2026-12-03）: WebUI 側キルスイッチ（localStorage）。
+ * `'0'` で OFF（本サイクル導入前と完全に同一の挙動に戻る）。上記 `isThreadTargetFlagEnabled` と
+ * 同じ流儀（再ビルド不要）。
+ */
+function isProgressHealFlagEnabled(): boolean {
+  try {
+    return isProgressHealEnabled(localStorage.getItem('devrelay-progress-heal'));
   } catch {
     return true;
   }
@@ -2749,7 +2770,7 @@ export function ChatPage() {
     // //connect 応答を抑制（タブ切り替え由来）— 再接続メッセージも含む
     if (suppressConnectRef.current) {
       suppressConnectRef.current = false;
-      if (msg.role === 'system' && (msg.content.includes('に接続') || msg.content.includes('に再接続'))) {
+      if (msg.role === 'system' && isConnectAckMessage(msg.content)) {
         return;
       }
     }
@@ -2809,32 +2830,41 @@ export function ChatPage() {
       if (decision.route === 'drop') return;
     }
 
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: 進捗自身に sessionId/受信時刻を埋め込む。
+    // `decideTurnEndedClear()`（`web:turn:ended` 照合）と `isProgressStale()`（自己修復ウォッチドッグ）
+    // がこれを使う。
     setTabs(prev => prev.map(t =>
-      t.projectId === targetId ? { ...t, progress: info } : t
+      t.projectId === targetId ? { ...t, progress: { ...info, sessionId: sessionId ?? null, receivedAt: Date.now() } } : t
     ));
   }, []);
 
   /**
    * 進捗をクリア（projectId で対象タブを特定、省略時はアクティブタブ）
    * //connect レスポンスは projectId 付きで新タブを対象にするため、旧タブの進捗に影響しない
+   *
+   * ゴースト進捗ボックス根治サイクル（2026-12-03）: `suppressConnectRef` が立っている間に
+   * 本物の回答（`//connect` 応答ではない `web:response`）が割り込むと、従来は無条件で
+   * クリアを抑止しており「回答は表示されたのに進捗ボックスだけ残る」事故の原因になっていた。
+   * `decideProgressClear()` で「本文が実際に接続応答のときだけ抑止する」よう修正する。
    */
-  const clearProgressOnTab = useCallback((projectId?: string, sessionId?: string) => {
+  const clearProgressOnTab = useCallback((projectId?: string, sessionId?: string, messageContent?: string) => {
     const targetId = projectId
       ? (tabsRef.current.some(t => t.projectId === projectId) ? projectId : null)
       : activeTabIdRef.current;
     if (!targetId) return;
 
-    // スレッド管理 サイクル3: fail-open ゲート（addMessageToTab と同じ判定基準）
-    {
-      const tab = tabsRef.current.find(t => t.projectId === targetId);
-      const decision = shouldRouteToTab({ payloadSessionId: sessionId, tabSessionId: tab?.sessionId });
-      if (decision.route === 'drop') return;
+    const tab = tabsRef.current.find(t => t.projectId === targetId);
+    const routeDecision = shouldRouteToTab({ payloadSessionId: sessionId, tabSessionId: tab?.sessionId });
+    const decision = decideProgressClear({
+      enabled: isProgressHealFlagEnabled(),
+      suppressConnect: suppressConnectRef.current,
+      messageContent,
+      routeDrop: routeDecision.route === 'drop',
+    });
+    if (!decision.clear) {
+      console.log(`[clearProgressOnTab] kept: reason=${decision.reason}, payloadSessionId=${sessionId?.substring(0, 8)}, tabSessionId=${tab?.sessionId?.substring(0, 8)}`);
+      return;
     }
-
-    // //connect 応答による clearProgress では progress/completed を変更しない
-    // （タブ切り替え時に処理中スピナーが一瞬 ✅ に変わるのを防止）
-    const isConnectResponse = suppressConnectRef.current;
-    if (isConnectResponse) return;
 
     setTabs(prev => prev.map(t => {
       if (t.projectId !== targetId) return t;
@@ -2844,6 +2874,24 @@ export function ChatPage() {
     }));
     // AI 応答完了 → セッション情報パネルを再取得
     setSessionRefreshCount(c => c + 1);
+  }, []);
+
+  /**
+   * ゴースト進捗ボックス根治サイクル（2026-12-03）: `web:turn:ended`（`sessionParticipants`
+   * 登録に依存しないターン終了シグナル）受信時のハンドラ。`shouldRouteToTab`/`suppressConnectRef`
+   * を一切通さず、進捗自身が持つ sessionId（`t.progress.sessionId`）とシグナルの sessionId が
+   * 一致するタブだけをクリアする。`payload.projectId` があればそのタブに絞るが、無くても
+   * （WS 接続時の復元等）全タブを sessionId 照合だけで走査できる。
+   */
+  const handleTurnEnded = useCallback((payload: { sessionId: string; projectId?: string }) => {
+    const enabled = isProgressHealFlagEnabled();
+    setTabs(prev => prev.map(t => {
+      if (payload.projectId && t.projectId !== payload.projectId) return t;
+      if (!decideTurnEndedClear({ enabled, progressSessionId: t.progress?.sessionId, payloadSessionId: payload.sessionId })) return t;
+      console.log(`[handleTurnEnded] cleared ghost progress: projectId=${t.projectId.substring(0, 8)}, sessionId=${payload.sessionId.substring(0, 8)}`);
+      playNotificationSound();
+      return { ...t, progress: null, completed: true, cancel: null };
+    }));
   }, []);
 
   /**
@@ -2874,9 +2922,26 @@ export function ChatPage() {
       pendingSwitchSessionId: pendingSwitchSessionIdRef.current,
     });
 
+    // ゴースト進捗ボックス根治サイクル（2026-12-03）: sessionId が別スレッドへ切り替わるとき、
+    // 今保持している進捗が「切替前の別スレッドのもの」なら一緒に捨てる。そのまま残すと、
+    // 以後そのスレッド宛の `web:response` は `shouldRouteToTab` の sessionId 不一致で永久に drop され、
+    // 回収する手段が無くなる（`web:turn:ended` は projectId 一致でも sessionId 不一致なら効かない）。
+    const tabBefore = tabsRef.current.find(t => t.projectId === projectId);
+    const progressFromOldSession = isProgressHealFlagEnabled()
+      && tabBefore?.sessionId !== sessionId
+      && !!tabBefore?.progress
+      && tabBefore.progress.sessionId !== sessionId;
+
     setTabs(prev => prev.map(t =>
       t.projectId === projectId
-        ? { ...t, sessionId, title: title ?? t.title, agentScopeId, draftSessionId: t.draftSessionId ?? sessionId }
+        ? {
+            ...t,
+            sessionId,
+            title: title ?? t.title,
+            agentScopeId,
+            draftSessionId: t.draftSessionId ?? sessionId,
+            ...(progressFromOldSession ? { progress: null, completed: false, cancel: null } : {}),
+          }
         : t
     ));
 
@@ -3127,6 +3192,7 @@ export function ChatPage() {
     onMessage: handleWsMessage,
     onProgress: updateProgressOnTab,
     onProgressClear: clearProgressOnTab,
+    onTurnEnded: handleTurnEnded,
     onSessionInfo: handleSessionInfo,
     onToolApproval: handleToolApproval,
     onToolApprovalResolved: handleToolApprovalResolved,
@@ -3177,6 +3243,39 @@ export function ChatPage() {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [loadHistory]);
+
+  /**
+   * ゴースト進捗ボックス根治サイクル（2026-12-03）自己修復ウォッチドッグ: `web:response` も
+   * `web:turn:ended` も届かないまま一定時間（既定90秒）経過した進捗表示を失効させる、最後の安全網。
+   * WS 切断中はカウントしない（`isProgressStale()` 参照。切断中もローカル経過タイマーで
+   * 見せ続ける既存の設計意図を壊さないため）。`connectedRef` を使うことで依存配列を `[]` に保つ
+   * （他の periodic effect と同じ流儀）。
+   */
+  useEffect(() => {
+    if (!isProgressHealFlagEnabled()) return;
+    const timer = setInterval(() => {
+      const nowMs = Date.now();
+      setTabs(prev => {
+        let changed = false;
+        const next = prev.map(t => {
+          if (!t.progress) return t;
+          const stale = isProgressStale({
+            enabled: true,
+            connected: connectedRef.current,
+            lastProgressAtMs: t.progress.receivedAt ?? nowMs,
+            nowMs,
+            staleAfterMs: DEFAULT_PROGRESS_STALE_AFTER_MS,
+          });
+          if (!stale) return t;
+          changed = true;
+          console.log(`[progress watchdog] cleared stale progress: projectId=${t.projectId.substring(0, 8)}`);
+          return { ...t, progress: null, completed: true, cancel: null };
+        });
+        return changed ? next : prev;
+      });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, []);
 
   /** ユーザーがツール承認ボタンをクリックした時のハンドラ */
   const handleToolApprovalRespond = useCallback((requestId: string, behavior: 'allow' | 'deny', approveAll?: boolean, alwaysAllow?: boolean, answers?: Record<string, string>) => {

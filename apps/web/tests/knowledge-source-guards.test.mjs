@@ -365,9 +365,15 @@ describe('ナレッジ画面の新規文字列はハードコード日本語ゼ�
 // LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き
 // （絞り込み自体は classic 専用の概念で Lite に無いため）。
 
+// ゴースト進捗ボックス根治サイクル（2026-12-03）: 「処理中...」が消えないバグの根治で
+// `updateProgressOnTab`/`clearProgressOnTab` の書き換え・`handleTurnEnded`/自己修復ウォッチドッグの
+// 新設・`handleSessionInfo` への古い進捗リセット追加・`isProgressHealFlagEnabled` 等を
+// ChatPage.tsx に追加したため、行数ピンを実測値（4999 → 5098）に更新した。
+// LitePage.tsx・renderMarkdown 出現数・components/lite/* は本サイクルでも無変更のため据え置き。
+
 describe('ChatPage.tsx / LitePage.tsx の構造ガード', () => {
   test('ChatPage.tsx の行数が変わっていない', () => {
-    assert.equal(countLines('src/pages/ChatPage.tsx'), 4999, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
+    assert.equal(countLines('src/pages/ChatPage.tsx'), 5098, 'ChatPage.tsx の行数が変わっている。構造ガードを更新してください');
   });
 
   test('LitePage.tsx の行数が変わっていない', () => {
