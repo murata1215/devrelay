@@ -6,6 +6,48 @@
 
 ## 実装済み機能
 
+### 利用料集計から Claude のサブスク分を除外 (2026-11-26)
+
+- ユーザー依頼「CLAUDEで会話した内容って金額に加算しないってできる？基本サブスクで別請求だからこの中にいれたくない。いれるのはdevinだけ、もしくはCLAUDEの従量課金部」を受けて対応
+- 背景: Claude Code は基本サブスク（Teams/Max 等）の定額契約で、`modelUsage[model].costUSD`（SDK が「もし従量課金だったら」で計算する参考値）は実際には追加請求されない。Devin はオンデマンド従量課金（または Teams プランの枠超過分）が実際に請求される。両者を単純合算すると実請求と大きく乖離する（実測: 10月の利用料 $4,472.62 のうち Devin 以外が $142.86、11月は $647.28）
+- 対応: shared に `isBillableUsage(usageData)` を追加（Devin のターンは常に含む。Claude は従量課金の印があるターンだけ含むが、Agent 側がまだその印を記録していないため現時点では常にサブスク扱いで除外される）。利用料集計（`usage-service.ts` の `buildUsageRows()`）だけがこの判定を使う。会話履歴のコスト列（`GET /api/conversations`）は参考値のまま変更なし
+- キルスイッチ `DEVRELAY_USAGE_EXCLUDE_SUBSCRIPTION`（既定 `1`。`0` で従来どおり全ターン合算に戻る）
+- UsagePage の見出し下に「Claude Code はサブスク契約のため、ここには含みません」を追記
+- Claude を API キー（従量課金）で使っている人がいないことを前提に、Agent 側で実行方式（`apiKeySource`）を記録する対応は見送った（該当者がいれば別途対応）
+- DB 変更なし。テスト: `packages/shared/tests/model-pricing.test.mjs`・`apps/server/tests/usage-rules.test.mjs` に追加
+
+### Claude モデル名洗い替え — Sonnet 5.5 / Haiku 5.5 / Fable 5.2 追加 (2026-11-26)
+
+- ユーザー依頼「Sonnet5.5とか出たと思う、モデル名の洗い替えできますか？」を受け、公式ドキュメント実測（platform.claude.com）で `claude-sonnet-5-5`（$2/$10 per MTok、2026-09-28 リリース）に加え `claude-haiku-5-5`（$0.10/$0.50、2026-10-07）・`claude-fable-5-2`（$8/$40、2026-11-09）も Active と判明し3件とも `AI_MODEL_CATALOG.claude` に追加（旧モデルは全て Active のため削除0件）
+- 実機検証: 同梱 Claude Code 2.1.282（SDK 0.3.282）は新モデル指定で hard 400 にはならないが `[claude-code:unrecognized_model]` soft warning（コンテキスト窓 200k 前提で auto-compact）が出ることを確認。standalone Claude Code 2.1.330 で警告が出ないことも実機確認し、`@anthropic-ai/claude-agent-sdk` を `0.3.282`→`0.3.332`（同梱 CC 2.1.332）へバンプ（`package.json`/`agents/linux`/`agents/macos`）。`sdk-version.test.mjs` の `MIN_CLAUDE_CODE_VERSION` を `2.1.280`→`2.1.330` に更新
+- Devin: `devin models list --format json` を再実測し `AI_MODEL_CATALOG.devin`/`DEVIN_MODEL_PRICING` に3ファミリー追加（24件→27件、削除0件）。`sonnet`/`haiku` エイリアスの解決先が無警告で Sonnet 5.5/Haiku 5.5 へ移動していたことも判明し description を更新
+- 今回は手を付けていない発見: devin の `gpt`/`gemini`/`swe` エイリアスも無警告で移動済み、`codex` エイリアス・`gpt-5.3-codex` ファミリーは devin のカタログから消滅済み（別サイクルで対応）
+- DB 変更なし。テスト: `packages/shared/tests/model-catalog.test.mjs`/`model-pricing.test.mjs` に追加。詳細 `doc/devlog/2026-11-26_sonnet_5_5_model_refresh.md`
+
+### 修正: 2026-11-25 の Model/コスト修正が不十分だった件（モデル名は補正されず・コストは逆に過大計上） (2026-11-26)
+
+- 症状: 前日の修正をビルドしただけ（再起動のみ・`u` 未実施）の時点で、会話履歴の Model 列は依然 `haiku-4-5-20251001` のまま変化せず、コストは `<$0.01` から一転して同一スレッド内で単調増加する異常な高額（$7→$34 等）になった
+- 原因1（モデル名が直らなかった理由）: 前日実装した `resolveUsageModel()` の補正条件が「`usageData.model` が `modelUsage` の**先頭キー**と一致するときだけ」だったが、PostgreSQL jsonb は保存時にオブジェクトキーを「長さ→辞書順」で並べ替えるため、DB から読み戻した JSON の先頭キーは実際の記録順と無関係（実 DB 確認: 15 文字の `claude-opus-5-5` が 25 文字の `claude-haiku-4-5-20251001` より必ず先頭に来る）。旧 Agent が記録した `model:'claude-haiku-...'` は先頭キー（opus）と一致せず、補正条件が一度も成立していなかった
+- 原因2（コストが過大計上に転じた理由）: `modelUsage[model].costUSD` は **1 ターン分ではなくセッション（Claude Code のレジューム単位の会話トランスクリプト）累計**だった（`packages/shared/src/types.ts` の既存コメントは「ターン単位・単純合算してよい」としていたが、これ自体が誤りだったと実 DB 追跡で判明）。前日の修正は全エントリの costUSD を**単純合算**するよう変えたため、スレッドが長引くほど表示コストが増え続ける表示になっていた
+- 修正:
+  - `resolveUsageModel()`: 先頭キーとの比較をやめ、「記録済みモデルが `modelUsage` に無い、または outputTokens が最大のモデルより明らかに少ない」場合にのみ補正するよう変更（キーの並び順に依存しない）
+  - `resolveMessageCost(usageData, previousUsageData?)`: 第2引数（同一セッション内で直前の AI ターンの usageData）を追加。モデルキーごとに「今回の累計 − 前回の累計」の差分を合算して返す（累計が減っている＝トランスクリプトのリセット等のときは今回の値をそのまま使うフォールバック付き）。省略時はセッション最初のターンとして累計値をそのまま返す（後方互換）
+  - `GET /api/conversations`（api.ts）・利用料集計（usage-service.ts）の両方で、対象セッションの直前ターンの usageData を引いて渡すよう変更。利用料集計は月またぎスレッドの先頭ターンのために前月末時点の累計を `DISTINCT ON` の生 SQL で 1 件だけ取得して種にする
+  - `types.ts` の `modelUsage` フィールドの誤ったコメント（「ターン単位」）を実 DB 追跡結果に基づき訂正
+- DB 変更なし・Agent 側の変更も無し（純粋にサーバーの解釈ロジックの修正。前日分で案内した「要 `u`」は今回分とは無関係で変更なし）
+- テスト: `packages/shared/tests/model-pricing.test.mjs` に 6 件追加（jsonb キー並び替え対策の回帰・累計差分・セッションリセット時のフォールバック・複数モデルキー合算）。実 DB の実セッション（長時間 exec ターンを含む）で新ロジックの出力を確認済み
+
+### 修正: 会話履歴の Model 列が全件 haiku・コストが <$0.01 になる (2026-11-25)
+
+- 症状: Opus で会話しているのに会話履歴の Model 列が `claude-haiku-4-5-20251001`、コストが `<$0.01`。利用料（Usage）画面・サイネージの Claude 分も同じく過小
+- 原因: SDK は毎ターン内部でタイトル生成等を Haiku で行い、`modelUsage` の先頭に Haiku が入る。Agent の通常経路（plan/exec）が先頭キーを `usageData.model` に記録し、`resolveMessageCost()` は `modelUsage[model].costUSD` の 1 件（Haiku 分）しか数えていなかった（raw 経路は Phase 1.4 で修正済みだった）
+- 修正:
+  - Agent: 通常経路も `resolveRawUsedModel()`（応答文を書いたモデル優先）で判定（linux/macos の ai-runner）。CLI 出力経路の `output-parser.ts`（linux/windows/macos）は shared の `resolveUsageModel()` で outputTokens 最大のモデル
+  - shared: `resolveMessageCost()` は `modelUsage` 全エントリの `costUSD` 合計に。新設 `resolveUsageModel()` が旧 Agent の誤記録（先頭キー かつ outputTokens が最大でない）を補正
+  - server: `GET /api/conversations` 等の model 表示を `resolveUsageModel()` 経由に
+- DB 変更なし。過去の記録も表示・金額ともにさかのぼって正しくなる（利用料の Claude 分は増える）
+- テスト: `packages/shared/tests/model-pricing.test.mjs` に 4 件追加
+
 ### 修正: ユーザー名が日本語の Windows で Agent が起動しない (2026-11-25)
 
 - 症状: `C:\Users\神野嘉高` の PC でインストールは「完了」と出るが Agent が起動せず `agent.log` も作られない。手動起動で wscript が「指定されたファイルが見つかりません (80070002)」
