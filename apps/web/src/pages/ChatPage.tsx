@@ -41,6 +41,8 @@ import { reorderTabsById, resolveDropSide, type DropSide } from '../lib/tab-orde
 import { decideEnterAction } from '../lib/enter-send-rules';
 import { useEnterSendLock } from '../lib/useEnterSendLock';
 import { EnterLockToggle } from '../components/EnterLockToggle';
+import { useIsMobile } from '../hooks/useIsMobile';
+import { isMobileWidth, resolveChatShellHeightClass, pickComposerPlaceholder } from '../lib/mobile-layout-rules';
 
 /** 1タブあたりの最大メッセージ保持数（超過分は古い方から除去） */
 const MAX_MESSAGES = 50;
@@ -401,7 +403,7 @@ function FilePreviewCard({ file, onImageClick }: {
         <img
           src={fileUrl}
           alt={file.filename}
-          className="max-w-xs max-h-60 rounded-lg border border-[var(--border-color)] cursor-pointer hover:opacity-90 transition-opacity"
+          className="max-w-[min(20rem,100%)] max-h-60 rounded-lg border border-[var(--border-color)] cursor-pointer hover:opacity-90 transition-opacity"
           onClick={() => onImageClick?.(fileUrl)}
         />
         <span className="block text-xs text-[var(--text-faint)] mt-0.5">{file.filename}</span>
@@ -707,8 +709,11 @@ const MessageRow = memo(function MessageRow({
   const displayAvatar = isUser ? userAvatar : aiAvatar;
 
   return (
-    <div className="flex gap-3 px-2 py-1 hover:bg-[var(--bg-hover)] rounded group">
-      <Avatar name={displayName} color={displayColor} image={displayAvatar} />
+    <div className="flex gap-3 px-1 md:px-2 py-1 hover:bg-[var(--bg-hover)] rounded group">
+      {/* スマホでは本文の幅を優先してアイコンを出さない（名前の行は残る） */}
+      <div className="hidden md:block shrink-0">
+        <Avatar name={displayName} color={displayColor} image={displayAvatar} />
+      </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline gap-2">
           <span className="font-semibold text-sm" style={{ color: displayColor }}>
@@ -940,6 +945,14 @@ function TabBar({
   /** 編集中のタブ projectId */
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
+  const tabBarRef = useRef<HTMLDivElement | null>(null);
+
+  // スマホ対応: タブが画面幅に収まらず横スクロールになるため、選択中のタブを常に見える位置へ寄せる
+  useEffect(() => {
+    if (!activeTabId || !tabBarRef.current) return;
+    const el = tabBarRef.current.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeTabId)}"]`);
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId]);
 
   /** 編集確定 */
   const commitEdit = useCallback((projectId: string) => {
@@ -955,7 +968,7 @@ function TabBar({
   // 旧実装はここでピン優先に再ソートしており、D&D の結果が毎描画で巻き戻る既存バグの真因だった）。
 
   return (
-    <div className="flex items-center bg-[var(--bg-secondary)] border-b border-[var(--border-color)] overflow-x-auto scrollbar-thin">
+    <div ref={tabBarRef} className="flex items-center bg-[var(--bg-secondary)] border-b border-[var(--border-color)] overflow-x-auto scrollbar-thin">
       {tabs.map((tab) => {
         const isActive = tab.projectId === activeTabId;
         const isEditing = editingTabId === tab.projectId;
@@ -963,6 +976,7 @@ function TabBar({
         return (
           <div
             key={tab.projectId}
+            data-tab-id={tab.projectId}
             draggable={!isEditing}
             onDragStart={(e) => {
               dragIdRef.current = tab.projectId;
@@ -984,7 +998,7 @@ function TabBar({
             }}
             onDragEnd={() => { dragIdRef.current = null; setDragOver(null); }}
             className={`
-              group flex items-center gap-1.5 px-3 py-1.5 text-sm cursor-pointer border-b-2 shrink-0 select-none
+              group flex items-center gap-1 md:gap-1.5 px-2 md:px-3 py-1.5 text-xs md:text-sm cursor-pointer border-b-2 shrink-0 select-none
               border-l-2 border-r-2
               ${isActive
                 ? 'border-b-blue-500 text-[var(--text-primary)] bg-[var(--bg-hover)]'
@@ -1052,7 +1066,7 @@ function TabBar({
             {!tab.pinned && (
               <button
                 onClick={(e) => { e.stopPropagation(); onCloseTab(tab.projectId); }}
-                className="ml-1 text-[var(--text-faint)] hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity"
+                className={`ml-1 text-[var(--text-faint)] hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity ${isActive ? 'max-md:opacity-100' : ''}`}
                 title="タブを閉じる"
               >
                 <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" strokeWidth="2" stroke="currentColor">
@@ -1292,7 +1306,7 @@ function Sidebar({
                                 key={project.id}
                                 onClick={() => {
                                   onSelectProject(project.id, true);
-                                  if (variant === 'drawer' && window.innerWidth < 768) onToggle();
+                                  if (variant === 'drawer' && isMobileWidth(window.innerWidth)) onToggle();
                                 }}
                                 disabled={!isOnline}
                                 className={`
@@ -1352,7 +1366,7 @@ function Sidebar({
                                     teamName: project.teamName,
                                     origin: project.origin,
                                   });
-                                  if (variant === 'drawer' && window.innerWidth < 768) onToggle();
+                                  if (variant === 'drawer' && isMobileWidth(window.innerWidth)) onToggle();
                                 }}
                                 disabled={machine.status !== 'online'}
                                 className={`
@@ -1526,7 +1540,7 @@ function Sidebar({
                                 <button
                                   onClick={() => {
                                     onSelectProject(pid);
-                                    if (variant === 'drawer' && window.innerWidth < 768) onToggle();
+                                    if (variant === 'drawer' && isMobileWidth(window.innerWidth)) onToggle();
                                   }}
                                   className={`
                                     flex-1 text-left flex items-center gap-1.5 px-3 py-1 rounded-md mx-1 text-sm
@@ -2192,6 +2206,22 @@ export function ChatPage() {
       return next;
     });
   }, []);
+  /** スマホ対応（2026-11-22）: 768px 未満か。スレッド一覧をドロワーにする・メニューを出す等の分岐に使う */
+  const isMobile = useIsMobile();
+  /** スマホ: スレッド一覧ドロワーの開閉（PC の折りたたみ状態 threadPanelCollapsed とは別。保存しない） */
+  const [mobileThreadOpen, setMobileThreadOpen] = useState(false);
+  /** スマホ: ヘッダー「⋯」メニュー（自動承認等のトグル・承認/Docs 表示）の開閉 */
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  /** スマホ: 承認・Docs・Plan（DocPanel）を全画面シートで表示中か */
+  const [mobileDocOpen, setMobileDocOpen] = useState(false);
+  useEffect(() => {
+    // PC 幅に戻ったらスマホ専用の開閉状態は畳む（回転・ウィンドウ幅変更時に残らないように）
+    if (!isMobile) {
+      setMobileThreadOpen(false);
+      setMobileMenuOpen(false);
+      setMobileDocOpen(false);
+    }
+  }, [isMobile]);
   /** 右レール（Servers/Agents + DocPanel）の折りたたみ状態。既定は展開（false） */
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try {
@@ -3202,6 +3232,11 @@ export function ChatPage() {
       t.projectId === activeTabId ? { ...t, inputText: text } : t
     ));
   }, [activeTabId]);
+  // 入力欄の自動伸長（onInput）は入力時にしか縮まないため、送信等で空になったら 1 行の高さへ戻す
+  // （複数行を送った後に入力欄が大きいまま残り、スマホでは会話の表示領域を圧迫していた）
+  useEffect(() => {
+    if (input === '' && inputRef.current) inputRef.current.style.height = '40px';
+  }, [input]);
 
   // アクティブタブの machineId を machineList から導出（DocPanel 用）
   const activeMachineId = (() => {
@@ -3301,7 +3336,7 @@ export function ChatPage() {
   const sendingRef = useRef(false);
   // Usage 案件必須サイクル: アクティブなスレッドの案件（sessionId が変わるたびに取り直す）
   const { state: caseState, save: saveCase } = useThreadCase(activeTab && !isCrossTab(activeTab) ? (activeTab.sessionId ?? null) : null);
-  const caseInputRef = useRef<HTMLInputElement>(null);
+  const caseInputRef = useRef<HTMLTextAreaElement>(null);
   const [caseHighlight, setCaseHighlight] = useState(false);
   useEffect(() => { setCaseHighlight(false); }, [activeTab?.sessionId, caseState.caseName]);
   /** プログラムによるスムーズスクロール中のガードタイムスタンプ */
@@ -4072,8 +4107,62 @@ export function ChatPage() {
     />
   );
 
+  /** 承認待ちの件数（右レールの折りたたみバッジ・スマホの「⋯」メニューのバッジで共用） */
+  const pendingApprovalCount = countPendingApprovals(Array.from(toolApprovals.values()));
+
+  /**
+   * ヘッダーのトグル（自動承認・Ask無効・端末）。
+   * 'inline' = PC のヘッダー横並び（従来と同じ DOM）、'menu' = スマホの「⋯」メニュー内の縦並び（行全体がタップ範囲）。
+   */
+  const renderHeaderToggles = (layout: 'inline' | 'menu') => {
+    const items: Array<{ key: string; text: string; title: string; on: boolean; onToggle: () => void }> = [];
+    if (activeMachineId && skipPermissionsMap[activeMachineId] !== undefined) {
+      // Skip Permissions トグルスイッチ（Agent 単位）
+      const on = skipPermissionsMap[activeMachineId];
+      items.push({ key: 'skip', text: t('chat.autoApprove'), title: `Skip Permissions: ${on ? 'ON' : 'OFF'}`, on, onToggle: handleToggleSkipPermissions });
+    }
+    if (activeMachineId && disableAskMap[activeMachineId] !== undefined) {
+      // Disable AskUserQuestion トグルスイッチ（Agent 単位）
+      const on = disableAskMap[activeMachineId];
+      items.push({ key: 'ask', text: t('chat.disableAsk'), title: `Disable Ask: ${on ? 'ON' : 'OFF'}`, on, onToggle: handleToggleDisableAsk });
+    }
+    if (activeTabId && terminalModeMap[activeTabId] !== undefined) {
+      // 端末インタフェースモードトグルスイッチ（Project 単位）
+      const on = terminalModeMap[activeTabId];
+      items.push({ key: 'terminal', text: t('chat.terminal'), title: `Terminal Mode: ${on ? 'ON' : 'OFF'} (PTY経由で claude --continue を起動)`, on, onToggle: handleToggleTerminalMode });
+    }
+    return items.map(({ key, text, title, on, onToggle }) => {
+      const knob = (
+        <div className="relative" onClick={layout === 'inline' ? onToggle : undefined}>
+          <div className={`w-8 h-4 rounded-full transition-colors ${on ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
+          <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${on ? 'translate-x-4' : ''}`}></div>
+        </div>
+      );
+      if (layout === 'inline') {
+        return (
+          <label key={key} className="flex items-center gap-1 cursor-pointer ml-1" title={title}>
+            <span className={`text-xs ${on ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{text}</span>
+            {knob}
+          </label>
+        );
+      }
+      return (
+        <button
+          key={key}
+          type="button"
+          onClick={onToggle}
+          title={title}
+          className="flex items-center justify-between w-full px-3 py-2.5 rounded text-sm text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+        >
+          <span>{text}</span>
+          {knob}
+        </button>
+      );
+    });
+  };
+
   return (
-    <div className={`flex ${maximized ? 'h-screen' : 'h-[calc(100vh-4rem)]'}`}>
+    <div className={`flex ${resolveChatShellHeightClass(maximized)}`}>
       {/* サイドバー（最大化時は非表示） */}
       {!maximized && (
         <Sidebar
@@ -4111,17 +4200,30 @@ export function ChatPage() {
         onDrop={handleDragDrop}
       >
         {/* ヘッダー */}
-        <div className="flex items-center justify-between px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-color)]">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2 px-2 md:px-4 py-2 bg-[var(--bg-secondary)] border-b border-[var(--border-color)]">
+          <div className="flex items-center gap-2 min-w-0 flex-1 md:flex-none">
             <button
               onClick={() => setSidebarCollapsed(prev => !prev)}
-              className="md:hidden text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1"
+              className="md:hidden text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1 shrink-0"
             >
               <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" />
               </svg>
             </button>
-            <span className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`} />
+            {/* スマホ: スレッド一覧ドロワーを開くボタン（PC は一覧の折りたたみストリップから開く） */}
+            {activeTab && !isCrossTab(activeTab) && (
+              <button
+                onClick={() => setMobileThreadOpen(true)}
+                className="md:hidden text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1 shrink-0"
+                title={t('chat.mobileThreads')}
+                aria-label={t('chat.mobileThreads')}
+              >
+                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z" />
+                </svg>
+              </button>
+            )}
+            <span className={`w-2 h-2 rounded-full shrink-0 ${connected ? 'bg-green-500' : 'bg-red-500'}`} />
             {(() => {
               // 「マシン名/プロジェクト名」を表示（同名プロジェクトが別マシンにあっても区別できるように）。
               // マシン名が無いタブ（古い保存データ等）は従来どおりプロジェクト名のみ。
@@ -4131,43 +4233,61 @@ export function ChatPage() {
                 ? `# ${machineHost ? `${machineHost}/` : ''}${activeTab.customName || activeTab.projectName}`
                 : connected ? t('chat.connected') : t('chat.disconnected');
               return (
-                <span className="text-sm text-[var(--text-muted)] truncate max-w-[40vw]" title={headerLabel}>
+                <span className="text-sm text-[var(--text-muted)] truncate min-w-0 md:max-w-[40vw]" title={headerLabel}>
                   {headerLabel}
                 </span>
               );
             })()}
-            {/* Skip Permissions トグルスイッチ（Agent 単位） */}
-            {activeMachineId && skipPermissionsMap[activeMachineId] !== undefined && (
-              <label className="flex items-center gap-1 cursor-pointer ml-1" title={`Skip Permissions: ${skipPermissionsMap[activeMachineId] ? 'ON' : 'OFF'}`}>
-                <span className={`text-xs ${skipPermissionsMap[activeMachineId] ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.autoApprove')}</span>
-                <div className="relative" onClick={handleToggleSkipPermissions}>
-                  <div className={`w-8 h-4 rounded-full transition-colors ${skipPermissionsMap[activeMachineId] ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
-                  <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${skipPermissionsMap[activeMachineId] ? 'translate-x-4' : ''}`}></div>
-                </div>
-              </label>
-            )}
-            {/* Disable AskUserQuestion トグルスイッチ（Agent 単位） */}
-            {activeMachineId && disableAskMap[activeMachineId] !== undefined && (
-              <label className="flex items-center gap-1 cursor-pointer ml-1" title={`Disable Ask: ${disableAskMap[activeMachineId] ? 'ON' : 'OFF'}`}>
-                <span className={`text-xs ${disableAskMap[activeMachineId] ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.disableAsk')}</span>
-                <div className="relative" onClick={handleToggleDisableAsk}>
-                  <div className={`w-8 h-4 rounded-full transition-colors ${disableAskMap[activeMachineId] ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
-                  <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${disableAskMap[activeMachineId] ? 'translate-x-4' : ''}`}></div>
-                </div>
-              </label>
-            )}
-            {/* 端末インタフェースモードトグルスイッチ（Project 単位） */}
-            {activeTabId && terminalModeMap[activeTabId] !== undefined && (
-              <label className="flex items-center gap-1 cursor-pointer ml-1" title={`Terminal Mode: ${terminalModeMap[activeTabId] ? 'ON' : 'OFF'} (PTY経由で claude --continue を起動)`}>
-                <span className={`text-xs ${terminalModeMap[activeTabId] ? 'text-[var(--text-secondary)]' : 'text-[var(--text-faint)]'}`}>{t('chat.terminal')}</span>
-                <div className="relative" onClick={handleToggleTerminalMode}>
-                  <div className={`w-8 h-4 rounded-full transition-colors ${terminalModeMap[activeTabId] ? 'bg-slate-500' : 'bg-slate-300 dark:bg-slate-600'}`}></div>
-                  <div className={`absolute left-[2px] top-[2px] bg-white w-3 h-3 rounded-full transition-transform ${terminalModeMap[activeTabId] ? 'translate-x-4' : ''}`}></div>
-                </div>
-              </label>
-            )}
+            {/* PC: トグルを横並びで表示（従来どおり）。スマホは右端の「⋯」メニューに入れる */}
+            <div className="hidden md:flex items-center gap-2">
+              {renderHeaderToggles('inline')}
+            </div>
           </div>
           <div className="flex items-center gap-2">
+            {/* スマホ: 自動承認・Ask無効・端末のトグルと、承認・Docs・Plan を開く項目をまとめたメニュー */}
+            {activeTab && (
+              <div className="relative md:hidden">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(prev => !prev)}
+                  className="relative text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1"
+                  title={t('chat.mobileMenu')}
+                  aria-label={t('chat.mobileMenu')}
+                  aria-expanded={mobileMenuOpen}
+                >
+                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M6.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM12.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0ZM18.75 12a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Z" />
+                  </svg>
+                  {pendingApprovalCount > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[1rem] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] leading-4 text-center">
+                      {pendingApprovalCount}
+                    </span>
+                  )}
+                </button>
+                {mobileMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-30" onClick={() => setMobileMenuOpen(false)} />
+                    <div className="absolute right-0 top-full mt-1 z-40 w-60 max-w-[calc(100vw-1rem)] rounded-lg border border-[var(--border-color)] bg-[var(--bg-secondary)] shadow-lg p-1 flex flex-col">
+                      {renderHeaderToggles('menu')}
+                      {isAnyDocPanelTabEnabled(docPanelSettings) && (
+                        <button
+                          type="button"
+                          onClick={() => { setMobileMenuOpen(false); setMobileDocOpen(true); }}
+                          className="flex items-center justify-between w-full px-3 py-2.5 rounded text-sm text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <span>{t('chat.mobileDocPanel')}</span>
+                          {pendingApprovalCount > 0 && (
+                            <span className="min-w-[1.25rem] h-5 px-1.5 rounded-full bg-red-500 text-white text-xs leading-5 text-center">
+                              {pendingApprovalCount}
+                            </span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -4188,7 +4308,7 @@ export function ChatPage() {
             概念が無いため ThreadPane/ThreadList ごと非表示にする（`/api/threads?projectId=` は
             他人のプロジェクトに対して所有者チェックで 404 になるため、呼んでも無意味）。 */}
         <div className="flex-1 flex min-h-0">
-          {!isCrossTab(activeTab) && (
+          {!isCrossTab(activeTab) && !isMobile && (
             <ThreadPane collapsed={threadPanelCollapsed}>
               <ThreadList
                 projectId={activeTab?.projectId}
@@ -4200,6 +4320,24 @@ export function ChatPage() {
                 onToggleCollapse={toggleThreadPanelCollapsed}
               />
             </ThreadPane>
+          )}
+          {/* スマホ: スレッド一覧は本文の横に並べず、左から出るドロワーにする（ヘッダーの吹き出しアイコンで開く）。
+              PC の折りたたみ状態（threadPanelCollapsed・localStorage）は触らない。選択・新規作成で自動的に閉じる */}
+          {!isCrossTab(activeTab) && isMobile && mobileThreadOpen && (
+            <>
+              <div className="fixed inset-0 bg-black/50 z-40" onClick={() => setMobileThreadOpen(false)} />
+              <div className="fixed left-0 top-0 bottom-0 z-50 flex shadow-xl">
+                <ThreadList
+                  projectId={activeTab?.projectId}
+                  currentSessionId={activeTab?.sessionId ?? null}
+                  onSelect={(r) => { setMobileThreadOpen(false); handleThreadSelect(r); }}
+                  onCreate={(r) => { setMobileThreadOpen(false); handleThreadCreate(r); }}
+                  refreshToken={threadRefreshToken}
+                  collapsed={false}
+                  onToggleCollapse={() => setMobileThreadOpen(false)}
+                />
+              </div>
+            </>
           )}
           <div className="flex-1 flex flex-col min-w-0">
             {/* クロスタブの常時バナー */}
@@ -4223,7 +4361,7 @@ export function ChatPage() {
             {/* メッセージエリア */}
             <div
               ref={messagesContainerRef}
-              className="flex-1 overflow-y-auto px-4 py-4"
+              className="flex-1 overflow-y-auto px-2 py-3 md:px-4 md:py-4"
               onScroll={handleScroll}
             >
               {/* 履歴読み込み中インジケーター */}
@@ -4329,16 +4467,16 @@ export function ChatPage() {
             />
 
             {/* 入力エリア */}
-            <div className="px-4 py-3 bg-[var(--bg-secondary)] border-t border-[var(--border-color)]">
+            <div className="px-2 pt-2 md:px-4 md:pt-3 safe-bottom bg-[var(--bg-secondary)] border-t border-[var(--border-color)]">
               <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />
               {activeTab && !isCrossTab(activeTab) && (
                 <CaseTagBar state={caseState} onSave={saveCase} highlight={caseHighlight} inputRef={caseInputRef} disabled={!connected} />
               )}
-              <div className="flex gap-2 items-end">
+              <div className="flex gap-1.5 md:gap-2 items-end">
                 <button
                   onClick={() => fileInputRef.current?.click()}
                   disabled={!connected || !activeTab || !decideComposerCapabilities(activeTab).allowFiles}
-                  className="p-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors"
+                  className="p-1.5 md:p-2 shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors"
                   title={t('chat.attachFile')}
                 >
                   <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor">
@@ -4351,10 +4489,22 @@ export function ChatPage() {
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
-                  placeholder={!activeTab ? t('chat.selectProject') : connected ? (enterLocked ? t('chat.enterLockPlaceholder') : t('chat.enterMessage')) : t('chat.connecting')}
+                  placeholder={pickComposerPlaceholder({
+                    hasActiveTab: !!activeTab,
+                    connected,
+                    enterLocked,
+                    mobile: isMobile,
+                    labels: {
+                      selectProject: t('chat.selectProject'),
+                      connecting: t('chat.connecting'),
+                      enterMessage: t('chat.enterMessage'),
+                      enterLock: t('chat.enterLockPlaceholder'),
+                      mobileShort: t('chat.mobilePlaceholder'),
+                    },
+                  })}
                   disabled={!connected || !activeTab}
                   rows={1}
-                  className="flex-1 bg-[var(--input-bg)] text-[var(--text-primary)] rounded-lg px-4 py-2 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 placeholder-[var(--text-faint)]"
+                  className="flex-1 min-w-0 bg-[var(--input-bg)] text-[var(--text-primary)] rounded-lg px-3 md:px-4 py-2 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 placeholder-[var(--text-faint)]"
                   style={{ minHeight: '40px', maxHeight: '120px' }}
                   onInput={(e) => {
                     const target = e.target as HTMLTextAreaElement;
@@ -4362,13 +4512,19 @@ export function ChatPage() {
                     target.style.height = `${Math.min(target.scrollHeight, 120)}px`;
                   }}
                 />
-                <EnterLockToggle locked={enterLocked} onToggle={toggleEnterLock} />
+                <EnterLockToggle locked={enterLocked} onToggle={toggleEnterLock} compact={isMobile} />
                 <button
                   onClick={handleSend}
                   disabled={!connected || !activeTab || (!input.trim() && pendingFiles.length === 0)}
-                  className="px-4 py-2 bg-[var(--accent-blue)] text-white rounded-lg hover:bg-[var(--accent-blue-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  title={t('chat.send')}
+                  aria-label={t('chat.send')}
+                  className="shrink-0 px-3 md:px-4 py-2 max-md:h-10 bg-[var(--accent-blue)] text-white rounded-lg hover:bg-[var(--accent-blue-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
-                  {t('chat.send')}
+                  {/* スマホは幅を取らない紙飛行機アイコン、PC は従来どおり文字 */}
+                  <svg className="w-5 h-5 md:hidden" fill="none" viewBox="0 0 24 24" strokeWidth="1.8" stroke="currentColor" aria-hidden="true">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5" />
+                  </svg>
+                  <span className="hidden md:inline">{t('chat.send')}</span>
                 </button>
               </div>
             </div>
@@ -4392,7 +4548,7 @@ export function ChatPage() {
         <RightRail
           collapsed={railCollapsed}
           onToggle={toggleRailCollapsed}
-          pendingApprovalCount={countPendingApprovals(Array.from(toolApprovals.values()))}
+          pendingApprovalCount={pendingApprovalCount}
           serversSlot={
             <Sidebar
               machineList={machineList}
@@ -4442,6 +4598,36 @@ export function ChatPage() {
             ) : null
           }
         />
+      )}
+
+      {/* スマホ: 承認・Docs・Plan（右レール下段の DocPanel）を全画面シートで表示。
+          右レールは 768px 未満で出ず、DocPanel は 1024px 未満で出ないため、スマホからはここでしか見られない */}
+      {isMobile && mobileDocOpen && isAnyDocPanelTabEnabled(docPanelSettings) && (
+        <div className="fixed inset-0 z-50 flex flex-col bg-[var(--bg-base)]">
+          <div className="flex items-center justify-between px-3 py-2 border-b border-[var(--border-color)] bg-[var(--bg-secondary)]">
+            <span className="text-sm font-semibold text-[var(--text-primary)]">{t('chat.mobileDocPanel')}</span>
+            <button
+              type="button"
+              onClick={() => setMobileDocOpen(false)}
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1"
+              title={t('chat.mobileClose')}
+              aria-label={t('chat.mobileClose')}
+            >
+              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth="2" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 flex flex-col safe-bottom">
+            <DocPanel
+              machineId={activeMachineId}
+              machineDisplayName={activeTab?.machineDisplayName ?? ''}
+              projectId={activeTab?.projectId ?? null}
+              approvalHistory={approvalHistory}
+              tabSettings={docPanelSettings}
+            />
+          </div>
+        </div>
       )}
 
       {/* 画像ライトボックス */}

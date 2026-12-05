@@ -68,6 +68,28 @@ body.chat-maximized nav {
   display: none !important;
 }
 
+/* スマホ対応（2026-11-22）: チャット画面の高さ。
+   100vh はスマホのアドレスバー分だけ表示領域より高く、入力欄が画面外へ押し出される（ページがスクロールしてしまう）。
+   表示領域に追従する 100dvh を使い、非対応ブラウザでは前の行の 100vh が残る（PC は vh = dvh なので見た目は同じ）。
+   4rem はグローバルナビ（Layout の h-16）の高さ。 */
+.chat-shell-below-nav {
+  height: calc(100vh - 4rem);
+  height: calc(100dvh - 4rem);
+}
+.chat-shell-full {
+  height: 100vh;
+  height: 100dvh;
+}
+/* iPhone のホームバー等の下端の余白（viewport-fit=cover と対で効く。対応端末以外は 0） */
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+@media (min-width: 48rem) {
+  .safe-bottom {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+}
+
 /* Lite シェル L3 A1: ダークテーマで <select> がネイティブ描画のまま白地に白文字になる問題の修正。
    classic のネイティブ UI 描画を変えないため :root 直下には書かず、Lite ルートにのみスコープする。 */
 .lite-root {

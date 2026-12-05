@@ -169,7 +169,7 @@ export function LitePage() {
   const sendingRef = useRef(false);
   // Usage 案件必須サイクル: 選択中スレッドの案件（未作成なら手元に持ち、作成直後に保存する）
   const { state: caseState, save: saveCase } = useThreadCase(selectedSessionId, { allowPending: true });
-  const caseInputRef = useRef<HTMLInputElement>(null);
+  const caseInputRef = useRef<HTMLTextAreaElement>(null);
   const [caseHighlight, setCaseHighlight] = useState(false);
   useEffect(() => { setCaseHighlight(false); }, [selectedSessionId, caseState.caseName]);
 
