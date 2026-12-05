@@ -125,14 +125,50 @@ export interface PortalNewsItem {
   date: string;
   category: PortalNewsCategory;
   title: string;
+  /** 詳細ページの本文（Markdown 可） */
   body: string;
   link?: string;
   /** 生成元（'ai' | 'rule' | 'manual' 等。表示には使わない） */
   source?: string;
+  /** 2026-11-25 更新情報の拡充: 一覧・詳細の頭に出す絵文字（1〜2 文字程度） */
+  emoji?: string;
+  /** 一覧に出す 1 行の説明 */
+  summary?: string;
+  /** タグ（「Backlog」「チャット」等） */
+  tags?: string[];
 }
 
 /** items.json に残す最大件数。 */
 export const PORTAL_NEWS_MAX_ITEMS = 200;
+
+/** 本文・1 行説明・タグの上限。 */
+export const PORTAL_NEWS_MAX_BODY = 8000;
+export const PORTAL_NEWS_MAX_SUMMARY = 120;
+export const PORTAL_NEWS_MAX_TAGS = 5;
+
+/** 絵文字欄は短い文字列だけ許す（制御文字・英数字の長文は捨てる）。 */
+export function normalizeNewsEmoji(v: unknown): string {
+  const s = str(v, 16);
+  if (!s || /[\u0000-\u001f\u007f<>]/.test(s)) return '';
+  return [...s].length <= 4 ? s : '';
+}
+
+/** 1 行説明（改行は空白に）。 */
+export function normalizeNewsSummary(v: unknown): string {
+  return str(v, 400).replace(/\s*[\r\n]+\s*/g, ' ').slice(0, PORTAL_NEWS_MAX_SUMMARY);
+}
+
+/** タグ（文字列配列、各 20 文字・重複除去・最大 5 個）。 */
+export function normalizeNewsTags(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const t of v.slice(0, 20)) {
+    const s = str(t, 20).replace(/[\r\n]+/g, ' ');
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= PORTAL_NEWS_MAX_TAGS) break;
+  }
+  return out;
+}
 
 function str(v: unknown, max: number): string {
   return typeof v === 'string' ? v.trim().slice(0, max) : '';
@@ -167,10 +203,16 @@ export function normalizeNewsItems(raw: unknown): PortalNewsItem[] {
     const c = str(r.category, 20);
     const category: PortalNewsCategory = c === 'update' || c === 'notice' || c === 'mail' ? c : 'other';
     const link = str(r.link, 1000);
-    const item: PortalNewsItem = { id, date, category, title, body: str(r.body, 4000) };
+    const item: PortalNewsItem = { id, date, category, title, body: str(r.body, PORTAL_NEWS_MAX_BODY) };
     if (link && isHttpUrl(link)) item.link = link;
     const source = str(r.source, 20);
     if (source) item.source = source;
+    const emoji = normalizeNewsEmoji(r.emoji);
+    if (emoji) item.emoji = emoji;
+    const summary = normalizeNewsSummary(r.summary);
+    if (summary) item.summary = summary;
+    const tags = normalizeNewsTags(r.tags);
+    if (tags.length > 0) item.tags = tags;
     out.push(item);
   }
   return sortNewsItems(out);
@@ -260,6 +302,8 @@ export function buildRuleBasedUpdateItem(date: string, headShort: string, commit
     title: `DevRelay を更新しました（${lines.length} 件の変更）`,
     body: shown.join('\n'),
     source: 'rule',
+    emoji: '🛠',
+    summary: normalizeNewsSummary(lines.slice(0, 2).join(' / ')),
   };
 }
 
@@ -268,12 +312,25 @@ export const AI_NEWS_MAX_COMMITS = 60;
 export const AI_NEWS_MAX_CHARS = 12000;
 
 export const AI_NEWS_SYSTEM_PROMPT = [
-  'あなたは社内ポータルの編集者です。社内の AI 開発ハブ「DevRelay」のコミット歴を、利用者（開発者以外も含む社員）向けのお知らせ 1 件にまとめます。',
-  '- 利用者にとって何が変わったか・何ができるようになったかを書く。内部の実装・ファイル名・関数名・コミットハッシュは書かない',
+  'あなたは社内ポータルの編集者です。社内の AI 開発ハブ「DevRelay」のコミット歴を、利用者（開発者以外も含む社員）向けの「更新情報」記事 1 件にまとめます。',
+  '- 利用者にとって何が変わったか・何ができるようになったか・どう使うかを書く。内部の実装・ファイル名・関数名・コミットハッシュは書かない',
   '- 文書・テストだけの変更は無視する',
-  '- 平易な日本語。title は 40 文字以内、body は「・」で始まる箇条書き 1〜5 行（各 60 文字以内）',
-  '- 出力は JSON のみ: {"title": string, "body": string}',
+  '- 平易で親しみやすい日本語（です・ます調）',
+  '- title: 40 文字以内。一番大きな変更を「〜できるようになりました」「〜になりました」の形で',
+  '- summary: 一覧に出す 1 行（60 文字以内）',
+  '- emoji: 内容に合う絵文字 1 つ',
+  '- tags: 2〜4 個（例: チャット / Backlog / 利用料 / エージェント / 画面 / 不具合修正）',
+  '- body: Markdown。「## 何が変わった？」（箇条書き）、「## 使い方」（番号付きの手順。操作が無い変更なら省略）、「## ひとこと」（コツや注意を 1〜2 行）の順。全体で 800 文字以内',
+  '- 出力は JSON のみ: {"emoji": string, "title": string, "summary": string, "tags": string[], "body": string}',
 ].join('\n');
+
+export interface AiNewsResult {
+  title: string;
+  body: string;
+  emoji?: string;
+  summary?: string;
+  tags?: string[];
+}
 
 export function buildAiNewsUserPrompt(date: string, commits: readonly PortalCommit[]): string {
   const lines: string[] = [`日付: ${date}`, `コミット ${commits.length} 件:`];
@@ -289,15 +346,22 @@ export function buildAiNewsUserPrompt(date: string, commits: readonly PortalComm
 }
 
 /** AI の JSON 応答を解釈する。使えなければ null（呼び出し側はルールベースに切り替える）。 */
-export function parseAiNewsJson(text: string): { title: string; body: string } | null {
+export function parseAiNewsJson(text: string): AiNewsResult | null {
   const m = /\{[\s\S]*\}/.exec(text ?? '');
   if (!m) return null;
   try {
     const o = JSON.parse(m[0]) as Record<string, unknown>;
     const title = str(o.title, 80);
-    const body = str(o.body, 1500);
+    const body = str(o.body, 3000);
     if (!title || !body) return null;
-    return { title, body };
+    const out: AiNewsResult = { title, body };
+    const emoji = normalizeNewsEmoji(o.emoji);
+    if (emoji) out.emoji = emoji;
+    const summary = normalizeNewsSummary(o.summary);
+    if (summary) out.summary = summary;
+    const tags = normalizeNewsTags(o.tags);
+    if (tags.length > 0) out.tags = tags;
+    return out;
   } catch {
     return null;
   }

@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { ThemeSwatchButton } from './ThemeSwatchIcon';
+import { PortalNewsButton } from './PortalNewsButton';
 import { org as orgApi } from '../lib/api';
 import { isNotificationSoundEnabled, setNotificationSoundEnabled } from '../utils/notification-sound';
 import { useLanguage } from '../contexts/LanguageContext';
@@ -94,19 +95,22 @@ export function Layout({ children }: LayoutProps) {
         {/* #279: ロゴ + ナビ本体を flex フローで横並びにする（absolute オーバーレイだと狭いウィンドウ幅でロゴがナビ項目=DevRelay/Chat を覆い隠すため） */}
         <div className="flex items-center">
           {/* エンタープライズ組織ロゴ（左端ベタ付け・flex フロー内なのでナビと重ならない） */}
+          {/* 2026-11-25: 会社ロゴ → 社内ポータル（ロゴ = ホームの定番に合わせる） */}
           {organization?.hasLogo && (
-            <img
-              src={orgApi.getLogoUrl()}
-              alt={organization.name}
-              title={organization.name}
-              className="flex-shrink-0 ml-2 h-7 max-w-[84px] md:h-10 md:max-w-[196px] w-auto object-contain rounded"
-            />
+            <Link to="/portal" title={`${organization.name} — ${t('nav.toPortal')}`} className="flex-shrink-0 ml-2 rounded hover:opacity-80 transition-opacity">
+              <img
+                src={orgApi.getLogoUrl()}
+                alt={organization.name}
+                className="h-7 max-w-[84px] md:h-10 md:max-w-[196px] w-auto object-contain rounded"
+              />
+            </Link>
           )}
           <div className="flex-1 min-w-0 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex items-center justify-between h-16">
             {/* Logo and desktop nav */}
             <div className="flex items-center">
-              <Link to="/" className="text-xl font-bold text-[var(--text-primary)]">
+              {/* 2026-11-25: ロゴ文字はポータルへ（ダッシュボードは歯車メニューから） */}
+              <Link to="/portal" title={t('nav.toPortal')} className="text-xl font-bold text-[var(--text-primary)] hover:text-[var(--accent-blue)] transition-colors">
                 DevRelay
               </Link>
               {/* Desktop navigation */}
@@ -129,6 +133,7 @@ export function Layout({ children }: LayoutProps) {
 
             {/* Desktop user info + theme toggle */}
             <div className="hidden md:flex items-center space-x-4">
+              <PortalNewsButton />
               <ThemeSwatchButton />
               <button
                 onClick={toggleSound}

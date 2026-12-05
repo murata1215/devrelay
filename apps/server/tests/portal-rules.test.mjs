@@ -18,6 +18,7 @@ import {
   cleanCommitSubject,
   buildRuleBasedUpdateItem,
   RULE_NEWS_MAX_LINES,
+  PORTAL_NEWS_MAX_BODY,
   parseAiNewsJson,
   jstDateKey,
   normalizeIssues,
@@ -167,6 +168,49 @@ test('parseAiNewsJson: 前後に余計な文字があっても JSON を拾う。
   assert.equal(parseAiNewsJson('{"title":"T"}'), null);
   assert.equal(parseAiNewsJson('not json'), null);
   assert.equal(parseAiNewsJson('{broken'), null);
+});
+
+test('parseAiNewsJson（2026-11-25 拡充）: emoji / summary / tags を正規化して拾う', () => {
+  const r = parseAiNewsJson(
+    JSON.stringify({
+      emoji: '📋',
+      title: 'T',
+      summary: '一行目\n二行目',
+      tags: ['Backlog', 'Backlog', '', 1, 'チャット', 'a', 'b', 'c', 'd'],
+      body: '## 何が変わった？\n- a',
+    }),
+  );
+  assert.equal(r.emoji, '📋');
+  assert.equal(r.summary, '一行目 二行目');
+  assert.deepEqual(r.tags, ['Backlog', 'チャット', 'a', 'b', 'c']);
+  assert.match(r.body, /^## 何が変わった？/);
+  // 長すぎる「絵文字」・タグ配列でない値は捨てる
+  const r2 = parseAiNewsJson('{"title":"T","body":"b","emoji":"this is not emoji","tags":"x"}');
+  assert.equal(r2.emoji, undefined);
+  assert.equal(r2.tags, undefined);
+});
+
+test('normalizeNewsItems（2026-11-25 拡充）: 新項目を通し、旧形式はそのまま・本文上限 8000', () => {
+  const [a, b] = normalizeNewsItems({
+    items: [
+      { id: 'a', date: '2026-11-25', category: 'update', title: 'A', body: 'x'.repeat(9000), emoji: '🏷', summary: 's', tags: ['案件'] },
+      { id: 'b', date: '2026-11-24', category: 'notice', title: 'B', body: '', emoji: '<b>', summary: 3, tags: [null] },
+    ],
+  });
+  assert.equal(a.body.length, PORTAL_NEWS_MAX_BODY);
+  assert.equal(a.emoji, '🏷');
+  assert.equal(a.summary, 's');
+  assert.deepEqual(a.tags, ['案件']);
+  assert.equal('emoji' in b, false);
+  assert.equal('summary' in b, false);
+  assert.equal('tags' in b, false);
+});
+
+test('buildRuleBasedUpdateItem: 一覧用の summary と絵文字を付ける', () => {
+  const c = (s) => ({ hash: 'a'.repeat(40), short: 'aaaaaaa', date: '', author: '', subject: s, body: '' });
+  const item = buildRuleBasedUpdateItem('2026-11-25', 'abc1234', [c('feat: 機能A'), c('fix(web): 機能B'), c('feat: 機能C')]);
+  assert.equal(item.summary, '機能A / 機能B');
+  assert.equal(item.emoji, '🛠');
 });
 
 test('jstDateKey: UTC 15:00 以降は翌日', () => {

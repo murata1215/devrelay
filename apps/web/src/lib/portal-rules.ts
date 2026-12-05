@@ -177,8 +177,13 @@ export interface PortalNewsItem {
   date: string;
   category: PortalNewsCategory;
   title: string;
+  /** 詳細ページの本文（Markdown 可） */
   body: string;
   link?: string;
+  /** 2026-11-25 更新情報の拡充: 絵文字・一覧の 1 行説明・タグ（いずれも任意） */
+  emoji?: string;
+  summary?: string;
+  tags?: string[];
 }
 
 export interface PortalIssue {
@@ -243,16 +248,78 @@ export function normalizePortalNews(raw: unknown): PortalNewsItem[] {
     const c = str(r.category, 20);
     const category: PortalNewsCategory = c === 'update' || c === 'notice' || c === 'mail' ? c : 'other';
     const link = str(r.link, 1000);
+    const emoji = str(r.emoji, 16);
+    const summary = str(r.summary, 400).replace(/\s*[\r\n]+\s*/g, ' ').slice(0, 120);
+    const tags = Array.isArray(r.tags)
+      ? [...new Set(r.tags.slice(0, 20).map((x) => str(x, 20)).filter(Boolean))].slice(0, 5)
+      : [];
     out.push({
       id: str(r.id, 200) || `${date}-${title}`,
       date,
       category,
       title,
-      body: str(r.body, 4000),
+      body: str(r.body, 8000),
       ...(link && isHttpUrl(link) ? { link } : {}),
+      ...(emoji && [...emoji].length <= 4 && !/[\u0000-\u001f\u007f<>]/.test(emoji) ? { emoji } : {}),
+      ...(summary ? { summary } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
     });
   }
   return out.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? 1 : -1));
+}
+
+/**
+ * 一覧に出す 1 行。`summary` があればそれ、無ければ本文の最初の意味のある行
+ * （Markdown の見出し記号・箇条書き記号を外す）。何も無ければ空文字。
+ */
+export function newsSummaryLine(item: Pick<PortalNewsItem, 'summary' | 'body'>): string {
+  if (item.summary) return item.summary;
+  for (const raw of (item.body ?? '').split(/\r?\n/)) {
+    const s = raw
+      .replace(/^\s*(#{1,6}\s+|[-*・]\s*|\d+[.)]\s+|>\s*)/, '')
+      .replace(/\*\*|__|`/g, '')
+      .trim();
+    if (s) return s.length > 120 ? `${s.slice(0, 119)}…` : s;
+  }
+  return '';
+}
+
+/** `date`（YYYY-MM-DD）が基準日から `days` 日以内なら NEW 扱い。日付不明（0000-00-00）は対象外。 */
+export function isNewsFresh(date: string, now: Date, days = 7): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date === '0000-00-00') return false;
+  const t = Date.parse(`${date}T00:00:00+09:00`);
+  if (!Number.isFinite(t)) return false;
+  const diff = now.getTime() - t;
+  return diff >= -24 * 60 * 60 * 1000 && diff < (days + 1) * 24 * 60 * 60 * 1000;
+}
+
+/** ヘッダーの ✨ ボタン: 最後に見た記事 id を覚える localStorage キー。 */
+export const PORTAL_NEWS_SEEN_KEY = 'devrelay.portalNewsSeenId';
+
+/**
+ * ヘッダーの ✨ ボタンに「新着あり」の点を出すか。
+ * 一番新しい記事（`items` は新しい順）が NEW 期間内で、かつ最後に見た記事と違うときだけ true。
+ */
+export function hasUnseenPortalNews(items: readonly Pick<PortalNewsItem, 'id' | 'date'>[], seenId: string | null, now: Date): boolean {
+  const top = items[0];
+  if (!top) return false;
+  if (!isNewsFresh(top.date, now)) return false;
+  return top.id !== seenId;
+}
+
+/** 詳細ページのパス（`/portal/news/<id>`）。 */
+export function portalNewsPagePath(id: string): string {
+  return `/portal/news/${encodeURIComponent(id)}`;
+}
+
+/** 詳細ページから見た前（新しい）・次（古い）の記事。`items` は新しい順。見つからなければ null。 */
+export function findNewsNeighbors(
+  items: readonly PortalNewsItem[],
+  id: string,
+): { item: PortalNewsItem; newer: PortalNewsItem | null; older: PortalNewsItem | null } | null {
+  const i = items.findIndex((x) => x.id === id);
+  if (i < 0) return null;
+  return { item: items[i], newer: i > 0 ? items[i - 1] : null, older: i + 1 < items.length ? items[i + 1] : null };
 }
 
 /** portal.json のお知らせをニュース（notice）に混ぜる。日付の無いお知らせは最新扱いにしない（末尾）。 */

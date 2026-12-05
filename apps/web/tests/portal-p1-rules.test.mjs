@@ -15,6 +15,11 @@ import {
   buildKnowledgeSearchPath,
   formatPortalFileSize,
   sanitizeNextPath,
+  newsSummaryLine,
+  isNewsFresh,
+  portalNewsPagePath,
+  findNewsNeighbors,
+  hasUnseenPortalNews,
 } from '../dist-test/lib/portal-rules.js';
 
 const BASE = '/tsinternal/devrelay/';
@@ -91,4 +96,57 @@ test('formatPortalFileSize', () => {
   assert.equal(formatPortalFileSize(300), '1 KB');
   assert.equal(formatPortalFileSize(296 * 1024), '296 KB');
   assert.equal(formatPortalFileSize(1.5 * 1024 * 1024), '1.5 MB');
+});
+
+// ---- 2026-11-25 更新情報の拡充（1 行一覧 + 詳細ページ） ----
+
+test('normalizePortalNews: emoji / summary / tags を正規化し、旧形式はキーごと省く', () => {
+  const [a, b] = normalizePortalNews({
+    items: [
+      { id: 'a', date: '2026-11-25', category: 'update', title: 'A', body: '本文', emoji: '📋', summary: '1行\n説明', tags: ['Backlog', 'Backlog', 'x', 1] },
+      { id: 'b', date: '2026-11-24', category: 'update', title: 'B', body: '', emoji: 'too long emoji', tags: 'x' },
+    ],
+  });
+  assert.equal(a.emoji, '📋');
+  assert.equal(a.summary, '1行 説明');
+  assert.deepEqual(a.tags, ['Backlog', 'x']);
+  assert.equal('emoji' in b, false);
+  assert.equal('tags' in b, false);
+  assert.equal('summary' in b, false);
+});
+
+test('newsSummaryLine: summary 優先、無ければ本文の最初の意味のある行（記号を外す）', () => {
+  assert.equal(newsSummaryLine({ summary: 'S', body: 'x' }), 'S');
+  assert.equal(newsSummaryLine({ body: '\n## 何が変わった？\n- a' }), '何が変わった？');
+  assert.equal(newsSummaryLine({ body: '・**案件タグ**が必須に' }), '案件タグが必須に');
+  assert.equal(newsSummaryLine({ body: '' }), '');
+  assert.equal(newsSummaryLine({ body: 'あ'.repeat(200) }).length, 120);
+});
+
+test('isNewsFresh: 7 日以内だけ NEW。日付不明・未来すぎは対象外', () => {
+  const now = new Date('2026-11-25T03:00:00Z'); // JST 12:00
+  assert.equal(isNewsFresh('2026-11-25', now), true);
+  assert.equal(isNewsFresh('2026-11-18', now), true);
+  assert.equal(isNewsFresh('2026-11-17', now), false);
+  assert.equal(isNewsFresh('0000-00-00', now), false);
+  assert.equal(isNewsFresh('2026-12-01', now), false);
+  assert.equal(isNewsFresh('bad', now), false);
+});
+
+test('portalNewsPagePath / findNewsNeighbors', () => {
+  assert.equal(portalNewsPagePath('a b/c'), '/portal/news/a%20b%2Fc');
+  const items = [{ id: '1' }, { id: '2' }, { id: '3' }];
+  assert.deepEqual(findNewsNeighbors(items, '2'), { item: items[1], newer: items[0], older: items[2] });
+  assert.deepEqual(findNewsNeighbors(items, '1'), { item: items[0], newer: null, older: items[1] });
+  assert.equal(findNewsNeighbors(items, 'x'), null);
+});
+
+test('hasUnseenPortalNews: 新しい記事が NEW 期間内で、まだ見ていないときだけ点を出す', () => {
+  const now = new Date('2026-11-25T03:00:00Z');
+  const items = [{ id: 'a', date: '2026-11-25' }, { id: 'b', date: '2026-11-21' }];
+  assert.equal(hasUnseenPortalNews(items, null, now), true);
+  assert.equal(hasUnseenPortalNews(items, 'b', now), true);
+  assert.equal(hasUnseenPortalNews(items, 'a', now), false);
+  assert.equal(hasUnseenPortalNews([], null, now), false);
+  assert.equal(hasUnseenPortalNews([{ id: 'old', date: '2026-10-01' }], null, now), false);
 });

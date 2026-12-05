@@ -22,6 +22,7 @@ import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { LitePage } from './pages/LitePage';
 import { PortalPage } from './pages/PortalPage';
 import { PortalDocsPage } from './pages/PortalDocsPage';
+import { PortalNewsPage } from './pages/PortalNewsPage';
 import { UsagePage } from './pages/UsagePage';
 import { UsageSignagePage } from './pages/UsageSignagePage';
 import { NotificationBanner } from './components/NotificationBanner';
@@ -173,6 +174,15 @@ function AppRoutes() {
         element={
           <ErrorBoundary>
             <PortalDocsPage />
+          </ErrorBoundary>
+        }
+      />
+      {/* ポータル: 更新情報の詳細ページ（ログイン不要）。一覧は 1 行、使い方などの説明はここで読む */}
+      <Route
+        path="/portal/news/:id"
+        element={
+          <ErrorBoundary>
+            <PortalNewsPage />
           </ErrorBoundary>
         }
       />

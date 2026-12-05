@@ -4,13 +4,17 @@ import { useAuth } from '../contexts/AuthContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { withBase } from '../lib/base';
 import { portal as portalApi, type PortalTodo } from '../lib/api';
+import { markPortalNewsSeen } from '../components/PortalNewsButton';
 import {
   DEFAULT_PORTAL_CONFIG,
   PORTAL_FILES_DIR,
   buildKnowledgeSearchPath,
   buildLoginPath,
   filterPortalNews,
+  isNewsFresh,
   mergeNoticesIntoNews,
+  newsSummaryLine,
+  portalNewsPagePath,
   normalizePortalConfig,
   normalizePortalDocs,
   normalizePortalIssues,
@@ -49,7 +53,16 @@ export function PortalPage() {
   useEffect(() => {
     let alive = true;
     portalApi.docs().then((r) => alive && setDocs(normalizePortalDocs(r))).catch(() => {});
-    portalApi.news().then((r) => alive && setNews(normalizePortalNews(r))).catch(() => {});
+    portalApi
+      .news()
+      .then((r) => {
+        if (!alive) return;
+        const items = normalizePortalNews(r);
+        setNews(items);
+        // ポータルを開いたらヘッダー ✨ の新着の点を消す
+        markPortalNewsSeen(items[0]?.id);
+      })
+      .catch(() => {});
     portalApi.issues().then((r) => alive && setIssues(normalizePortalIssues(r))).catch(() => {});
     return () => {
       alive = false;
@@ -266,7 +279,8 @@ function NewsBox({ items }: { items: PortalNewsItem[] }) {
   ];
   return (
     <section className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)] overflow-hidden">
-      <div className="flex border-b border-[var(--border-color)]">
+      <div className="flex items-center border-b border-[var(--border-color)]">
+        <h2 className="pl-5 pr-2 text-sm font-bold tracking-tight whitespace-nowrap">✨ {t('portal.newsHeading')}</h2>
         {tabs.map((tb) => (
           <button
             key={tb.key}
@@ -288,26 +302,19 @@ function NewsBox({ items }: { items: PortalNewsItem[] }) {
       {shown.length === 0 ? (
         <p className="px-5 py-6 text-sm text-[var(--text-muted)]">{t('portal.newsEmpty')}</p>
       ) : (
-        <ul className="divide-y divide-[var(--border-color)]">
-          {shown.slice(0, limit).map((n) => (
-            <li key={n.id} className="px-5 py-3">
-              <div className="flex items-baseline gap-2 flex-wrap">
-                {n.date !== '0000-00-00' && (
-                  <span className="text-xs text-[var(--text-muted)] tabular-nums">{n.date.slice(5).replace('-', '/')}</span>
-                )}
-                <CategoryBadge category={n.category} />
-                {n.link ? (
-                  <a href={n.link} target="_blank" rel="noopener noreferrer" className="font-medium hover:text-[var(--text-link)] hover:underline">
-                    {n.title}
-                  </a>
-                ) : (
-                  <span className="font-medium">{n.title}</span>
-                )}
-              </div>
-              {n.body && <p className="mt-1 text-sm leading-6 text-[var(--text-secondary)] whitespace-pre-wrap">{n.body}</p>}
-            </li>
-          ))}
-        </ul>
+        <>
+          {/* 先頭（いちばん新しい記事）はヒーローカードで大きく */}
+          <NewsHero item={shown[0]} />
+          {shown.length > 1 && (
+            <ul className="divide-y divide-[var(--border-color)] border-t border-[var(--border-color)]">
+              {shown.slice(1, limit).map((n) => (
+                <li key={n.id}>
+                  <NewsRow item={n} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
       )}
       {shown.length > limit && (
         <button
@@ -322,7 +329,117 @@ function NewsBox({ items }: { items: PortalNewsItem[] }) {
   );
 }
 
-function CategoryBadge({ category }: { category: PortalNewsCategory }) {
+/** 絵文字タイルの色（記事 id から決める＝毎回同じ色。にぎやかさ用） */
+const NEWS_TILE_COLORS = [
+  'bg-sky-500/15',
+  'bg-emerald-500/15',
+  'bg-amber-500/20',
+  'bg-rose-500/15',
+  'bg-violet-500/15',
+  'bg-teal-500/15',
+  'bg-orange-500/15',
+];
+
+function newsTileColor(id: string): string {
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return NEWS_TILE_COLORS[h % NEWS_TILE_COLORS.length];
+}
+
+function defaultNewsEmoji(category: PortalNewsCategory): string {
+  return category === 'update' ? '🛠' : category === 'notice' ? '📣' : category === 'mail' ? '✉️' : '📌';
+}
+
+export function NewsEmojiTile({ item, size = 'md' }: { item: PortalNewsItem; size?: 'md' | 'lg' | 'xl' }) {
+  const cls = size === 'xl' ? 'w-16 h-16 text-4xl rounded-2xl' : size === 'lg' ? 'w-12 h-12 text-2xl rounded-xl' : 'w-9 h-9 text-lg rounded-lg';
+  return (
+    <span className={`shrink-0 inline-flex items-center justify-center ${cls} ${newsTileColor(item.id)}`} aria-hidden>
+      {item.emoji || defaultNewsEmoji(item.category)}
+    </span>
+  );
+}
+
+/** 日付・種別・NEW・タグの 1 行 */
+export function NewsMeta({ item }: { item: PortalNewsItem }) {
+  const { t } = useLanguage();
+  const fresh = isNewsFresh(item.date, new Date());
+  return (
+    <div className="flex items-center gap-1.5 flex-wrap text-xs">
+      {item.date !== '0000-00-00' && <span className="text-[var(--text-muted)] tabular-nums">{item.date.replace(/-/g, '/')}</span>}
+      <CategoryBadge category={item.category} />
+      {fresh && (
+        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500 text-white tracking-wide">{t('portal.newsNew')}</span>
+      )}
+      {item.tags?.map((tag) => (
+        <span key={tag} className="text-[10px] px-1.5 py-0.5 rounded-full border border-[var(--border-color)] text-[var(--text-secondary)]">
+          #{tag}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 記事への入口。本文があれば詳細ページへ、本文が無く link だけなら外部へ、どちらも無ければリンクにしない。
+ */
+function NewsEntry({ item, className, children }: { item: PortalNewsItem; className: string; children: ReactNode }) {
+  if (item.body) {
+    return (
+      <Link to={portalNewsPagePath(item.id)} className={`${className} hover:bg-[var(--bg-hover)]`}>
+        {children}
+      </Link>
+    );
+  }
+  if (item.link) {
+    return (
+      <a href={item.link} target="_blank" rel="noopener noreferrer" className={`${className} hover:bg-[var(--bg-hover)]`}>
+        {children}
+      </a>
+    );
+  }
+  return <div className={className}>{children}</div>;
+}
+
+function NewsHero({ item }: { item: PortalNewsItem }) {
+  const line = newsSummaryLine(item);
+  return (
+    <NewsEntry item={item} className="group block px-5 py-4 bg-gradient-to-r from-sky-500/10 via-emerald-500/5 to-amber-500/10 transition-colors">
+      <div className="flex items-start gap-4">
+        <NewsEmojiTile item={item} size="lg" />
+        <div className="min-w-0 flex-1">
+          <NewsMeta item={item} />
+          <p className="mt-1 text-lg font-bold leading-snug group-hover:text-[var(--text-link)]">{item.title}</p>
+          {line && <p className="mt-1 text-sm leading-6 text-[var(--text-secondary)] line-clamp-2">{line}</p>}
+        </div>
+        {(item.body || item.link) && <span className="self-center text-xl text-[var(--text-faint)] group-hover:text-[var(--text-link)]">›</span>}
+      </div>
+    </NewsEntry>
+  );
+}
+
+function NewsRow({ item }: { item: PortalNewsItem }) {
+  const line = newsSummaryLine(item);
+  return (
+    <NewsEntry item={item} className="group flex items-center gap-3 px-5 py-3 transition-colors">
+      <NewsEmojiTile item={item} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline gap-2 min-w-0">
+          {/* 開く先の無い記事（portal.json のお知らせ等）は全文を見せるため折り返す */}
+          <span className={`font-semibold group-hover:text-[var(--text-link)] ${item.body || item.link ? 'truncate' : 'break-words'}`}>
+            {item.title}
+          </span>
+        </div>
+        {line && <p className="text-sm text-[var(--text-secondary)] truncate">{line}</p>}
+        <div className="mt-0.5">
+          <NewsMeta item={item} />
+        </div>
+      </div>
+      {(item.body || item.link) && <span className="text-lg text-[var(--text-faint)] group-hover:text-[var(--text-link)]">›</span>}
+    </NewsEntry>
+  );
+}
+
+export function CategoryBadge({ category }: { category: PortalNewsCategory }) {
   const { t } = useLanguage();
   const map: Record<PortalNewsCategory, { label: string; cls: string }> = {
     update: { label: t('portal.catUpdate'), cls: 'bg-emerald-500/15 text-emerald-400' },

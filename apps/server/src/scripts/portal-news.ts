@@ -35,6 +35,7 @@ import {
   parseAiNewsJson,
   parseGitLog,
   resolvePortalDir,
+  type AiNewsResult,
   type PortalCommit,
   type PortalNewsItem,
 } from '../services/portal-rules.js';
@@ -76,7 +77,7 @@ function isAncestor(repo: string, hash: string): boolean {
   }
 }
 
-async function summarizeWithAi(date: string, commits: PortalCommit[]): Promise<{ title: string; body: string } | null> {
+async function summarizeWithAi(date: string, commits: PortalCommit[]): Promise<AiNewsResult | null> {
   const key = resolveAnswerKey({ envAnswerKey: process.env.DEVRELAY_ANSWER_API_KEY, envModel: process.env.DEVRELAY_ANSWER_MODEL });
   if (!key.ok) {
     console.log('ℹ️  DEVRELAY_ANSWER_API_KEY が未設定のため、件名の整形だけでニュースを作ります');
@@ -89,7 +90,7 @@ async function summarizeWithAi(date: string, commits: PortalCommit[]): Promise<{
         system: AI_NEWS_SYSTEM_PROMPT,
         messages: [{ role: 'user', content: buildAiNewsUserPrompt(date, commits) }],
         jsonMode: true,
-        maxTokens: 800,
+        maxTokens: 2000,
         temperature: 0.2,
       }),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timeout ${AI_TIMEOUT_MS}ms`)), AI_TIMEOUT_MS)),
@@ -138,7 +139,8 @@ async function main() {
   if (newsworthy.length > 0) {
     const ruleItem = buildRuleBasedUpdateItem(today, headShort, commits);
     const ai = args.noAi ? null : await summarizeWithAi(today, newsworthy);
-    item = ruleItem && ai ? { ...ruleItem, title: ai.title, body: ai.body, source: 'ai' } : ruleItem;
+    // AI が返さなかった項目（emoji / summary）はルールベースの値を残す
+    item = ruleItem && ai ? { ...ruleItem, ...ai, source: 'ai' } : ruleItem;
   }
 
   if (args.dryRun) {
