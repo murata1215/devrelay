@@ -3,7 +3,7 @@
  * セッション ID、コンテキスト使用量、使用量データを抽出する
  */
 
-import type { AiUsageData } from '@devrelay/shared';
+import { type AiUsageData, resolveUsageModel } from '@devrelay/shared';
 
 export interface ContextUsage {
   used: number;
@@ -81,7 +81,8 @@ export function parseStreamJsonLine(line: string): ParsedResult {
         usage: json.usage,
         modelUsage: json.modelUsage,
         durationMs: json.duration_ms,
-        model: json.modelUsage ? Object.keys(json.modelUsage)[0] : undefined,
+        // 2026-11-25: 先頭キーは SDK 内部の Haiku（タイトル生成）であることが多いため outputTokens 最大のモデルを採る
+        model: resolveUsageModel({ modelUsage: json.modelUsage }) ?? undefined,
       };
     }
 

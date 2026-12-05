@@ -41,7 +41,7 @@ import { resetCrossAskMemory, purgeCrossAskScopesForRevokedGrant } from '../serv
 import { requireSystemAdmin, type MinimalRequest } from '../services/system-admin.js';
 import archiver from 'archiver';
 import { DEFAULT_RULES_TEMPLATE } from '../services/agreement-template.js';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, DEFAULT_ALLOWED_TOOLS_WINDOWS, type AiTool, resolveMessageCost } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, DEFAULT_ALLOWED_TOOLS_WINDOWS, type AiTool, resolveMessageCost, resolveUsageModel } from '@devrelay/shared';
 import {
   getLinkedPlatforms,
   validateAndConsumeLinkCode,
@@ -1571,7 +1571,7 @@ export async function apiRoutes(app: FastifyInstance) {
           const durationMs = data.durationMs ?? 0;
 
           usageInfo = {
-            model: data.model ?? null,
+            model: resolveUsageModel(data),
             inputTokens,
             outputTokens,
             cacheReadTokens,
@@ -2362,6 +2362,27 @@ export async function apiRoutes(app: FastifyInstance) {
       userMsgMap.set(msg.sessionId, arr);
     }
 
+    // Step 2.5: 2026-11-26: `modelUsage[model].costUSD` はセッション累計のため、1 ターン分の実費は
+    // 「このターン − 同一セッション内で直前の AI ターン」の差分で求める（`resolveMessageCost()` 参照）。
+    // ページング（offset/limit）の境界外にある直前ターンも必要なため、対象セッションの AI メッセージを
+    // 軽量フィールド（usageData のみ）で日付境界なしに全件取得し、各メッセージ ID → 直前ターンの
+    // usageData のマップを作る
+    const allSessionAiMsgs = sessionIds.length > 0
+      ? await prisma.message.findMany({
+          where: { sessionId: { in: sessionIds }, role: 'ai' },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, sessionId: true, usageData: true },
+        })
+      : [];
+    const previousUsageByMsgId = new Map<string, any>();
+    {
+      const lastUsageBySession = new Map<string, any>();
+      for (const m of allSessionAiMsgs) {
+        previousUsageByMsgId.set(m.id, lastUsageBySession.get(m.sessionId) ?? null);
+        if (m.usageData) lastUsageBySession.set(m.sessionId, m.usageData);
+      }
+    }
+
     // Step 3: AI メッセージごとに直前の user メッセージをマッチング
     // usageData がない場合（旧 Agent）は各フィールドを null/0 にフォールバック
     const conversations = aiMessages.map(aiMsg => {
@@ -2371,11 +2392,12 @@ export async function apiRoutes(app: FastifyInstance) {
       const cacheReadTokens = data.usage?.cache_read_input_tokens ?? 0;
       const cacheCreationTokens = data.usage?.cache_creation_input_tokens ?? 0;
       const durationMs = data.durationMs ?? 0;
-      const model = data.model ?? null;
+      // 2026-11-25: 旧 Agent は SDK 内部の Haiku（タイトル生成）を model に記録していたため補正する
+      const model = resolveUsageModel(aiMsg.usageData as any);
       // 料金可視化サイクル: Claude は SDK 実額（costUSD）、Devin は usageData.tool==='devin' かつ
       // 単価判明時のみ推定値（トークン×公開単価）。それ以外（単価不明・旧データ）は null のまま
       // 返す（$0.00 と誤解させないため。フロント側で「-」表示にする）。
-      const cost = resolveMessageCost(aiMsg.usageData as any);
+      const cost = resolveMessageCost(aiMsg.usageData as any, previousUsageByMsgId.get(aiMsg.id));
 
       // 同一セッション内で AI メッセージの直前にある user メッセージを探す
       const sessionUserMsgs = userMsgMap.get(aiMsg.sessionId) || [];

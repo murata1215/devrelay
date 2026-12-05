@@ -340,10 +340,15 @@ export interface AiUsageData {
   usage?: Record<string, number>;
   /**
    * モデル別トークン: { "claude-opus-4-6": { contextWindow, input, output, cacheRead, cacheCreation, costUSD } }
-   * 【料金可視化サイクルで訂正】旧コメントは「セッション累積」としていたが誤り。実 DB を1セッション内で
-   * 追跡した結果 `costUSD`/各トークン数は単調増加せず変動しており、`outputTokens`/`cacheReadInputTokens`
-   * は同メッセージの `usage.output_tokens`/`usage.cache_read_input_tokens` と完全一致することを確認済み。
-   * **ターン単位**（= このメッセージ1件分）の値であり、メッセージ横断で単純合算してよい。
+   * 【2026-11-26 再訂正】旧コメント（料金可視化サイクル）は「ターン単位・メッセージ横断で単純合算してよい」
+   * としていたが、これも誤り。正しくは**セッション（= Claude Code のレジューム単位の会話トランスクリプト）
+   * 累計**で、単調増加する。前の訂正は単純なチャット往復（1 外部ターン = SDK 内部の応答 1 回）でしか
+   * 検証しておらず、その場合はたまたま「累計の差分」と「そのターンの `usage.output_tokens`」が一致して
+   * 「ターン単位に見えた」だけだった。ツール呼び出しを何度も挟む exec ターン（SDK 内部で複数回の
+   * assistant 応答が走る）では `usage.output_tokens` が最後の内部ターンの分しか反映しないため、
+   * 累計の差分の方がずっと大きくなることを実 DB で確認済み（`resolveMessageCost()` の JSDoc・
+   * `doc/devlog/` 参照）。**単純合算せず**、1 ターンの実費は「このメッセージの累計 − 同一セッション内で
+   * 直前の AI ターンの累計」で求める（`resolveMessageCost(usageData, previousUsageData)`）。
    */
   modelUsage?: Record<string, any>;
   /** 実行時間（ミリ秒） */

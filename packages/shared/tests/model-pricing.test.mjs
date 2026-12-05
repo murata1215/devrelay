@@ -13,9 +13,11 @@ import {
   resolveDevinModelPrice,
   estimateCostUsd,
   resolveMessageCost,
+  resolveUsageModel,
   detectDevinModelMismatch,
   DEVIN_MODEL_TRACKING_ALIASES,
   devinUsageToTokenCounts,
+  isBillableUsage,
 } from '../dist/model-pricing.js';
 
 // --- 二重管理防止: description の $a/$b/$c per MTok 表記と DEVIN_MODEL_PRICING の数値一致 ---
@@ -53,6 +55,19 @@ test('claude-opus-5.5 の -fast 版単価（description に併記）が別エン
   assert.ok(fastPrice, 'claude-opus-5.5-fast が DEVIN_MODEL_PRICING に無い');
   assert.equal(fastPrice.input, 8);
   assert.equal(fastPrice.output, 40);
+});
+
+// Sonnet 5.5 モデル名洗い替えサイクル（2026-11-26）で追加
+test('claude-fable-5.2 の -fast 版単価（description に併記）が別エントリとして存在する', () => {
+  const fastPrice = DEVIN_MODEL_PRICING['claude-fable-5.2-fast'];
+  assert.ok(fastPrice, 'claude-fable-5.2-fast が DEVIN_MODEL_PRICING に無い');
+  assert.equal(fastPrice.input, 16);
+  assert.equal(fastPrice.output, 80);
+});
+
+test('resolveDevinModelPrice: claude-sonnet-5.5 / claude-haiku-5.5 の単価が解決できる', () => {
+  assert.deepEqual(resolveDevinModelPrice('claude-sonnet-5-5-medium'), { input: 2, cacheRead: 0.1, output: 10 });
+  assert.deepEqual(resolveDevinModelPrice('claude-haiku-5-5-medium'), { input: 0.1, cacheRead: 0.01, output: 0.5 });
 });
 
 // --- normalizeDevinModelId: DB 実測15種の正規化 ---
@@ -336,4 +351,108 @@ test('resolveMessageCost: 表示名で保存された既存 Devin 行もコス�
   const result = resolveMessageCost(usageData);
   assert.equal(result.source, 'estimate');
   assert.ok(result.usd > 0);
+});
+
+// --- 2026-11-25: 旧 Agent が SDK 内部の Haiku（タイトル生成）を model に記録していた件 ---
+
+const HAIKU_FIRST_USAGE = {
+  model: 'claude-haiku-4-5-20251001',
+  modelUsage: {
+    'claude-haiku-4-5-20251001': { costUSD: 0.0012, inputTokens: 300, outputTokens: 20 },
+    'claude-opus-5-5': { costUSD: 2.5, inputTokens: 10, outputTokens: 4000 },
+  },
+};
+
+test('resolveMessageCost: modelUsage の全エントリの costUSD を合計する（Haiku 分だけにしない）', () => {
+  const result = resolveMessageCost(HAIKU_FIRST_USAGE);
+  assert.equal(result.source, 'sdk');
+  assert.ok(Math.abs(result.usd - 2.5012) < 1e-9);
+  assert.equal(result.model, 'claude-opus-5-5');
+});
+
+test('resolveUsageModel: 旧 Agent の先頭キー（Haiku）記録は outputTokens 最大のモデルに補正する', () => {
+  assert.equal(resolveUsageModel(HAIKU_FIRST_USAGE), 'claude-opus-5-5');
+});
+
+test('resolveUsageModel: 新 Agent の記録（先頭キー以外）はそのまま信用する', () => {
+  assert.equal(resolveUsageModel({ ...HAIKU_FIRST_USAGE, model: 'claude-opus-5-5' }), 'claude-opus-5-5');
+});
+
+test('resolveUsageModel: キー 1 つ・modelUsage 無し・null は記録値をそのまま返す', () => {
+  assert.equal(resolveUsageModel({ model: 'swe-1-5', tool: 'devin', modelUsage: { 'swe-1-5': { output_tokens: 5 } } }), 'swe-1-5');
+  assert.equal(resolveUsageModel({ model: 'gemini-2.5-pro' }), 'gemini-2.5-pro');
+  assert.equal(resolveUsageModel(null), null);
+});
+
+test('resolveUsageModel: 先頭キー一致ではなく outputTokens 比較で補正する（jsonb のキー並び替え対策・回帰）', () => {
+  // 2026-11-26 で見つかった実障害の再現: PostgreSQL jsonb は保存時にキーを「長さ→辞書順」で
+  // 並べ替えるため、DB から読み戻すと短い 'claude-opus-5-5'（15文字）が
+  // 'claude-haiku-4-5-20251001'（25文字）より必ず先頭に来る。旧実装は
+  // `recorded === entries[0][0]`（先頭キー一致）を補正の必須条件にしていたため、
+  // 先頭が opus・recorded が haiku のこのケースでは条件が成立せず補正されなかった。
+  const usageData = {
+    model: 'claude-haiku-4-5-20251001', // 旧 Agent の誤記録
+    modelUsage: {
+      // DB から読み戻した順（jsonb の並び替え後）を模す: 短いキーの opus が先
+      'claude-opus-5-5': { costUSD: 2.5, outputTokens: 4000 },
+      'claude-haiku-4-5-20251001': { costUSD: 0.0012, outputTokens: 20 },
+    },
+  };
+  assert.equal(resolveUsageModel(usageData), 'claude-opus-5-5');
+});
+
+// --- 2026-11-26: modelUsage はセッション累計であり、1 ターンの実費は直前ターンとの差分 ---
+
+test('resolveMessageCost: previousUsageData を渡すと「今回の累計 − 前回の累計」を返す（通常のチャット往復）', () => {
+  // 実 DB から採取した実例を単純化したもの（通常ターン: 累計差分と usage.output_tokens が一致する）。
+  const previous = { model: 'claude-opus-5-5', modelUsage: { 'claude-opus-5-5': { costUSD: 0.6911, outputTokens: 4086 } } };
+  const current = { model: 'claude-opus-5-5', modelUsage: { 'claude-opus-5-5': { costUSD: 1.7395, outputTokens: 17007 } } };
+  const result = resolveMessageCost(current, previous);
+  assert.equal(result.source, 'sdk');
+  assert.ok(Math.abs(result.usd - (1.7395 - 0.6911)) < 1e-9, `usd=${result.usd}`);
+});
+
+test('resolveMessageCost: previousUsageData 省略時はセッション最初のターンとして累計値をそのまま返す', () => {
+  const usageData = { model: 'claude-opus-5-5', modelUsage: { 'claude-opus-5-5': { costUSD: 0.6911, outputTokens: 4086 } } };
+  const result = resolveMessageCost(usageData);
+  assert.equal(result.usd, 0.6911);
+});
+
+test('resolveMessageCost: 直前より累計が減っている（トランスクリプトのリセット等）場合は今回の累計値をそのまま使う', () => {
+  const previous = { model: 'claude-opus-5-5', modelUsage: { 'claude-opus-5-5': { costUSD: 10, outputTokens: 100000 } } };
+  const current = { model: 'claude-opus-5-5', modelUsage: { 'claude-opus-5-5': { costUSD: 0.05, outputTokens: 300 } } };
+  const result = resolveMessageCost(current, previous);
+  assert.equal(result.usd, 0.05);
+});
+
+test('resolveMessageCost: 複数モデルキーはキーごとに差分を取ってから合算する', () => {
+  const previous = {
+    modelUsage: {
+      'claude-opus-5-5': { costUSD: 1.0 },
+      'claude-haiku-4-5-20251001': { costUSD: 0.001 },
+    },
+  };
+  const current = {
+    model: 'claude-opus-5-5',
+    modelUsage: {
+      'claude-opus-5-5': { costUSD: 1.5 },
+      'claude-haiku-4-5-20251001': { costUSD: 0.002 }, // タイトル生成が今回も1回分走った
+    },
+  };
+  const result = resolveMessageCost(current, previous);
+  assert.ok(Math.abs(result.usd - (0.5 + 0.001)) < 1e-9, `usd=${result.usd}`);
+});
+
+test('isBillableUsage: Devin は常に含む', () => {
+  assert.equal(isBillableUsage({ tool: 'devin', usage: { input_tokens: 1, output_tokens: 1 } }), true);
+});
+
+test('isBillableUsage: Claude（サブスク・印なし）は除外する', () => {
+  assert.equal(isBillableUsage({ modelUsage: { 'claude-opus-5-5': { costUSD: 1.23 } } }), false);
+});
+
+test('isBillableUsage: tool 未設定・usageData 無しは除外する', () => {
+  assert.equal(isBillableUsage({}), false);
+  assert.equal(isBillableUsage(null), false);
+  assert.equal(isBillableUsage(undefined), false);
 });

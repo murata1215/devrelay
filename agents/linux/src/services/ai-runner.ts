@@ -1870,9 +1870,10 @@ async function sendPromptToAiSdk(
           usage: m.usage,
           modelUsage: m.modelUsage,
           durationMs: m.duration_ms,
-          model: options.rawMode
-            ? resolveRawUsedModel({ lastAssistantModel: lastTextAssistantModel, requestedModel: options.model, modelUsage: m.modelUsage })
-            : (m.modelUsage ? Object.keys(m.modelUsage)[0] : undefined),
+          // 2026-11-25: 通常経路（plan/exec）も先頭キーではなく resolveRawUsedModel() で判定する。
+          // 先頭キーは SDK 内部のタイトル生成（Haiku）であることが多く、会話履歴の Model 列が
+          // 全件 haiku・コストが Haiku 分のみ（<$0.01）になっていた。
+          model: resolveRawUsedModel({ lastAssistantModel: lastTextAssistantModel, requestedModel: options.model, modelUsage: m.modelUsage }),
           rateLimits: result.rateLimits,
         };
         console.log(`[claude/sdk] 💾 Usage data captured: duration=${m.duration_ms}ms`);

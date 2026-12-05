@@ -5,6 +5,11 @@
 // （SDK 0.3.278 の同梱 CC 2.1.278 では実測で
 // `API Error: 400 Claude Code 2.1.278 does not support this model; version 2.1.280 or newer is required`
 // を返して拒否される。SDK を 0.3.282（同梱 CC 2.1.282）へバンプして解消）。
+// Sonnet 5.5 モデル名洗い替えサイクル（2026-11-26）で下限を 2.1.330 に引き上げ: claude-sonnet-5-5 は
+// 同梱 CC 2.1.282（SDK 0.3.282）では hard 400 にはならないが
+// `[claude-code:unrecognized_model]`（モデルカタログ未知→コンテキスト窓 200k 前提で auto-compact）
+// という soft warning が出ることを実機（standalone claude CLI）で確認した。2.1.330 では警告が
+// 出ないことも実機確認済みのため、これを新しい下限に採用（SDK は 0.3.332・同梱 CC 2.1.332 へバンプ）。
 // バージョン比較は成分ごとの数値比較で行う（文字列比較だと '2.1.80' > '2.1.251' になる罠がある）。
 // SDK の具体的なバージョン番号（例: '0.3.282'）はこのテストにハードコードしない
 // （将来の再バンプ時に二重修正が要らないように、package.json の宣言と実インストールの一致だけを見る）。
@@ -33,7 +38,7 @@ function isVersionGte(a, b) {
   return aPat >= bPat;
 }
 
-const MIN_CLAUDE_CODE_VERSION = '2.1.280'; // claude-opus-5-5 の要求下限（Opus 5.5 追加サイクル。#353 時点は 2.1.251）
+const MIN_CLAUDE_CODE_VERSION = '2.1.330'; // claude-sonnet-5-5 等の soft warning 回避下限（Sonnet 5.5 モデル名洗い替えサイクル。Opus 5.5 追加サイクル時点は 2.1.280、#353 時点は 2.1.251）
 
 test('isVersionGte: 成分ごとの数値比較（文字列比較の罠を回避）', () => {
   assert.equal(isVersionGte('2.1.278', '2.1.251'), true);
@@ -43,7 +48,7 @@ test('isVersionGte: 成分ごとの数値比較（文字列比較の罠を回避
   assert.equal(isVersionGte('2.2.0', '2.1.251'), true);
 });
 
-test('同梱 Claude Code バージョンが claude-opus-5-5 の要求下限を満たす', () => {
+test('同梱 Claude Code バージョンが新モデルの要求下限を満たす', () => {
   const probe = probeSdkExecutable();
   assert.ok(probe.claudeCodeVersion, 'claudeCodeVersion が取得できていない');
   assert.ok(

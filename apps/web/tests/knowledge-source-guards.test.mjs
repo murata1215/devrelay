@@ -302,10 +302,14 @@ describe('ナレッジ画面の新規文字列はハードコード日本語ゼ�
 //
 // スレッドタイトル自動命名（0033、2026-11-21）で、AI 応答受信の 8 秒後にスレッド一覧を取り直す
 // `handleWsMessage` を追加したため、ChatPage の行数ピンを実測値（4422 → 4439）に更新した。
+//
+// スマホ対応（2026-11-22）で、ヘッダーのトグルを renderHeaderToggles() にまとめ（PC 横並び／スマホ「⋯」メニュー）、
+// スレッド一覧のスマホ用ドロワー・承認/Docs の全画面シートを追加したため、ChatPage の行数ピンを実測値に更新した
+// （直前の HEAD 時点で既に 4454 行とピン 4439 がずれていた分も含め 4439 → 4640）。
 
 describe('ChatPage.tsx / LitePage.tsx は本サイクルで無変更（プラン制約。0 行変更）', () => {
   test('ChatPage.tsx の行数が変わっていない', () => {
-    assert.equal(countLines('src/pages/ChatPage.tsx'), 4439, 'ChatPage.tsx の行数が変わっている。本サイクルは 0 行変更の制約');
+    assert.equal(countLines('src/pages/ChatPage.tsx'), 4640, 'ChatPage.tsx の行数が変わっている。本サイクルは 0 行変更の制約');
   });
 
   test('LitePage.tsx の行数が変わっていない', () => {

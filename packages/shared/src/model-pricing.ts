@@ -9,7 +9,8 @@
  * 移行済みのため、この近似は実課金にかなり近い）。
  *
  * 【単価の正は description】単価の数値そのものは `constants.ts` の `AI_MODEL_CATALOG.devin`
- * の description 文字列（`devin models list --format json` 実測、2026-09-28）が正。
+ * の description 文字列（`devin models list --format json` 実測、直近は 2026-11-26 の
+ * Sonnet 5.5 モデル名洗い替えサイクルで Claude 系ファミリーのみ再実測。他ベンダーは 2026-09-28 時点）が正。
  * ここではそれを機械可読な構造体として複製する。二重管理は `model-pricing.test.mjs` が
  * description との数値一致を検査することで防止する。
  *
@@ -40,18 +41,22 @@ export interface ModelPrice {
 /**
  * Devin モデルの単価テーブル（USD per 1M tokens）。
  * キーは `AI_MODEL_CATALOG.devin` の family slug（ドット表記、例: `claude-opus-5.5`）と一致させる。
- * `-fast` 版は単価が別（`claude-opus-5.5` の description に明記されている1件のみ判明）なので
- * 独立したキー `<id>-fast` として持つ。それ以外のモデルの `-fast` 単価は不明のため追加しない。
+ * `-fast` 版は単価が別（`claude-opus-5.5`/`claude-fable-5.2` の description に明記されている2件のみ判明）
+ * なので独立したキー `<id>-fast` として持つ。それ以外のモデルの `-fast` 単価は不明のため追加しない。
  *
  * 値の出典: `packages/shared/src/constants.ts` の `AI_MODEL_CATALOG.devin` 各 description。
  * 数値を変更する場合は description 側も同時に更新すること（`model-pricing.test.mjs` が検査する）。
  */
 export const DEVIN_MODEL_PRICING: Record<string, ModelPrice> = {
+  'claude-fable-5.2': { input: 8, cacheRead: 0.2, output: 40 },
+  'claude-fable-5.2-fast': { input: 16, cacheRead: 0.4, output: 80 },
   'claude-opus-5.5': { input: 4, cacheRead: 0.2, output: 20 },
   'claude-opus-5.5-fast': { input: 8, cacheRead: 0.4, output: 40 },
   'claude-opus-5': { input: 5, cacheRead: 0.5, output: 25 },
   'claude-fable-5.1': { input: 10, cacheRead: 0.25, output: 50 },
+  'claude-sonnet-5.5': { input: 2, cacheRead: 0.1, output: 10 },
   'claude-sonnet-5': { input: 2, cacheRead: 0.2, output: 10 },
+  'claude-haiku-5.5': { input: 0.1, cacheRead: 0.01, output: 0.5 },
   'claude-haiku-4.5': { input: 1, cacheRead: 0.1, output: 5 },
   'gpt-6-sol': { input: 2, cacheRead: 0.2, output: 10 },
   'gpt-6-astra': { input: 10, cacheRead: 1, output: 50 },
@@ -260,6 +265,59 @@ export function devinUsageToTokenCounts(usage: {
   };
 }
 
+/** `modelUsage` エントリの outputTokens を安全に数値で取り出す（欠落・非数値は 0） */
+function readModelUsageOutputTokens(entry: unknown): number {
+  if (entry && typeof entry === 'object') {
+    const v = (entry as Record<string, unknown>).outputTokens;
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return 0;
+}
+
+/**
+ * 表示・集計用に「そのターンで実際に応答したモデル」を決める（2026-11-25）。
+ *
+ * 旧 Agent（2026-11-25 以前）は通常経路で `modelUsage` の**先頭キー**を `usageData.model` に
+ * 記録しており、先頭は SDK 内部のタイトル生成（Haiku）であることが多かった（会話履歴の Model 列が
+ * 全件 haiku になった件）。新 Agent は応答文を書いた assistant メッセージのモデルを記録する。
+ *
+ * 判定: `usageData.model` が `modelUsage` の先頭キーと一致し、かつ別のキーの outputTokens の方が
+ * 多い場合のみ「旧 Agent の誤記録」とみなし、outputTokens 最大のキーを返す。
+ * それ以外（キー 1 つの Devin/Gemini、新 Agent の記録）は `usageData.model` をそのまま返す。
+ * @param usageData `Message.usageData`
+ */
+export function resolveUsageModel(usageData: AiUsageData | null | undefined): string | null {
+  if (!usageData) return null;
+  const recorded = usageData.model ?? null;
+  const mu = usageData.modelUsage;
+  if (!mu || typeof mu !== 'object') return recorded;
+  const entries = Object.entries(mu as Record<string, unknown>);
+  if (entries.length === 0) return recorded;
+  if (entries.length === 1) return recorded ?? entries[0][0];
+
+  let bestKey = entries[0][0];
+  let bestTokens = -1;
+  for (const [key, entry] of entries) {
+    const t = readModelUsageOutputTokens(entry);
+    if (t > bestTokens) {
+      bestKey = key;
+      bestTokens = t;
+    }
+  }
+  if (!recorded) return bestKey;
+  // 2026-11-26: 旧実装は「recorded が modelUsage の**先頭キー**と一致するときだけ」補正していたが、
+  // PostgreSQL jsonb はオブジェクトキーを「長さ→辞書順」で並べ替えて保存するため、DB から読み戻した
+  // JSON の先頭キーは SDK が実際に返した順序と一致しない（実 DB で確認: `claude-opus-5-5`（15文字）が
+  // `claude-haiku-4-5-20251001`（25文字）より短いため常に先頭に来る。旧 Agent が記録した
+  // `model:'claude-haiku-...'` は一致条件 `recorded === entries[0][0]` を満たせず、補正が一切効いて
+  // いなかった）。先頭キーとの比較はやめ、「recorded が modelUsage に存在しない、または
+  // outputTokens が最大のモデルより明らかに少ない」場合に限って補正する（キーの並び順に依存しない）。
+  const recordedEntry = (mu as Record<string, unknown>)[recorded];
+  const recordedTokens = recordedEntry !== undefined ? readModelUsageOutputTokens(recordedEntry) : -1;
+  if (recordedTokens < bestTokens) return bestKey;
+  return recorded;
+}
+
 /** コストの出所。`enterprise` は Devin Enterprise API 連携（未実装）用に予約済み */
 export type CostSource = 'sdk' | 'estimate' | 'enterprise' | 'unknown';
 
@@ -287,19 +345,56 @@ export interface ResolvedMessageCost {
  * ターンにのみ付与されるため、既存の古い Devin メッセージ（今回の ATIF バグ修正前に
  * 記録されたもの）は Agent 更新後の新しいターンが記録されるまで `unknown` のままになる
  * （これは意図した挙動。壊れたゼロ値を推定コストとして表示しないため）。
+ *
+ * 【2026-11-26: `modelUsage[model].costUSD` はセッション（= Claude Code のレジューム単位の
+ * 会話トランスクリプト）累計であり、1 ターン分の金額ではない】実 DB を 1 セッション内で
+ * 時系列に追跡し確認した（`doc/devlog/` 参照）:
+ *   - 通常のチャット往復では「今回の累計 − 前回ターンの累計」が同じターンの `usage.output_tokens`
+ *     と完全一致する（例: 累計 4086→17007 の差 12921 は、その回の `usage.output_tokens=12921` と一致）。
+ *   - ツール呼び出しを何度も挟む exec ターン（SDK 内部で複数回の assistant 応答が走る）では、
+ *     `usage.output_tokens` は**最後の内部ターンの分しか**反映しないため、累計の差分の方がずっと
+ *     大きくなる（実例: 1 メッセージで累計が 15251→93285 と +78034 増えたが、そのメッセージ自身の
+ *     `usage.output_tokens` は 4107 のみだった）。`usage` 側を信用すると exec ターンの実費を
+ *     大きく過小評価する。
+ *   よって 1 ターンの実費は「このメッセージの累計コスト − 同一セッション内で直前の AI ターンの
+ *   累計コスト」で求める（同じモデルキー同士で差分）。`previousUsageData` を渡さない呼び出しは
+ *   セッション最初のターン相当として扱われ、累計値をそのまま返す（従来どおり）。
+ *   ※ 直前の累計より減っている（モデル切替・トランスクリプトのリセット等）場合は、差分ではなく
+ *   今回の累計値をそのまま使う（負のコストを返さないためのフォールバック）。
  * @param usageData `Message.usageData`（null/undefined も許容）
+ * @param previousUsageData 同一セッション内で直前の AI ターンの `usageData`（無ければ省略可。
+ *   省略時はセッション最初のターンとして扱い、累計値をそのまま 1 ターン分として返す）
  */
-export function resolveMessageCost(usageData: AiUsageData | null | undefined): ResolvedMessageCost {
+export function resolveMessageCost(
+  usageData: AiUsageData | null | undefined,
+  previousUsageData?: AiUsageData | null
+): ResolvedMessageCost {
   if (!usageData) return { usd: null, source: 'unknown', model: null };
 
-  const model = usageData.model ?? null;
+  const model = resolveUsageModel(usageData);
 
-  // 1. SDK 実測値（Claude）
-  if (model && usageData.modelUsage && typeof usageData.modelUsage === 'object') {
-    const entry = (usageData.modelUsage as Record<string, unknown>)[model];
-    const costUSD = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).costUSD : undefined;
-    if (typeof costUSD === 'number' && Number.isFinite(costUSD)) {
-      return { usd: costUSD, source: 'sdk', model };
+  // 1. SDK 実測値（Claude）。モデルキーごとに「今回の累計 − 前回ターンの累計」を合算する
+  if (usageData.modelUsage && typeof usageData.modelUsage === 'object') {
+    const prevModelUsage = previousUsageData?.modelUsage && typeof previousUsageData.modelUsage === 'object'
+      ? (previousUsageData.modelUsage as Record<string, unknown>)
+      : undefined;
+    let sum = 0;
+    let found = false;
+    for (const [key, entry] of Object.entries(usageData.modelUsage as Record<string, unknown>)) {
+      const costUSD = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).costUSD : undefined;
+      if (typeof costUSD !== 'number' || !Number.isFinite(costUSD)) continue;
+      found = true;
+
+      let prevCostUSD = 0;
+      const prevEntry = prevModelUsage?.[key];
+      const p = prevEntry && typeof prevEntry === 'object' ? (prevEntry as Record<string, unknown>).costUSD : undefined;
+      if (typeof p === 'number' && Number.isFinite(p)) prevCostUSD = p;
+
+      const delta = costUSD - prevCostUSD;
+      sum += delta >= 0 ? delta : costUSD;
+    }
+    if (found) {
+      return { usd: sum, source: 'sdk', model };
     }
   }
 
@@ -316,4 +411,28 @@ export function resolveMessageCost(usageData: AiUsageData | null | undefined): R
 
   // 3. 単価不明・ツール不明・データ無し
   return { usd: null, source: 'unknown', model };
+}
+
+/**
+ * 利用料集計サイクル（2026-11-26）: この 1 ターンを利用料（Usage 画面・サイネージ）の
+ * 合計金額に含めるか。
+ *
+ * 【背景】Claude Code は基本サブスク（Teams/Max 等）の定額契約で、`modelUsage[model].costUSD`
+ * （SDK が「もし従量課金だったら」で計算する参考値）が入っていても実際には追加請求されない。
+ * 一方 Devin はオンデマンド従量課金（または Teams プランの枠超過分）が実際に請求される。
+ * 両方を単純合算すると、実際の追加支出ではない Claude のサブスク分まで「使った金額」に
+ * 混ざってしまい、実請求と大きく乖離する（2026-11-26 実測: 10月 $4,472.62 のうち
+ * Devin 以外が $142.86、11月は $647.28）。
+ *
+ * 【判定】Devin のターン（`usageData.tool === 'devin'`）は常に含む。Claude のターンは、
+ * 従量課金（API キー）で実行された明示的な印があるときだけ含む。現時点では Agent 側が
+ * その印（`apiKeySource` 相当）を記録していないため、Claude のターンは常にサブスク扱いで
+ * 除外される（将来 Agent が記録するようになれば、ここに判定を追加する）。
+ *
+ * 会話履歴のコスト列（`GET /api/conversations`）は `resolveMessageCost()` の参考値を
+ * そのまま表示し続けるため、本関数の対象外（利用料集計のみで使う）。
+ */
+export function isBillableUsage(usageData: AiUsageData | null | undefined): boolean {
+  if (!usageData) return false;
+  return usageData.tool === 'devin';
 }

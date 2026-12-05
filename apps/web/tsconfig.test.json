@@ -45,6 +45,7 @@
     "src/lib/chat-scroll-rules.ts",
     "src/lib/tab-order-rules.ts",
     "src/lib/theme-rules.ts",
-    "src/lib/enter-send-rules.ts"
+    "src/lib/enter-send-rules.ts",
+    "src/lib/mobile-layout-rules.ts"
   ]
 }

@@ -17,11 +17,21 @@ test('claude カタログに claude-opus-5-5 が存在する（Opus 5.5 追加�
   assert.ok(ids.includes('claude-opus-5-5'), `claude-opus-5-5 が見つからない: ${JSON.stringify(ids)}`);
 });
 
-test('claude カタログから既存モデルが削除されていない（#353/Opus 5.5 追加サイクル時点で削除対象は0件）', () => {
+test('claude カタログに claude-sonnet-5-5 / claude-haiku-5-5 / claude-fable-5-2 が存在する（Sonnet 5.5 モデル名洗い替えサイクル、2026-11-26）', () => {
+  const ids = AI_MODEL_CATALOG.claude.map((m) => m.id);
+  for (const id of ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']) {
+    assert.ok(ids.includes(id), `${id} が見つからない: ${JSON.stringify(ids)}`);
+  }
+});
+
+test('claude カタログから既存モデルが削除されていない（#353/Opus 5.5 追加サイクル/Sonnet 5.5 洗い替えサイクル時点で削除対象は0件）', () => {
   const ids = AI_MODEL_CATALOG.claude.map((m) => m.id);
   const expectedRetained = [
-    'claude-fable-5-1',
+    'claude-fable-5-2',
     'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+    'claude-fable-5-1',
     'claude-fable-5',
     'claude-opus-5',
     'claude-opus-4-8',
@@ -122,21 +132,25 @@ test('claude カタログに claude-haiku-4-5 が存在する（raw-completion P
 // Devin モデルカタログ更新サイクル（2026-09-28）: devin 3000.6.14 実機で
 // `devin models list --format json` を再実測し 13件→24件（削除0件）に更新。
 // 値は slug か alias のみで family_uid は含めない方針のため、'_' を含む値がないことも併せて検査する。
-test('devin カタログは実測24件である', () => {
-  assert.equal(AI_MODEL_CATALOG.devin.length, 24, `devin カタログの件数が想定と異なる: ${JSON.stringify(AI_MODEL_CATALOG.devin.map((m) => m.id))}`);
+// 2026-11-26 追記: Sonnet 5.5 モデル名洗い替えサイクルで Claude 系ファミリー3件を純増（24件→27件、削除0件）。
+test('devin カタログは実測27件である', () => {
+  assert.equal(AI_MODEL_CATALOG.devin.length, 27, `devin カタログの件数が想定と異なる: ${JSON.stringify(AI_MODEL_CATALOG.devin.map((m) => m.id))}`);
 });
 
-test('devin カタログに実測24件のIDがすべて含まれる', () => {
+test('devin カタログに実測27件のIDがすべて含まれる', () => {
   const ids = AI_MODEL_CATALOG.devin.map((m) => m.id);
   const expected = [
     'adaptive',
     'opus',
+    'claude-fable-5.2',
     'claude-opus-5.5',
     'claude-opus-5',
     'claude-fable-5.1',
     'sonnet',
+    'claude-sonnet-5.5',
     'claude-sonnet-5',
     'haiku',
+    'claude-haiku-5.5',
     'claude-haiku-4.5',
     'gpt',
     'gpt-6-sol',
@@ -173,15 +187,26 @@ test('devin カタログに claude-opus-5.5 / gpt-6-sol が存在する（2026-0
   assert.ok(ids.includes('gpt-6-sol'), `gpt-6-sol が見つからない: ${JSON.stringify(ids)}`);
 });
 
+test('devin カタログに claude-sonnet-5.5 / claude-haiku-5.5 / claude-fable-5.2 が存在する（Sonnet 5.5 モデル名洗い替えサイクル、2026-11-26 実測）', () => {
+  const ids = AI_MODEL_CATALOG.devin.map((m) => m.id);
+  for (const id of ['claude-sonnet-5.5', 'claude-haiku-5.5', 'claude-fable-5.2']) {
+    assert.ok(ids.includes(id), `${id} が見つからない: ${JSON.stringify(ids)}`);
+  }
+});
+
 test('devin カタログは各エイリアスの現在の解決先 family slug も併記している', () => {
   // エイリアス（opus/sonnet/haiku/gpt/gemini/swe/codex）は世代が上がると無警告で解決先が
   // 変わるため（実測: opus は Opus5→5.5 へ移動）、「自動追従」派と「世代固定」派の両方に
   // 選択肢を出す設計方針をテストで固定する。
+  // 2026-11-26 再実測: sonnet は Sonnet 5→5.5、haiku は Haiku 4.5→5.5 へ移動済み（opus は変化なし）。
+  // gpt/gemini/swe/codex は本サイクルのスコープ外のため 2026-09-28 時点の値のまま
+  // （実際には gpt/gemini/swe も再実測で移動済み・codex は消滅と判明しているが、Claude 以外の
+  // ベンダーの全面再調査は別サイクルに委ねる。詳細は AI_MODEL_CATALOG 冒頭コメント参照）。
   const ids = AI_MODEL_CATALOG.devin.map((m) => m.id);
   const aliasToResolvedSlug = {
     opus: 'claude-opus-5.5',
-    sonnet: 'claude-sonnet-5',
-    haiku: 'claude-haiku-4.5',
+    sonnet: 'claude-sonnet-5.5',
+    haiku: 'claude-haiku-5.5',
     gpt: 'gpt-6-sol',
     gemini: 'gemini-3.8-flash',
     swe: 'swe-2',

@@ -73,6 +73,31 @@ export type ModelSelectableAiTool = 'claude' | 'codex' | 'gemini' | 'devin';
  * devin のみ 2026-09-28 に再実測（devin 3000.6.14、`devin models list --format json`、
  * `tisa-lenovo/lfuser` 実機。詳細は devin セクションのコメント参照）。
  *
+ * 【2026-11-26 追記: Sonnet 5.5 モデル名洗い替えサイクル】公式ドキュメント（platform.claude.com
+ * Models overview / Model deprecations）実測で `claude-sonnet-5-5`（2026-09-28 リリース、$2/$10 per
+ * MTok、Fable 5.1 以降と同じく Sonnet 5 比で単価据え置き）・`claude-haiku-5-5`（2026-10-07 リリース、
+ * $0.10/$0.50 per MTok、10万トークン超は $0.50/$2.50）・`claude-fable-5-2`（2026-11-09 リリース、
+ * $8/$40 per MTok）が Active と判明したため追加。旧モデル（Fable 5.1/5・Opus 5・Opus 4.8・Sonnet 5・
+ * Haiku 4.5）はいずれも deprecation table で Active のままのため削除は0件（#353/Opus 5.5 追加サイクルと
+ * 同じ判断）。新モデルは実機で同梱 Claude Code 2.1.282（SDK 0.3.282）に対し
+ * `query({options:{model:'claude-sonnet-5-5'}})` 相当を試したところ拒否はされず応答は返ったが、
+ * `[claude-code:unrecognized_model]` 警告（モデルカタログ未知→コンテキスト窓 200k 前提で auto-compact）
+ * が出ることを確認したため、SDK を 0.3.332（同梱 Claude Code 2.1.332）へバンプした
+ * （Opus 5.5 追加サイクルのような hard 400 ではなく soft warning だった点が今回との違い）。
+ * devin 側も同時に `devin models list --format json` で実測し、`claude-sonnet-5.5`/
+ * `claude-haiku-5.5`/`claude-fable-5.2` の3ファミリーを追加（いずれも実在確認済み）。
+ * 併せて `sonnet`/`haiku` エイリアスの解決先が無警告で移動していたことも判明
+ * （`sonnet`→Sonnet 5.5、`haiku`→Haiku 5.5。`opus`→Opus 5.5 のまま変化なし）ので該当2件の
+ * description のみ更新した。
+ *
+ * 【今回判明したが対応していない既存のズレ（別サイクルで対応）】同じ実測で devin の
+ * `gpt`/`gemini`/`swe` エイリアスも無警告で移動済みと判明（`gpt`→GPT-6.2 Sol、`gemini`→Gemini 4
+ * Neon、`swe`→SWE-2.1）。さらに `codex` エイリアスと `gpt-5.3-codex` ファミリー自体が devin の
+ * カタログから消滅していた（Codex 系統が廃止された可能性）。これらは Claude 以外のベンダーの
+ * 全面的な再調査（#310/2026-10-27 のような専用サイクル）が必要なスコープのため、本サイクルでは
+ * 意図的に手を付けていない（`AI_MODEL_CATALOG.devin` の `gpt`/`gemini`/`swe`/`codex`/`gpt-5.3-codex`
+ * は 2026-09-28 時点の値のまま残置）。
+ *
  * 【新モデル追加時の注意】フル ID なら CLI/Node.js を更新せず使えるという設計判断（本ファイル末尾の
  * `isUnsafeModelId` 節参照）は、#353（Fable 5.1 / 同梱 Claude Code ≥2.1.251 必須）と Opus 5.5 追加
  * サイクル（≥2.1.280 必須）で**2度**破れている。カタログに ID を追加するだけでは Agent 側の同梱
@@ -82,13 +107,16 @@ export type ModelSelectableAiTool = 'claude' | 'codex' | 'gemini' | 'devin';
  */
 export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
   claude: [
-    { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', description: '最高性能（最新、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）' },
-    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', description: '高性能（最新・推奨、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=medium）' },
-    { id: 'claude-fable-5', name: 'Claude Fable 5', description: '最高性能（Mythos クラス、$10/$50 per MTok）' },
-    { id: 'claude-opus-5', name: 'Claude Opus 5', description: '高性能（$5/$25 per MTok）' },
-    { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', description: '高性能' },
-    { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', description: 'バランス型（$2/$10 per MTok）' },
-    { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', description: '高速・低コスト（$1/$5 per MTok、文脈200K/出力64K）' },
+    { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', description: '最高性能（最新、2026-11-09、$8/$40 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=high）' },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', description: '高性能（推奨、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=medium）' },
+    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', description: 'バランス型（最新、2026-09-28、$2/$10 per MTok、文脈1M/出力128K、既定 effort=high）' },
+    { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', description: '高速・低コスト（最新、2026-10-07、$0.10/$0.50 per MTok、10万トークン超は$0.50/$2.50、文脈1M/出力128K）' },
+    { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', description: '最高性能（旧世代、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）' },
+    { id: 'claude-fable-5', name: 'Claude Fable 5', description: '最高性能（旧世代・Mythos クラス、$10/$50 per MTok）' },
+    { id: 'claude-opus-5', name: 'Claude Opus 5', description: '高性能（旧世代、$5/$25 per MTok）' },
+    { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', description: '高性能（旧世代）' },
+    { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', description: 'バランス型（旧世代、$2/$10 per MTok）' },
+    { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', description: '高速・低コスト（旧世代、$1/$5 per MTok、文脈200K/出力64K）' },
     { id: 'opus', name: 'Claude Opus（CLI版）', description: 'CLI デフォルト解決' },
     { id: 'sonnet', name: 'Claude Sonnet（CLI版）', description: 'CLI デフォルト解決' },
     { id: 'haiku', name: 'Claude Haiku（CLI版）', description: 'CLI デフォルト解決' },
@@ -155,14 +183,17 @@ export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
   devin: [
     { id: 'adaptive', name: 'Adaptive', description: '品質とコストを自動調整（既定候補）' },
     // -- Claude --
-    { id: 'opus', name: 'Claude Opus（最新追従）', description: '最新 Opus に自動追従（2026-09-28 時点: Claude Opus 5.5）。-low/-medium/-high/-xhigh/-max で推論量指定可、例: opus-low' },
-    { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', description: '最高性能・推奨（$4/$0.2/$20 per MTok、1M ctx）。推論量は claude-opus-5-5-{low,medium,high,xhigh,max}、-fast 版は $8/$40' },
+    { id: 'opus', name: 'Claude Opus（最新追従）', description: '最新 Opus に自動追従（2026-11-26 再実測時点: Claude Opus 5.5、変化なし）。-low/-medium/-high/-xhigh/-max で推論量指定可、例: opus-low' },
+    { id: 'claude-fable-5.2', name: 'Claude Fable 5.2', description: '最高性能クラス・最新（$8/$0.2/$40 per MTok、1M ctx、-fast 版は $16/$80）' },
+    { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', description: '高性能・推奨（$4/$0.2/$20 per MTok、1M ctx）。推論量は claude-opus-5-5-{low,medium,high,xhigh,max}、-fast 版は $8/$40' },
     { id: 'claude-opus-5', name: 'Claude Opus 5', description: '旧世代 Opus に固定（$5/$0.5/$25 per MTok、1M ctx）' },
-    { id: 'claude-fable-5.1', name: 'Claude Fable 5.1', description: '最高性能クラス（$10/$0.25/$50 per MTok、1M ctx）' },
-    { id: 'sonnet', name: 'Claude Sonnet（最新追従）', description: 'バランス型。最新 Sonnet に自動追従（2026-09-28 時点: Claude Sonnet 5）。-low/-medium/-high/-xhigh/-max で推論量指定可、例: sonnet-low' },
-    { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', description: 'バランス型に固定（$2/$0.2/$10 per MTok、1M ctx）' },
-    { id: 'haiku', name: 'Claude Haiku（最新追従）', description: '高速・低コスト。最新 Haiku に自動追従（2026-09-28 時点: Claude Haiku 4.5）' },
-    { id: 'claude-haiku-4.5', name: 'Claude Haiku 4.5', description: '高速・低コストに固定（$1/$0.1/$5 per MTok、200K ctx）' },
+    { id: 'claude-fable-5.1', name: 'Claude Fable 5.1', description: '旧世代最高性能クラス（$10/$0.25/$50 per MTok、1M ctx）' },
+    { id: 'sonnet', name: 'Claude Sonnet（最新追従）', description: 'バランス型。最新 Sonnet に自動追従（2026-11-26 再実測時点: Claude Sonnet 5.5。従来の Claude Sonnet 5 から移動済み）。-low/-medium/-high/-xhigh/-max で推論量指定可、例: sonnet-low' },
+    { id: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5', description: 'バランス型・最新に固定（$2/$0.1/$10 per MTok、1M ctx）' },
+    { id: 'claude-sonnet-5', name: 'Claude Sonnet 5', description: '旧世代バランス型に固定（$2/$0.2/$10 per MTok、1M ctx）' },
+    { id: 'haiku', name: 'Claude Haiku（最新追従）', description: '高速・低コスト。最新 Haiku に自動追従（2026-11-26 再実測時点: Claude Haiku 5.5。従来の Claude Haiku 4.5 から移動済み）' },
+    { id: 'claude-haiku-5.5', name: 'Claude Haiku 5.5', description: '高速・低コスト・最新に固定（$0.1/$0.01/$0.5 per MTok、1M ctx）' },
+    { id: 'claude-haiku-4.5', name: 'Claude Haiku 4.5', description: '旧世代高速・低コストに固定（$1/$0.1/$5 per MTok、200K ctx）' },
     // -- GPT --
     { id: 'gpt', name: 'GPT（最新追従）', description: '最新 GPT に自動追従（2026-09-28 時点: GPT-6 Sol）。-low/-medium/-high/-xhigh/-max で推論量指定可、例: gpt-low' },
     { id: 'gpt-6-sol', name: 'GPT-6 Sol', description: 'GPT-6 の本命・普段使い（$2/$0.2/$10 per MTok、1M ctx）' },

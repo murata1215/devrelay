@@ -72,8 +72,10 @@ export {
   type CostSource,
   type ResolvedMessageCost,
   resolveMessageCost,
+  resolveUsageModel,
   detectDevinModelMismatch,
   DEVIN_MODEL_TRACKING_ALIASES,
+  isBillableUsage,
 } from './model-pricing.js';
 // Usage（コスト集計）サイクル: 人別・グループ別・案件別の集計純関数（同じ理由で明示的 named export）
 export {
