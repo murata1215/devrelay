@@ -709,6 +709,10 @@ export const chatMessages = {
   // --- opencode CLI 統合サイクル: 無効なモデル指定時、opencode は stdout に
   // `{"type":"error","error":{"name":"UnknownError","data":{"message":...}}}` を返す（実機確認済み）。
   // モデル名そのものはエラーメッセージに出ないため、DevRelay 側で指定したモデル名を文言に含める ---
+  'opencode.errorDuringTurn': {
+    en: '⚠️ opencode reported an error during this turn ({message}). The reply above may be incomplete.',
+    ja: '⚠️ opencode が途中でエラーを返しました（{message}）。上の返事は途中で切れている可能性があります。',
+  },
   'opencode.modelUnavailable': {
     en: '❌ opencode failed to start model `{model}` ({message}). Please check the model ID or choose another with `l`.',
     ja: '❌ opencode がモデル `{model}` の起動に失敗しました（{message}）。モデル ID を確認するか、`l` で別のモデルを選んでください。',

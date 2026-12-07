@@ -220,19 +220,21 @@ export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
   // `opencode`＝無料枠）経由で各モデルファミリーを使う。id は `-m` にそのまま渡す `provider/model` 形式。
   // 単価は `opencode models <provider> --verbose`（opencode v1.19.6）実測値（$/1M tokens）。
   // 【重要】他ツールと同じ罠（カタログに実機未検証の ID を書いて事故った前例が複数回ある）を踏まないため、
-  // ここに載せた14件は全て実機疎通確認（`opencode run "..." -m <id> --format json` で exit 0・応答取得）
+  // ここに載せた28件は全て実機疎通確認（`opencode run "..." -m <id> --format json` で exit 0・応答取得）
   // を経てから追加した（本コミット時点での確認状況は devlog 参照）。
   //
   // モデルカタログ拡張サイクル（2026-12-03）: 無料枠 `opencode/*` も実機疎通確認で正常動作を確認済み
   // （`opencode/deepseek-v4.1-flash-free` 等。前回サイクルの「contributor 限定等の制約があり不向き」
   // は未検証のまま書いた推測で誤りだった。有料枠と別エンドポイント＝同一認証で問題なく通る）。
-  // 【重要な発見】`opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・
-  // `opencode-go/longcat-2.5` の3件は実機疎通確認で失敗したが、認証エラーでもモデル不在エラーでもなく
-  // `APIError`（statusCode 400）「This OpenCode Go model is hosted outside Europe and the United States.
-  // Select Global at https://opencode.ai/console/.../settings/privacy#regions to use it.」だった。
-  // これは opencode.ai コンソールの組織設定（プライバシー/リージョン、既定で EU/US 外ホストのモデルを
-  // ブロック）によるものでローカルの設定・認証ファイルとは無関係のため、この3件はカタログに追加しない
-  // （ユーザーがコンソール側でリージョンを Global に変更すれば使えるようになる。DevRelay 側の対応は不要）。
+  // 【リージョン制限】`opencode-go/deepseek-v4.1-flash`・`opencode-go/deepseek-v4-pro`・
+  // `opencode-go/longcat-2.5` は EU/US 外ホストのため、opencode.ai コンソールの「Global regions」が
+  // OFF だと `APIError`（statusCode 400）になる（モデル不在・認証エラーではない）。ON にして
+  // 2026-12-07 に疎通確認できたので追加した。OFF の利用者は選んでも失敗する（description に明記）。
+  //
+  // モデル追加（2026-12-07）: Go プランの未登録18件を実機確認（opencode v2.4.5）して14件を追加。
+  // 残り4件は「Allow paid endpoints that train on request data」の許可が必要なため未登録:
+  //   muse-spark-1.2-contributor / muse-spark-1.3-contributor / beam-contributor / iceman-contributor-free
+  // 単価・ctx・variants は https://models.dev/api.json の opencode-go より。
   opencode: [
     { id: 'opencode-go/glm-5.3-flash', name: 'GLM 5.3 Flash（既定候補）', description: '高速・低コスト（$0.15/$0.5 per MTok、1M ctx、variants: low/high/max）' },
     { id: 'opencode-go/claude-haiku-5-5', name: 'Claude Haiku 5.5', description: '超低コスト（$0.1/$0.5 per MTok、1M ctx、variants: low/medium/high/xhigh/max）' },
@@ -246,6 +248,20 @@ export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
     { id: 'opencode-go/qwen4-max', name: 'Qwen4 Max', description: '高性能（$1.5/$4.5 per MTok、1M ctx、variants: low/high/xhigh）' },
     { id: 'opencode-go/minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', description: '低コスト・大容量出力（$0.15/$0.6 per MTok、1M ctx/出力512K、variants: low/medium/high/xhigh/max、長文(>512K)は単価上昇）' },
     { id: 'opencode-go/gemini-4-argon', name: 'Gemini 4 Argon', description: '最高性能クラス（$4/$20 per MTok、1,048,576 ctx、variants: low/medium/high）' },
+    { id: 'opencode-go/kimi-k3', name: 'Kimi K3', description: '高性能・大容量context（$3/$15 per MTok、1,048,576 ctx、variants: max）' },
+    { id: 'opencode-go/qwen3.8-max', name: 'Qwen3.8 Max', description: '高性能（$2/$6 per MTok、1M ctx、variants: low/medium/xhigh）' },
+    { id: 'opencode-go/glm-5.4', name: 'GLM 5.4', description: 'バランス型（$1.4/$4.4 per MTok、1M ctx、variants: low/high/max）' },
+    { id: 'opencode-go/step-5', name: 'Step 5', description: 'バランス型（$1/$2.7 per MTok、1M ctx、variant指定不可）' },
+    { id: 'opencode-go/minimax-m4', name: 'MiniMax M4', description: 'バランス型（$0.8/$3.1 per MTok、1M ctx、variants: low/medium/high/xhigh/max）' },
+    { id: 'opencode-go/hy4', name: 'Hy4', description: 'バランス型（$0.834/$2.501 per MTok、1,048,576 ctx、variants: none/high）' },
+    { id: 'opencode-go/mimo-v2.6-pro', name: 'MiMo V2.6 Pro', description: '低コスト（$0.435/$0.87 per MTok、1,048,576 ctx、variant指定不可）' },
+    { id: 'opencode-go/qwen3.7-plus', name: 'Qwen3.7 Plus', description: '低コスト（$0.4/$1.6 per MTok、1M ctx、variant指定不可）' },
+    { id: 'opencode-go/minimax-m3', name: 'MiniMax M3', description: '低コスト（$0.3/$1.2 per MTok、1M ctx、variant指定不可）' },
+    { id: 'opencode-go/gpt-5.6-luna', name: 'GPT-5.6 Luna', description: '低コスト（$0.2/$1.2 per MTok、1.05M ctx、variants: none/low/medium/high/xhigh/max）' },
+    { id: 'opencode-go/subq-savant-1.4-free', name: 'SubQ Savant 1.4（期間限定無料）', description: '無料・超大容量context（$0 per MTok、4,194,304 ctx、variants: low/high/max、beta）' },
+    { id: 'opencode-go/deepseek-v4-pro', name: 'DeepSeek V4 Pro', description: 'バランス型（$0.66/$1.98 per MTok、1M ctx、variants: high/max、EU/US外ホスト）' },
+    { id: 'opencode-go/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash 1017', description: '低コスト（$0.15/$0.6 per MTok、1M ctx、variants: low/high/max、EU/US外ホスト）' },
+    { id: 'opencode-go/longcat-2.5', name: 'LongCat 2.5', description: '低コスト（$0.3/$1.2 per MTok、1M ctx、variant指定不可、EU/US外ホスト）' },
     { id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash（無料枠）', description: '無料（$0 per MTok、200K ctx、variants: low/high/max）' },
     { id: 'opencode/seaglass-alpha-free', name: 'Seaglass Alpha（無料枠）', description: '無料・大容量context（$0 per MTok、1,048,576 ctx、variants: minimal/low/medium/high/xhigh/max）' },
   ],

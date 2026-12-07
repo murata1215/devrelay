@@ -135,6 +135,7 @@ export {
   type OpencodeTokens,
   type OpencodeParsedEvent,
   parseOpencodeEventLine,
+  decideOpencodeErrorOutcome,
   summarizeOpencodeToolUse,
   type OpencodeUsageTotals,
   OPENCODE_USAGE_ZERO,

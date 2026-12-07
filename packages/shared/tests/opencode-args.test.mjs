@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  decideOpencodeErrorOutcome,
   parseOpencodeEventLine,
   summarizeOpencodeToolUse,
   OPENCODE_USAGE_ZERO,
@@ -169,4 +170,30 @@ test('classifyOpencodeFailure: exit 0 やそれ以外の失敗は none', () => {
   assert.equal(classifyOpencodeFailure({ exitCode: 0, stderr: '' }), 'none');
   assert.equal(classifyOpencodeFailure({ exitCode: 1, stderr: 'some other error' }), 'none');
   assert.equal(classifyOpencodeFailure({ exitCode: null, stderr: '' }), 'none');
+});
+
+test('parseOpencodeEventLine: error の理由が別の置き場所でも拾える', () => {
+  for (const [error, expected] of [
+    [{ name: 'APIError', message: 'rate limited' }, 'rate limited'],
+    ['stream closed', 'stream closed'],
+  ]) {
+    const r = parseOpencodeEventLine(JSON.stringify({ type: 'error', sessionID: 'ses_x', error }));
+    assert.equal(r.message, expected);
+  }
+  assert.equal(parseOpencodeEventLine('{"type":"error","message":"top level"}').message, 'top level');
+});
+
+test('parseOpencodeEventLine: 理由が無ければエラー内容を短く切って返し、生の行も残す', () => {
+  const line = JSON.stringify({ type: 'error', sessionID: 'ses_x', error: { code: 'E_X', detail: 'x'.repeat(500) } });
+  const r = parseOpencodeEventLine(line);
+  assert.match(r.message, /E_X/);
+  assert.ok(r.message.length <= 201);
+  assert.equal(r.rawLine, line);
+  assert.equal(parseOpencodeEventLine('{"type":"error","sessionID":"s"}').message, 'opencode run failed');
+});
+
+test('decideOpencodeErrorOutcome: 本文の有無で扱いが分かれる', () => {
+  assert.equal(decideOpencodeErrorOutcome({ errorMessage: '', hasText: false }), 'none');
+  assert.equal(decideOpencodeErrorOutcome({ errorMessage: 'boom', hasText: true }), 'warn');
+  assert.equal(decideOpencodeErrorOutcome({ errorMessage: 'boom', hasText: false }), 'fail');
 });

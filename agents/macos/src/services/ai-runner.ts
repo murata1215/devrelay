@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure, buildOpencodeArgs, buildOpencodePermissionEnv, parseOpencodeEventLine, summarizeOpencodeToolUse, OPENCODE_USAGE_ZERO, accumulateOpencodeUsage, buildOpencodeUsageData, classifyOpencodeFailure } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure, buildOpencodeArgs, buildOpencodePermissionEnv, parseOpencodeEventLine, summarizeOpencodeToolUse, OPENCODE_USAGE_ZERO, accumulateOpencodeUsage, buildOpencodeUsageData, classifyOpencodeFailure, decideOpencodeErrorOutcome } from '@devrelay/shared';
 import type { AiTool, AiUsageData, Language, GeminiCapabilities, GeminiDegradeReason, GeminiSessionDegradeReason, OpencodeUsageTotals } from '@devrelay/shared';
 import type { AgentConfig } from './config.js';
 import { getBinDir } from './config.js';
@@ -2187,6 +2187,7 @@ async function sendPromptToAiImpl(
   const opencodeProgressReported = new Map<string, number>(); // 同一進捗メッセージ10秒スロットル
   let opencodeModelForUsage = 'opencode'; // usageData.model に入れる値（spawn 時に確定）
   let opencodeErrorMessage = '';          // type:"error" イベントの message（close ハンドラで使用）
+  let opencodeSawText = false;            // 空でない text イベントを受けたか（エラー時の扱いの判定用）
 
   // 2026-10-27 サイクル2（plan→exec resume）: Gemini CLI 用のセッション状態（close ハンドラから参照する）。
   // このターンで実際に `--session-id` / `--resume` に渡した ID を保持し、close ハンドラで
@@ -3020,6 +3021,7 @@ async function sendPromptToAiImpl(
             }
             case 'text': {
               if (parsedEvent.text) {
+                if (parsedEvent.text.trim()) opencodeSawText = true;
                 fullOutput += parsedEvent.text;
                 onOutput(parsedEvent.text, false);
               }
@@ -3046,6 +3048,7 @@ async function sendPromptToAiImpl(
             case 'error': {
               opencodeErrorMessage = parsedEvent.message;
               console.error(`[opencode] ❌ error: ${parsedEvent.message}`);
+              console.error(`[opencode] ❌ error event: ${parsedEvent.rawLine}`);
               break;
             }
             case 'other':
@@ -3721,7 +3724,9 @@ async function sendPromptToAiImpl(
 
       // opencode CLI 統合サイクル: type:"error" イベント（無効なモデル指定等）を受信した場合は
       // 理由を明示して完了通知する（実機確認済み: error.data.message）
-      if (aiTool === 'opencode' && opencodeErrorMessage && !completionSent) {
+      // 本文が届いているときはここで打ち切らず、下の通常完了で警告を添える（2026-12-08）
+      const opencodeErrorOutcome = decideOpencodeErrorOutcome({ errorMessage: opencodeErrorMessage, hasText: opencodeSawText });
+      if (aiTool === 'opencode' && opencodeErrorOutcome === 'fail' && !completionSent) {
         completionSent = true;
         const lang = options.language ?? DEFAULT_CHAT_LANGUAGE;
         onOutput(`${tChat(lang, 'opencode.modelUnavailable', { model: opencodeModelForUsage, message: opencodeErrorMessage })}\n`, true, result.usageData, result.extractedSessionId);
@@ -3850,6 +3855,9 @@ async function sendPromptToAiImpl(
         } else {
           // #281: Devin の実行ステップまとめを最終回答へ添付してから完了通知（⏳ でない=最終メッセージに残る）
           if (devinStepSummary) onOutput(devinStepSummary, false);
+          if (aiTool === 'opencode' && opencodeErrorOutcome === 'warn') {
+            onOutput(`\n\n${tChat(options.language ?? DEFAULT_CHAT_LANGUAGE, 'opencode.errorDuringTurn', { message: opencodeErrorMessage })}\n`, false);
+          }
           // Devin モデル選択サイクル・サイクル B（変更5）: 実モデル名を1行通知（チャット表示）
           if (devinAtifModelName || devinAtifModelId) {
             // 2026-10-08 修正: modelId と modelName が両方取れて、かつ異なる場合のみ両方表示する

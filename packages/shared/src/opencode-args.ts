@@ -41,12 +41,56 @@ export type OpencodeParsedEvent =
   | { kind: 'text'; sessionId?: string; text: string }
   | { kind: 'toolUse'; sessionId?: string; tool?: string; part: unknown }
   | { kind: 'stepFinish'; sessionId?: string; tokens?: OpencodeTokens; costUsd?: number }
-  | { kind: 'error'; sessionId?: string; message: string }
+  | { kind: 'error'; sessionId?: string; message: string; rawLine: string }
   | { kind: 'other'; sessionId?: string; type?: string }
   /** JSON.parse に失敗した行（`--format json` でも非 JSON が来うる。実機確認済み） */
   | { kind: 'nonJson'; text: string }
   /** 空行 */
   | { kind: 'empty' };
+
+/** エラー行をログに残すときの上限文字数 */
+const OPENCODE_ERROR_RAW_LIMIT = 2000;
+/** 理由が取れずエラー内容そのものを表示するときの上限文字数 */
+const OPENCODE_ERROR_MESSAGE_LIMIT = 200;
+
+/**
+ * `type:"error"` イベントから理由の文言を取り出す。形はプロバイダーや opencode の版で揺れるため
+ * 複数の置き場所を順に見る。どこにも無ければ決まり文句にせず、エラー内容そのものを短く切って返す
+ * （2026-12-08: 決まり文句「opencode run failed」では原因が追えなかった反省）。
+ */
+function describeOpencodeError(obj: Record<string, unknown>): string {
+  const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+    (v && typeof v === 'object') ? (v as Record<string, unknown>) : undefined;
+  const error = asRecord(obj.error);
+  const candidates = [
+    asRecord(error?.data)?.message,
+    error?.message,
+    obj.message,
+    asRecord(obj.data)?.message,
+    obj.error,
+    error?.name,
+  ];
+  const found = candidates.find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  if (found) return found;
+
+  const { type: _type, timestamp: _timestamp, sessionID: _sessionID, ...rest } = obj;
+  if (Object.keys(rest).length === 0) return 'opencode run failed';
+  const dumped = JSON.stringify(rest);
+  return dumped.length > OPENCODE_ERROR_MESSAGE_LIMIT ? `${dumped.slice(0, OPENCODE_ERROR_MESSAGE_LIMIT)}…` : dumped;
+}
+
+/**
+ * エラーイベントを受けたターンの扱いを決める。
+ * - `none`: エラーなし
+ * - `warn`: 本文は届いている → 正常終了として扱い、末尾に警告を1行添える
+ * - `fail`: 本文が無い → 起動失敗として知らせる
+ * @param input.errorMessage 受信した error イベントの理由（無ければ空文字）
+ * @param input.hasText このターンで空でない text イベントを1件でも受けたか
+ */
+export function decideOpencodeErrorOutcome(input: { errorMessage: string; hasText: boolean }): 'none' | 'warn' | 'fail' {
+  if (!input.errorMessage) return 'none';
+  return input.hasText ? 'warn' : 'fail';
+}
 
 /**
  * `opencode run --format json` の 1 行を解析する。
@@ -82,12 +126,7 @@ export function parseOpencodeEventLine(line: string): OpencodeParsedEvent {
       return { kind: 'stepFinish', sessionId, tokens, costUsd };
     }
     case 'error': {
-      const errorObj = (obj.error && typeof obj.error === 'object') ? (obj.error as Record<string, unknown>) : undefined;
-      const data = (errorObj?.data && typeof errorObj.data === 'object') ? (errorObj.data as Record<string, unknown>) : undefined;
-      const message = (typeof data?.message === 'string' && data.message)
-        || (typeof errorObj?.name === 'string' && errorObj.name)
-        || 'opencode run failed';
-      return { kind: 'error', sessionId, message: String(message) };
+      return { kind: 'error', sessionId, message: describeOpencodeError(obj), rawLine: trimmed.slice(0, OPENCODE_ERROR_RAW_LIMIT) };
     }
     case 'tool_use': {
       const tool = typeof part?.tool === 'string' ? part.tool : undefined;

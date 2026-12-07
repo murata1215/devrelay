@@ -221,7 +221,7 @@ test('devin カタログは各エイリアスの現在の解決先 family slug �
 // opencode CLI 統合サイクル（2026-12-02）+ モデルカタログ拡張サイクル（2026-12-03）: 14件とも
 // `opencode` メンバーによる実機疎通確認（`opencode run "1+1は？数字だけ答えて" -m <id> --format json`
 // で exit 0・応答取得）を経てから追加した（過去複数回「実機で試さずカタログに書いて事故った」規約のため）。
-test('opencode カタログは実機疎通確認済みの14件である', () => {
+test('opencode カタログは実機疎通確認済みの28件である', () => {
   const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
   const expected = [
     'opencode-go/glm-5.3-flash',
@@ -236,6 +236,20 @@ test('opencode カタログは実機疎通確認済みの14件である', () => 
     'opencode-go/qwen4-max',
     'opencode-go/minimax-m3.1-flash',
     'opencode-go/gemini-4-argon',
+    'opencode-go/kimi-k3',
+    'opencode-go/qwen3.8-max',
+    'opencode-go/glm-5.4',
+    'opencode-go/step-5',
+    'opencode-go/minimax-m4',
+    'opencode-go/hy4',
+    'opencode-go/mimo-v2.6-pro',
+    'opencode-go/qwen3.7-plus',
+    'opencode-go/minimax-m3',
+    'opencode-go/gpt-5.6-luna',
+    'opencode-go/subq-savant-1.4-free',
+    'opencode-go/deepseek-v4-pro',
+    'opencode-go/deepseek-v4.1-flash',
+    'opencode-go/longcat-2.5',
     'opencode/deepseek-v4.1-flash-free',
     'opencode/seaglass-alpha-free',
   ];
@@ -252,12 +266,11 @@ test('opencode カタログの ID は全て provider/model 形式（opencode-go/
   }
 });
 
-// モデルカタログ拡張サイクル（2026-12-03）: リージョン制限で実機疎通確認が失敗した3件
-// （認証エラーでもモデル不在エラーでもなく opencode.ai コンソールの組織設定起因、
-// detail は constants.ts の opencode カタログ直上コメント参照）は意図的にカタログへ入れない。
-test('opencode カタログにリージョン制限で疎通確認に失敗した3件を含めない', () => {
+// 学習データ利用の許可（opencode.ai コンソール設定）が無いと失敗するモデルは意図的に入れない。
+// 詳細は constants.ts の opencode カタログ直上コメント参照。
+test('opencode カタログに学習データ利用の許可が必要な4件を含めない', () => {
   const ids = AI_MODEL_CATALOG.opencode.map((m) => m.id);
-  for (const excluded of ['opencode-go/deepseek-v4.1-flash', 'opencode-go/deepseek-v4-pro', 'opencode-go/longcat-2.5']) {
+  for (const excluded of ['opencode-go/muse-spark-1.2-contributor', 'opencode-go/muse-spark-1.3-contributor', 'opencode-go/beam-contributor', 'opencode-go/iceman-contributor-free']) {
     assert.ok(!ids.includes(excluded), `リージョン制限で失敗したはずの ${excluded} が含まれている`);
   }
 });
