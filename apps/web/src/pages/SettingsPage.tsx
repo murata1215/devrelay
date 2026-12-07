@@ -1842,7 +1842,7 @@ export function SettingsPage() {
         <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4">AI Model Settings</h2>
         <p className="text-[var(--text-muted)] text-sm mb-4">
           Plan / Exec モードで使用する AI モデルのデフォルトを AI ツールごとに設定します。
-          チャットの <code className="px-1 rounded bg-[var(--input-bg)]">l</code> コマンドでも変更でき、同じ設定を共有します（後から変更した方が優先）。
+          チャットの <code className="px-1 rounded bg-[var(--input-bg)]">l me:…</code> でも変更でき、同じ設定を共有します（後から変更した方が優先）。プロジェクトやスレッドでモデルを固定している場合は、そちらが優先されます。
           候補にないモデル ID は「カスタム…」から自由入力できます。
         </p>
 

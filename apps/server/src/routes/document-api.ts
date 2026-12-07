@@ -29,6 +29,7 @@ import { resolveCrossTeamAccess } from '../services/cross-team-authz.js';
 import { buildCrossTeamDenyLog, isCrossAskIsolationEnabled, isPlanGateCapabilityCheckEnabled } from '../services/cross-team-guard.js';
 import { decideAskReadOnlyEnforcement } from '../services/ask-guard.js';
 import { decideCrossAskIsolation, buildCrossAskIsolationDenialMessage, buildCrossAskIsolationDenyLog } from '../services/cross-ask-isolation-rules.js';
+import { decideSharedInvestigation, isSharedInvestigationEnabled } from '../services/shared-investigation-rules.js';
 import { recordCrossTeamAudit } from '../services/cross-team-audit.js';
 import { countRecentCrossSessions } from '../services/cross-session-stats.js';
 
@@ -728,6 +729,21 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
       askStatePolicy = isolation.statePolicy ?? undefined;
     }
 
+    // 共用調査モードサイクル（2026-12-05）: cross-ask-runner.ts の同名ブロックと同じ判定
+    // （本エンドポイントは runCrossProjectAsk() を経由しないため個別に評価する）。
+    let askCrossBashAllow: string[] | undefined;
+    if (askAllowed.crossUser) {
+      const sharedInvestigation = decideSharedInvestigation({
+        envEnabled: isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION),
+        projectEnabled: targetProject.sharedInvestigation,
+        toolsRaw: targetProject.sharedInvestigationTools,
+        capabilityDeclared: agentHasCapability(targetProject.machine.id, 'cross-ask-shared-investigation'),
+      });
+      if (sharedInvestigation.bashAllowed) {
+        askCrossBashAllow = [...sharedInvestigation.rules];
+      }
+    }
+
     // ループ検出: 同一マシンから同一ターゲットへの直近5分以内の crossquery セッションが3回以上あれば拒否
     if (targetProject.machine.id === auth.machineId) {
       const recentCount = await prisma.session.count({
@@ -846,6 +862,8 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
         executorUserId,
         undefined, // timeoutMs: 既定（12時間）を維持
         askStatePolicy,
+        undefined, // agentScopeId: 本エンドポイントは resume 非対応（askStatePolicy は常に 'isolated' 固定）
+        askCrossBashAllow,
       );
 
       if (clientDisconnected) return;

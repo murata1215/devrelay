@@ -88,6 +88,8 @@ import {
 import { evaluateProjectOwnership } from './thread-api-guard.js';
 import { buildEphemeralSessionIdExclusion } from './thread-scope.js';
 import { runCrossProjectAsk } from './cross-ask-runner.js';
+import { isProjectAiEnabled, decideNewThreadAi, decideAiSwitchScope } from './project-ai-rules.js';
+import { isProjectModelEnabled, decideScopedModel, resolvePinValue } from './project-model-rules.js';
 import { isCrossAskResetEnabled } from './cross-team-guard.js';
 import { resetCrossAskMemory } from './cross-ask-reset.js';
 import { REVIEW_QUESTION_MAX_LENGTH, buildReviewQuestion, buildReconsiderPrompt, buildReviewStoredMessage } from './review-prompt.js';
@@ -304,7 +306,7 @@ export async function executeCommand(
       return handleProjectList(context);
 
     case 'select':
-      return handleSelect(command.number, context);
+      return handleSelect(command.number, context, command.scope);
 
     case 'status':
       return handleStatus(context);
@@ -355,10 +357,10 @@ export async function executeCommand(
       return getHelpText(lang, { platform: context.platform });
 
     case 'ai:list':
-      return handleAiList(context);
+      return handleAiList(context, command.scope);
 
     case 'ai:switch':
-      return handleAiSwitch(context, command.tool);
+      return handleAiSwitch(context, command.tool, command.scope);
 
     case 'handover:make':
       return handleHandoverMake(context);
@@ -370,10 +372,13 @@ export async function executeCommand(
       return handleHandoverPick(command.number, context);
 
     case 'model:list':
-      return handleModelList(context, command.tool);
+      return handleModelList(context, command.tool, command.scope);
 
     case 'model:set':
-      return handleModelSet(context, command.target, command.model, command.tool);
+      return handleModelSet(context, command.target, command.model, command.tool, command.legacy);
+
+    case 'model:pin':
+      return handleModelPin(context, command.scope, command.value);
 
     case 'ai:prompt':
       return handleAiPrompt(context, command.text, files, missedMessages);
@@ -479,7 +484,7 @@ async function handleProjectList(context: UserContext): Promise<string> {
   return tChat(lang, 'project.listHeader', { machine: context.currentMachineName ?? '', list });
 }
 
-async function handleSelect(number: number, context: UserContext): Promise<string> {
+async function handleSelect(number: number, context: UserContext, scope?: 'project' | 'thread'): Promise<string> {
   const lang: Language = context.language ?? DEFAULT_CHAT_LANGUAGE;
   const items = context.lastListItems;
   const listType = context.lastListType;
@@ -495,14 +500,30 @@ async function handleSelect(number: number, context: UserContext): Promise<strin
 
   const selectedId = items[index];
 
+  if (listType === 'model' || listType === 'model:thread') {
+    // 直前が `l` の一覧でも、`a <番号>`（scope 付き）は AI の選択として扱う
+    if (scope) return handleAiSwitchByNumber(context, number, scope);
+    return handleModelPin(context, listType === 'model' ? 'project' : 'thread', selectedId);
+  }
+
   if (listType === 'machine') {
     return handleMachineConnect(selectedId, context);
   } else if (listType === 'project') {
     return handleProjectConnect(selectedId, context);
   } else if (listType === 'recent') {
     return handleRecentConnect(selectedId, context);
-  } else if (listType === 'ai') {
-    return handleAiSwitch(context, selectedId);
+  } else if (listType === 'ai' || listType === 'ai:thread') {
+    // プロジェクト AI 選択サイクル（2026-12-06、追補 2026-12-07）: コマンド自身の scope を
+    // lastListType より常に優先する。`a!` の後に `a <number>`（scope:'project'）の短縮形を
+    // 使っても、直前の `a!` が残した lastListType='ai:thread' に引きずられてスレッド限定の
+    // ままになってしまうバグがあったため（`a <number>`/`a! <number>` は常に scope を明示し、
+    // 裸の番号だけが lastListType にフォールバックする設計に変更）。
+    const effectiveScope: 'thread' | undefined =
+      scope === 'thread' ? 'thread'
+      : scope === 'project' ? undefined
+      : listType === 'ai:thread' ? 'thread'
+      : undefined;
+    return handleAiSwitch(context, selectedId, effectiveScope);
   } else if (listType === 'handover') {
     return performHandover(context, selectedId);
   }
@@ -665,6 +686,10 @@ export async function handleProjectConnect(
       isResumed = true;
       effectiveAi = revived.aiTool;
     } else {
+      // プロジェクト AI 選択サイクル（2026-12-06）: 新スレッドの AI は `decideNewThreadAi()` が
+      // 単一情報源（既定ではプロジェクトの既定 AI = Project.defaultAi。キルスイッチ OFF 時のみ
+      // 従来どおり直近スレッドの aiTool を優先する）。`POST /api/threads`・MCP の各経路と
+      // 決め方を揃えるための変更（#307 時点ではこの経路だけが継承ロジックを持っていた）。
       const lastSession = await prisma.session.findFirst({
         where: {
           userId: user.id,
@@ -673,7 +698,11 @@ export async function handleProjectConnect(
         },
         orderBy: { startedAt: 'desc' },
       });
-      effectiveAi = lastSession?.aiTool || project.defaultAi;
+      effectiveAi = decideNewThreadAi({
+        projectDefaultAi: project.defaultAi,
+        lastSessionAiTool: lastSession?.aiTool ?? null,
+        enabled: isProjectAiEnabled(process.env.DEVRELAY_PROJECT_AI),
+      }).aiTool;
 
       sessionId = await createSession(
         user.id,
@@ -926,6 +955,7 @@ async function handleReview(context: UserContext): Promise<string> {
       project: {
         select: {
           id: true, name: true, path: true, defaultAi: true, terminalMode: true,
+          sharedInvestigation: true, sharedInvestigationTools: true,
           machine: { select: { id: true, name: true, displayName: true, status: true, userId: true } },
         },
       },
@@ -1834,19 +1864,58 @@ async function resolveContextModelTool(context: UserContext): Promise<ModelSelec
   return 'claude';
 }
 
+/** `a <番号>` を AI 一覧を取り直して適用する（直前の一覧がモデル一覧だった場合の経路） */
+async function handleAiSwitchByNumber(context: UserContext, number: number, scope: 'project' | 'thread'): Promise<string> {
+  const lang: Language = context.language ?? DEFAULT_CHAT_LANGUAGE;
+  if (!context.currentSessionId || !context.currentMachineId) {
+    return tChat(lang, 'common.notConnected');
+  }
+  const result = await getAiToolList(context.currentMachineId, context.currentSessionId);
+  const tool = result.available[number - 1];
+  if (!tool) return tChat(lang, 'select.outOfRange', { number, max: result.available.length });
+  return handleAiSwitch(context, tool, scope === 'thread' ? 'thread' : undefined);
+}
+
+/** 現在のスレッドと、そのプロジェクトのモデル固定の状態を読む（未接続・DB 失敗は null） */
+async function loadModelScope(context: UserContext) {
+  if (!context.currentSessionId) return null;
+  try {
+    return await prisma.session.findUnique({
+      where: { id: context.currentSessionId },
+      select: {
+        aiTool: true,
+        aiModel: true,
+        projectId: true,
+        project: { select: { defaultAi: true, aiModel: true, machine: { select: { userId: true } } } },
+      },
+    });
+  } catch (err) {
+    console.error('Failed to load model scope:', err);
+    return null;
+  }
+}
+
 /** AI モデル一覧 + 現在の設定を表示（#309: tool 省略時は現在セッションのツール、#372: 実効値+出所+ロック表示） */
-async function handleModelList(context: UserContext, tool?: ModelSelectableAiTool): Promise<string> {
-  const targetTool = tool ?? await resolveContextModelTool(context);
+async function handleModelList(context: UserContext, tool?: ModelSelectableAiTool, scope?: 'thread'): Promise<string> {
+  const scopedEnabled = isProjectModelEnabled(process.env.DEVRELAY_PROJECT_MODEL);
+  const current = scopedEnabled ? await loadModelScope(context) : null;
+  // `l` はプロジェクトの AI、`l!` はこのスレッドの AI の一覧を出す（番号指定の対象と一致させる）
+  const scopeTool = current ? (scope === 'thread' ? current.aiTool : current.project.defaultAi) : undefined;
+  const targetTool = tool
+    ?? (scopeTool && isModelSelectableAiTool(scopeTool) ? scopeTool : await resolveContextModelTool(context));
   const toolLabel = AI_TOOL_NAMES[targetTool] || targetTool;
   const catalog = AI_MODEL_CATALOG[targetTool];
 
+  // Discord/Telegram の context.userId はチャット側の ID のため、設定の読み書きは DB の User.id で行う
+  const userId = (await resolveDbUserId(context)) ?? context.userId;
+
   const planKey = modelSettingKey(targetTool, 'plan');
   const execKey = modelSettingKey(targetTool, 'exec');
-  const planUserValue = (await getUserSetting(context.userId, planKey)) || undefined;
-  const execUserValue = (await getUserSetting(context.userId, execKey)) || undefined;
+  const planUserValue = (await getUserSetting(userId, planKey)) || undefined;
+  const execUserValue = (await getUserSetting(userId, execKey)) || undefined;
 
   // #372: 組織AIデフォルトとの合成後の実効値・出所を求める
-  const { orgDefaults, canOverride } = await resolveOrgAiContext(context.userId);
+  const { orgDefaults, canOverride } = await resolveOrgAiContext(userId);
   const planEffective = decideEffectiveModel({ userValue: planUserValue, orgDefault: orgDefaults[planKey], canOverride });
   const execEffective = decideEffectiveModel({ userValue: execUserValue, orgDefault: orgDefaults[execKey], canOverride });
 
@@ -1862,6 +1931,30 @@ async function handleModelList(context: UserContext, tool?: ModelSelectableAiToo
   const execWarning = isKnownModel(execModel) ? '' : ' ⚠️ カタログ外（廃止・改名の可能性）';
 
   const lines = [`🧠 **${toolLabel} モデル設定**\n`];
+  if (current) {
+    const pinned = decideScopedModel({
+      enabled: true,
+      resolvedAiTool: current.aiTool,
+      sessionAiTool: current.aiTool,
+      sessionModel: current.aiModel,
+      projectAiTool: current.project.defaultAi,
+      projectModel: current.project.aiModel,
+    });
+    // 組織ロック中の人には固定が効かない（agent-manager の解決と同じ扱い）
+    const locked = pinned
+      && (await isAiSettingLocked(userId, modelSettingKey(current.aiTool as ModelSelectableAiTool, 'plan'), process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS));
+    if (pinned && !locked) {
+      lines.push(`このスレッドで使うモデル: **${pinned.model}**（${pinned.source === 'thread' ? '🧵 このスレッドで固定' : '📌 プロジェクトで固定'}）`);
+    } else {
+      lines.push('このスレッドで使うモデル: 下の個人設定（👤）に従います');
+    }
+    lines.push(`📌 プロジェクト: ${current.project.aiModel ?? '(固定なし)'}`);
+    lines.push(`🧵 このスレッド: ${current.aiModel ?? '(固定なし)'}`);
+    if (current.project.aiModel && current.aiTool !== current.project.defaultAi) {
+      lines.push(`⚠️ このスレッドの AI（${AI_TOOL_NAMES[current.aiTool] || current.aiTool}）はプロジェクトの AI と違うため、プロジェクトの固定は使われません`);
+    }
+    lines.push('\n👤 個人設定');
+  }
   lines.push(`Plan: **${planModel}**${planWarning}${sourceLabel(planEffective.source)}`);
   lines.push(`Exec: **${execModel}**${execWarning}${sourceLabel(execEffective.source)}\n`);
   if (!canOverride) {
@@ -1882,19 +1975,93 @@ async function handleModelList(context: UserContext, tool?: ModelSelectableAiToo
   }
 
   lines.push('**候補モデル**（カタログ外の ID も指定可能）:');
-  for (const m of catalog) {
-    lines.push(`  \`${m.id}\` — ${m.name}（${m.description}）`);
+  // 番号で固定できるのは、接続中でツール指定なしの一覧のときだけ
+  const numbered = !!current && !tool;
+  catalog.forEach((m, i) => {
+    lines.push(`  ${numbered ? `${i + 1}. ` : ''}\`${m.id}\` — ${m.name}（${m.description}）`);
+  });
+  if (numbered) {
+    await updateUserContext(context.userId, context.platform, context.chatId, {
+      lastListType: scope === 'thread' ? 'model:thread' : 'model',
+      lastListItems: catalog.map((m) => m.id),
+    });
   }
   lines.push('\n**設定方法:**');
-  lines.push(`\`l sonnet\` — 現在のツール（${toolLabel}）の Plan/Exec 両方を変更`);
-  lines.push('`l plan:haiku` / `l exec:opus` — 現在のツールの片方のみ変更');
-  lines.push('`l codex` — Codex CLI の設定を表示');
-  lines.push('`l codex:plan:gpt-5.6-terra` — ツールを明示して変更');
+  if (scopedEnabled) {
+    lines.push('`l 3` / `l <モデル>` — このプロジェクトのモデルを固定');
+    lines.push('`l! 3` / `l! <モデル>` — このスレッドだけ固定');
+    lines.push('`l off` / `l! off` — 固定を解除');
+    lines.push(`\`l me:<モデル>\` / \`l me:plan:<モデル>\` — 個人設定（${toolLabel}）を変更`);
+    lines.push('`l codex` — Codex CLI の設定を表示');
+  } else {
+    lines.push(`\`l sonnet\` — 現在のツール（${toolLabel}）の Plan/Exec 両方を変更`);
+    lines.push('`l plan:haiku` / `l exec:opus` — 現在のツールの片方のみ変更');
+    lines.push('`l codex` — Codex CLI の設定を表示');
+    lines.push('`l codex:plan:gpt-5.6-terra` — ツールを明示して変更');
+  }
   return lines.join('\n');
 }
 
+/**
+ * プロジェクトモデル固定サイクル（2026-12-07）: `l <値>`（project）/ `l! <値>`（thread）。
+ * value=null は固定解除。plan/exec は区別しない。
+ */
+async function handleModelPin(context: UserContext, scope: 'project' | 'thread', value: string | null): Promise<string> {
+  const lang: Language = context.language ?? DEFAULT_CHAT_LANGUAGE;
+  const current = await loadModelScope(context);
+  if (!current || !context.currentSessionId) return tChat(lang, 'common.notConnected');
+
+  const dbUserId = await resolveDbUserId(context);
+  if (scope === 'project' && current.project.machine.userId !== dbUserId) {
+    return '❌ プロジェクトのモデルは持ち主だけが変更できます';
+  }
+
+  const aiTool = scope === 'thread' ? current.aiTool : current.project.defaultAi;
+  const toolLabel = AI_TOOL_NAMES[aiTool] || aiTool;
+  if (!isModelSelectableAiTool(aiTool)) return `❌ ${toolLabel} はモデル指定に対応していません`;
+
+  for (const mode of ['plan', 'exec'] as const) {
+    if (await isAiSettingLocked(dbUserId ?? context.userId, modelSettingKey(aiTool, mode), process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) {
+      return `🔒 ${toolLabel} のモデル設定は組織管理者によりロックされています。変更するには管理者に個別許可を依頼してください。`;
+    }
+  }
+
+  let model: string | null = null;
+  let warning = '';
+  if (value !== null) {
+    const resolved = resolvePinValue(value, AI_MODEL_CATALOG[aiTool].map((m) => m.id));
+    if (!resolved.ok) {
+      if (resolved.reason === 'ambiguous') {
+        return `❌ \`${value}\` は複数のモデルに一致します:\n${(resolved.candidates ?? []).map((id) => `  \`${id}\``).join('\n')}`;
+      }
+      if (resolved.reason === 'outOfRange') return `❌ ${value} 番のモデルはありません（\`l\` で一覧を確認してください）`;
+      if (resolved.reason === 'scopedSyntax') return '❌ 固定はモデル名だけを指定します（plan/exec の区別はありません）。個人設定の変更は `l me:…` です';
+      return `❌ モデル ID に使用できない文字が含まれています: \`${value}\``;
+    }
+    model = resolved.model;
+    if (!resolved.inCatalog) warning = `\n⚠️ ${toolLabel} の一覧に無い ID です（打ち間違いでないか確認してください）`;
+  }
+
+  if (scope === 'thread') {
+    await prisma.session.update({ where: { id: context.currentSessionId }, data: { aiModel: model } });
+    return model
+      ? `🧵 このスレッドだけ ${toolLabel} のモデルを \`${model}\` に固定しました${warning}`
+      : '🧵 このスレッドのモデル固定を解除しました（プロジェクト → 個人設定の順で決まります）';
+  }
+
+  await prisma.project.update({ where: { id: current.projectId }, data: { aiModel: model } });
+  // `a` が今のスレッドも揃えるのと同じく、今のスレッドの固定は外してプロジェクトに従わせる
+  await prisma.session.update({ where: { id: context.currentSessionId }, data: { aiModel: null } });
+  const threadNote = current.aiTool !== aiTool
+    ? `\n⚠️ このスレッドの AI は ${AI_TOOL_NAMES[current.aiTool] || current.aiTool} のため、このスレッドには効きません（\`a\` で揃えられます）`
+    : '';
+  return model
+    ? `📌 このプロジェクトの ${toolLabel} のモデルを \`${model}\` に固定しました${warning}${threadNote}`
+    : '📌 このプロジェクトのモデル固定を解除しました（個人設定に従います）';
+}
+
 /** AI モデルを設定する（#309: tool 省略時は現在セッションのツール、#372: 組織ロック時は拒否） */
-async function handleModelSet(context: UserContext, target: 'both' | 'plan' | 'exec', model: string, tool?: ModelSelectableAiTool): Promise<string> {
+async function handleModelSet(context: UserContext, target: 'both' | 'plan' | 'exec', model: string, tool?: ModelSelectableAiTool, legacy?: boolean): Promise<string> {
   const targetTool = tool ?? await resolveContextModelTool(context);
   const toolLabel = AI_TOOL_NAMES[targetTool] || targetTool;
   const catalog = AI_MODEL_CATALOG[targetTool];
@@ -1904,12 +2071,14 @@ async function handleModelSet(context: UserContext, target: 'both' | 'plan' | 'e
     return `❌ モデル ID に使用できない文字が含まれています: \`${model}\``;
   }
 
+  const userId = (await resolveDbUserId(context)) ?? context.userId;
+
   // #372: 組織AIデフォルトでロックされている場合は変更を拒否する
   const planKey = modelSettingKey(targetTool, 'plan');
   const execKey = modelSettingKey(targetTool, 'exec');
   const keysToCheck = target === 'both' ? [planKey, execKey] : [target === 'plan' ? planKey : execKey];
   for (const key of keysToCheck) {
-    if (await isAiSettingLocked(context.userId, key, process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) {
+    if (await isAiSettingLocked(userId, key, process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) {
       return `🔒 ${toolLabel} のモデル設定は組織管理者によりロックされています。変更するには管理者に個別許可を依頼してください。`;
     }
   }
@@ -1920,18 +2089,19 @@ async function handleModelSet(context: UserContext, target: 'both' | 'plan' | 'e
   const warning = matched ? '' : `\n⚠️ カタログ外の ID です（新モデル等で意図的な場合は無視してください）`;
 
   if (target === 'both' || target === 'plan') {
-    await setUserSetting(context.userId, modelSettingKey(targetTool, 'plan'), modelId);
+    await setUserSetting(userId, modelSettingKey(targetTool, 'plan'), modelId);
   }
   if (target === 'both' || target === 'exec') {
-    await setUserSetting(context.userId, modelSettingKey(targetTool, 'exec'), modelId);
+    await setUserSetting(userId, modelSettingKey(targetTool, 'exec'), modelId);
   }
 
   const targetLabel = target === 'both' ? 'Plan/Exec' : target === 'plan' ? 'Plan' : 'Exec';
   const displayName = matched?.name ?? modelId;
-  return `✅ ${toolLabel} の ${targetLabel} モデルを **${displayName}** (\`${modelId}\`) に変更しました${warning}`;
+  const legacyHint = legacy ? '\nℹ️ 個人設定の変更は今後 `l me:…` を使ってください（`l <モデル>` はプロジェクトの固定です）' : '';
+  return `✅ 個人設定: ${toolLabel} の ${targetLabel} モデルを **${displayName}** (\`${modelId}\`) に変更しました${warning}${legacyHint}`;
 }
 
-async function handleAiList(context: UserContext): Promise<string> {
+async function handleAiList(context: UserContext, scope?: 'thread'): Promise<string> {
   const lang: Language = context.language ?? DEFAULT_CHAT_LANGUAGE;
   if (!context.currentSessionId || !context.currentMachineId) {
     return tChat(lang, 'common.notConnectedGuide');
@@ -1944,27 +2114,39 @@ async function handleAiList(context: UserContext): Promise<string> {
       return tChat(lang, 'ai.noTools');
     }
 
+    // プロジェクト AI 選択サイクル（2026-12-06）: `(default)` は Agent の機体既定（config.aiTools.default）
+    // であり「プロジェクトの席」ではないため、別の印（プロジェクトの既定 AI）を出す。
+    const session = await prisma.session.findUnique({
+      where: { id: context.currentSessionId },
+      select: { project: { select: { defaultAi: true } } },
+    });
+    const projectDefaultAi = session?.project?.defaultAi;
+
     const list = result.available.map((tool, i) => {
       const name = AI_TOOL_NAMES[tool] || tool;
       const current = tool === result.currentTool ? ' ✓' : '';
       const defaultMark = tool === result.defaultTool ? ' (default)' : '';
-      return `${i + 1}. ${name}${current}${defaultMark}`;
+      const projectMark = tool === projectDefaultAi ? tChat(lang, 'ai.projectDefaultMark') : '';
+      return `${i + 1}. ${name}${current}${defaultMark}${projectMark}`;
     }).join('\n');
 
     // Update context for number selection
+    // プロジェクト AI 選択サイクル（2026-12-06）: scope='thread'（`a!`）のときは `lastListType` を
+    // 'ai:thread' にして、番号選択（handleSelect）でスレッド限定の切り替えに分岐させる
     await updateUserContext(context.userId, context.platform, context.chatId, {
-      lastListType: 'ai',
+      lastListType: scope === 'thread' ? 'ai:thread' : 'ai',
       lastListItems: result.available
     });
 
-    return tChat(lang, 'ai.listHeader', { list });
+    const scopeHint = scope === 'thread' ? tChat(lang, 'ai.scopeHintThread') : tChat(lang, 'ai.scopeHintProject');
+    return tChat(lang, 'ai.listHeader', { list, scopeHint });
   } catch (err) {
     console.error('Failed to get AI tool list:', err);
     return tChat(lang, 'ai.listFailed');
   }
 }
 
-async function handleAiSwitch(context: UserContext, tool: string): Promise<string> {
+async function handleAiSwitch(context: UserContext, tool: string, scope?: 'thread'): Promise<string> {
   const lang: Language = context.language ?? DEFAULT_CHAT_LANGUAGE;
   if (!context.currentSessionId || !context.currentMachineId) {
     return tChat(lang, 'common.notConnected');
@@ -1974,6 +2156,12 @@ async function handleAiSwitch(context: UserContext, tool: string): Promise<strin
     const result = await switchAiTool(context.currentMachineId, context.currentSessionId, tool as any);
 
     if (result.success) {
+      // AI が変わるスレッドのモデル固定は外す（別の AI のモデル ID を渡さないため）
+      await prisma.session.updateMany({
+        where: { id: context.currentSessionId, aiTool: { not: tool } },
+        data: { aiModel: null }
+      });
+
       // Update session's aiTool in DB
       const updatedSession = await prisma.session.update({
         where: { id: context.currentSessionId },
@@ -1981,19 +2169,25 @@ async function handleAiSwitch(context: UserContext, tool: string): Promise<strin
         select: { projectId: true }
       });
 
-      // #307: プロジェクトの既定 AI ツールも更新する。
-      // これをしないと、次回このプロジェクトに新規セッションで接続した際
-      // （Agent 切断→再接続等）に `a` で選んだツールが失われ project.defaultAi に戻ってしまう。
-      // ask/teamexec/MCP 経由の実行も project.defaultAi を参照するため、ここで揃えておく。
-      await prisma.project.update({
-        where: { id: updatedSession.projectId },
-        data: { defaultAi: tool }
-      }).catch((err) => {
-        console.error('Failed to update project.defaultAi:', err);
-      });
+      // プロジェクト AI 選択サイクル（2026-12-06）: `a`（scope='project'、既定）はプロジェクトの既定
+      // AI ツールも更新する（#307。次回このプロジェクトに新規セッションで接続した際に `a` で選んだ
+      // ツールが失われず、ask/teamexec/MCP 経由の実行も揃う）。`a!`（scope='thread'）はこのスレッドの
+      // aiTool だけを変え、プロジェクトの既定は変えない。
+      const { writeProjectDefault } = decideAiSwitchScope({ scope });
+      if (writeProjectDefault) {
+        // AI が実際に変わるときだけ、プロジェクトのモデル固定も外す
+        await prisma.project.updateMany({
+          where: { id: updatedSession.projectId, defaultAi: { not: tool } },
+          data: { defaultAi: tool, aiModel: null }
+        }).catch((err) => {
+          console.error('Failed to update project.defaultAi:', err);
+        });
+      }
 
       const name = AI_TOOL_NAMES[tool] || tool;
-      return tChat(lang, 'ai.switched', { name });
+      return writeProjectDefault
+        ? tChat(lang, 'ai.switched', { name })
+        : tChat(lang, 'ai.switchedThreadOnly', { name });
     } else {
       return tChat(lang, 'ai.switchFailed', { error: result.error || tChat(lang, 'ai.unknownError') });
     }

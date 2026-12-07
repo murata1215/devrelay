@@ -31,6 +31,7 @@ import {
 import { buildCrossAskContextPrefix, CROSS_ASK_CONTEXT_PREFIX_TURNS, type CrossAskHistoryMessage } from './cross-ask-rules.js';
 import { isCrossTeamChatContextEnabled, isCrossAskIsolationEnabled, isCrossAskResumeEnabled, isCrossAskResetEnabled, isPlanGateCapabilityCheckEnabled } from './cross-team-guard.js';
 import { decideCrossAskIsolation, buildCrossAskIsolationDenialMessage, buildCrossAskIsolationDenyLog } from './cross-ask-isolation-rules.js';
+import { decideSharedInvestigation, isSharedInvestigationEnabled } from './shared-investigation-rules.js';
 import {
   buildCrossAskScopeIdBase,
   buildCrossAskScopeId,
@@ -57,6 +58,10 @@ export interface CrossAskTargetProject {
   terminalMode: boolean;
   machine: { id: string; name: string; displayName: string | null; status: string; userId: string };
   crossTeam?: { teamId: string; grantId: string };
+  /** 共用調査モードサイクル（2026-12-05）: `Project.sharedInvestigation` */
+  sharedInvestigation: boolean;
+  /** 共用調査モードサイクル: `Project.sharedInvestigationTools` */
+  sharedInvestigationTools: string | null;
 }
 
 export interface RunCrossProjectAskInput {
@@ -207,6 +212,23 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
       };
     }
     crossAskStatePolicy = isolation.statePolicy ?? undefined;
+  }
+
+  // 共用調査モードサイクル（2026-12-05）: クロスユーザー ask に限り、所有者が明示列挙した
+  // Bash コマンドの許可リストを決定する。isolation が denied の場合はここに到達しないため、
+  // 必ず isolation.allowed（= ask 自体が通る）の後でのみ評価する。1つでも条件を欠けば
+  // undefined のまま（Agent 側は従来どおり Read/Grep/Glob のみに縮退する）。
+  let crossAskBashAllow: string[] | undefined;
+  if (isCrossUser) {
+    const sharedInvestigation = decideSharedInvestigation({
+      envEnabled: isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION),
+      projectEnabled: targetProject.sharedInvestigation,
+      toolsRaw: targetProject.sharedInvestigationTools,
+      capabilityDeclared: agentHasCapability(targetProject.machine.id, 'cross-ask-shared-investigation'),
+    });
+    if (sharedInvestigation.bashAllowed) {
+      crossAskBashAllow = [...sharedInvestigation.rules];
+    }
   }
 
   // サイクルC3a-1: 明示リセット（`CrossAskReset.resetAt`）の読み取り。キルスイッチ OFF
@@ -419,6 +441,7 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
       ASK_ANSWER_TIMEOUT_MS,
       crossAskStatePolicy,
       resumeAgentScopeId,
+      crossAskBashAllow,
     );
 
     await prisma.session.update({

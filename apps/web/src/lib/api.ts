@@ -224,12 +224,26 @@ export interface MachineProjectSettingsItem {
   terminalMode: boolean;
   sandboxEnabled: boolean;
   replySummaryEnabled: boolean;
+  /** 共用調査モードサイクル（2026-12-05） */
+  sharedInvestigation: boolean;
+  /** 改行区切りの `Bash(cmd *)` 形式ルール文字列（空文字 = 未設定） */
+  sharedInvestigationTools: string;
+  /** プロジェクト AI 選択サイクル（2026-12-06）: このプロジェクトの既定 AI（= 新しいスレッドの AI）。 */
+  defaultAi: string;
+  /** プロジェクトモデル固定サイクル（2026-12-07）: 固定モデル ID（null = 個人設定に従う） */
+  aiModel?: string | null;
 }
 
 export interface MachineProjectSettings {
+  /** プロジェクトモデル固定サイクル（2026-12-07）: DEVRELAY_PROJECT_MODEL が有効か（無効なら列を出さない） */
+  projectModelEnabled?: boolean;
   sandboxSupported: boolean;
   sandboxReason: 'ok' | 'offline' | 'unsupported';
   replySummaryKeyConfigured: boolean;
+  /** 共用調査モードサイクル（2026-12-05）: 宛先 Agent が cross-ask-shared-investigation capability を申告しているか */
+  sharedInvestigationSupported: boolean;
+  /** プロジェクト AI 選択サイクル（2026-12-06）: マシン単位で選べる AI 一覧（Agent 未接続なら空配列） */
+  availableAiTools: string[];
   projects: MachineProjectSettingsItem[];
 }
 
@@ -356,6 +370,26 @@ export const projects = {
   /** プロジェクト設定サイクル（2026-12-05）: 要約スイッチを更新 */
   async setReplySummaryEnabled(projectId: string, replySummaryEnabled: boolean): Promise<{ success: boolean; replySummaryEnabled: boolean }> {
     return request('PUT', `/projects/${projectId}/reply-summary`, { replySummaryEnabled });
+  },
+
+  /** 共用調査モードサイクル（2026-12-05）: トグルを更新 */
+  async setSharedInvestigation(projectId: string, sharedInvestigation: boolean): Promise<{ success: boolean; sharedInvestigation: boolean }> {
+    return request('PUT', `/projects/${projectId}/shared-investigation`, { sharedInvestigation });
+  },
+
+  /** プロジェクト AI 選択サイクル（2026-12-06）: プロジェクトの既定 AI（= 新しいスレッドの AI）を更新 */
+  async setDefaultAi(projectId: string, defaultAi: string): Promise<{ success: boolean; defaultAi: string }> {
+    return request('PUT', `/projects/${projectId}/default-ai`, { defaultAi });
+  },
+
+  /** プロジェクトモデル固定サイクル（2026-12-07）: プロジェクトのモデル固定を更新（null で解除） */
+  async setAiModel(projectId: string, aiModel: string | null): Promise<{ success: boolean; aiModel: string | null }> {
+    return request('PUT', `/projects/${projectId}/ai-model`, { aiModel });
+  },
+
+  /** 共用調査モードサイクル（2026-12-05）: 許可コマンドルール（改行区切りの Bash(cmd *) 形式）を更新 */
+  async setSharedInvestigationTools(projectId: string, sharedInvestigationTools: string): Promise<{ success: boolean; sharedInvestigationTools: string }> {
+    return request('PUT', `/projects/${projectId}/shared-investigation`, { sharedInvestigationTools });
   },
 
   /** エージェントにプロジェクト概要を聞いて保存 */

@@ -1,5 +1,5 @@
 import { apiUrl } from '../lib/base';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { machines, projects as projectsApi } from '../lib/api';
 import type { Machine, MachineCreateResponse, MachineProjectSettings } from '../lib/api';
@@ -18,6 +18,11 @@ import { buildInstallCommand, resolvePatHint } from '../lib/install-command-rule
 import { buildProjectSettingRows } from '../lib/project-settings-rules';
 import type { ProjectSettingToggleCell } from '../lib/project-settings-rules';
 import type { TranslationKey } from '../i18n/messages';
+import { AI_TOOL_NAMES, AI_MODEL_CATALOG } from '@devrelay/shared';
+
+// プロジェクト AI 選択サイクル（2026-12-06）: AI セレクトの選択肢プールに使う既知の全 AI ツール名
+// （`AI_TOOL_NAMES` のキー一覧）。モジュールスコープで 1 回だけ計算する。
+const KNOWN_AI_TOOLS = Object.keys(AI_TOOL_NAMES);
 
 export function MachinesPage() {
   const { t } = useLanguage();
@@ -109,6 +114,10 @@ export function MachinesPage() {
   const [projectSettingsLoading, setProjectSettingsLoading] = useState(false);
   // 保存中のセルを `${projectId}:${field}` キーで管理（二重クリック防止・個別にグレーアウトするため）
   const [projectSettingSaving, setProjectSettingSaving] = useState<Set<string>>(new Set());
+  // 共用調査モードサイクル（2026-12-05）: 許可コマンドルールの編集中プロジェクト（1件のみ同時編集可）
+  const [sharedInvestigationEditingId, setSharedInvestigationEditingId] = useState<string | null>(null);
+  const [sharedInvestigationDraft, setSharedInvestigationDraft] = useState('');
+  const [sharedInvestigationSaving, setSharedInvestigationSaving] = useState(false);
 
   // チャットヘッダーの ⚙ から /machines?settings=<machineId> で遷移してきたとき、
   // 一覧ロード後に該当マシンの Agent Settings モーダルを自動で開く
@@ -324,7 +333,7 @@ export function MachinesPage() {
    */
   const handleToggleProjectSetting = async (
     projectId: string,
-    field: 'terminal' | 'sandbox' | 'summary',
+    field: 'terminal' | 'sandbox' | 'summary' | 'sharedInvestigation',
     currentValue: boolean
   ) => {
     const savingKey = `${projectId}:${field}`;
@@ -340,6 +349,7 @@ export function MachinesPage() {
           if (p.id !== projectId) return p;
           if (field === 'terminal') return { ...p, terminalMode: newValue };
           if (field === 'sandbox') return { ...p, sandboxEnabled: newValue };
+          if (field === 'sharedInvestigation') return { ...p, sharedInvestigation: newValue };
           return { ...p, replySummaryEnabled: newValue };
         }),
       };
@@ -348,6 +358,7 @@ export function MachinesPage() {
     try {
       if (field === 'terminal') await projectsApi.setTerminalMode(projectId, newValue);
       else if (field === 'sandbox') await projectsApi.setSandboxEnabled(projectId, newValue);
+      else if (field === 'sharedInvestigation') await projectsApi.setSharedInvestigation(projectId, newValue);
       else await projectsApi.setReplySummaryEnabled(projectId, newValue);
     } catch (err) {
       // 失敗時（Sandbox 非対応の 409 含む）はロールバック
@@ -359,6 +370,7 @@ export function MachinesPage() {
             if (p.id !== projectId) return p;
             if (field === 'terminal') return { ...p, terminalMode: currentValue };
             if (field === 'sandbox') return { ...p, sandboxEnabled: currentValue };
+            if (field === 'sharedInvestigation') return { ...p, sharedInvestigation: currentValue };
             return { ...p, replySummaryEnabled: currentValue };
           }),
         };
@@ -370,6 +382,112 @@ export function MachinesPage() {
         next.delete(savingKey);
         return next;
       });
+    }
+  };
+
+  /** プロジェクトモデル固定サイクル（2026-12-07）: 「モデル」セレクト。'' は固定なし（個人設定に従う） */
+  const handleChangeAiModel = async (projectId: string, currentValue: string, newValue: string) => {
+    if (newValue === currentValue) return;
+    const savingKey = `${projectId}:model`;
+    if (projectSettingSaving.has(savingKey)) return;
+    const apply = (value: string) =>
+      setProjectSettings((prev) => prev && {
+        ...prev,
+        projects: prev.projects.map((p) => (p.id === projectId ? { ...p, aiModel: value || null } : p)),
+      });
+
+    setProjectSettingSaving((prev) => new Set(prev).add(savingKey));
+    apply(newValue);
+    try {
+      await projectsApi.setAiModel(projectId, newValue || null);
+    } catch (err) {
+      apply(currentValue);
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectSettingSaving((prev) => {
+        const next = new Set(prev);
+        next.delete(savingKey);
+        return next;
+      });
+    }
+  };
+
+  /**
+   * プロジェクト AI 選択サイクル（2026-12-06）: Agent Settings モーダル「プロジェクト設定」の
+   * 「AI」セレクト。`handleToggleProjectSetting` と同じ楽観更新 → PUT → 失敗時ロールバックの方針
+   * だが、対象がブール値ではなく文字列のため別関数にする。
+   */
+  const handleChangeDefaultAi = async (projectId: string, currentValue: string, newValue: string) => {
+    if (newValue === currentValue) return;
+    // AI を変えるとモデル固定はサーバー側で外れる。失敗時に戻せるよう控えておく
+    const previousModel = projectSettings?.projects.find((p) => p.id === projectId)?.aiModel ?? null;
+    const savingKey = `${projectId}:ai`;
+    if (projectSettingSaving.has(savingKey)) return;
+
+    setProjectSettingSaving((prev) => new Set(prev).add(savingKey));
+    setProjectSettings((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        projects: prev.projects.map((p) => (p.id === projectId ? { ...p, defaultAi: newValue, aiModel: null } : p)),
+      };
+    });
+
+    try {
+      await projectsApi.setDefaultAi(projectId, newValue);
+    } catch (err) {
+      setProjectSettings((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          projects: prev.projects.map((p) => (p.id === projectId ? { ...p, defaultAi: currentValue, aiModel: previousModel } : p)),
+        };
+      });
+      console.error('Failed to update project defaultAi:', err);
+    } finally {
+      setProjectSettingSaving((prev) => {
+        const next = new Set(prev);
+        next.delete(savingKey);
+        return next;
+      });
+    }
+  };
+
+  /**
+   * 共用調査モードサイクル（2026-12-05）: 許可コマンドルール（textarea）の編集開始・保存・キャンセル。
+   * トグルとは別枠（複数行テキストのため `handleToggleProjectSetting` の楽観更新方式ではなく、
+   * 明示的な「編集 → 保存」の2段階にする）。
+   */
+  const handleStartEditSharedInvestigationTools = (projectId: string, currentTools: string) => {
+    setSharedInvestigationEditingId(projectId);
+    setSharedInvestigationDraft(currentTools);
+  };
+
+  const handleCancelEditSharedInvestigationTools = () => {
+    setSharedInvestigationEditingId(null);
+    setSharedInvestigationDraft('');
+  };
+
+  const handleSaveSharedInvestigationTools = async (projectId: string) => {
+    if (sharedInvestigationSaving) return;
+    setSharedInvestigationSaving(true);
+    try {
+      const result = await projectsApi.setSharedInvestigationTools(projectId, sharedInvestigationDraft);
+      setProjectSettings((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.id === projectId ? { ...p, sharedInvestigationTools: result.sharedInvestigationTools } : p
+          ),
+        };
+      });
+      setSharedInvestigationEditingId(null);
+      setSharedInvestigationDraft('');
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to update allowed commands');
+    } finally {
+      setSharedInvestigationSaving(false);
     }
   };
 
@@ -1001,57 +1119,161 @@ export function MachinesPage() {
                       <thead className="sticky top-0 bg-[var(--bg-base)]">
                         <tr className="text-left text-[var(--text-faint)] text-xs">
                           <th className="px-3 py-2 font-normal">{t('agentSettings.projectColumn')}</th>
+                          <th className="px-3 py-2 font-normal text-center">{t('agentSettings.aiColumn')}</th>
+                          {projectSettings.projectModelEnabled && (
+                            <th className="px-3 py-2 font-normal text-center">{t('agentSettings.modelColumn')}</th>
+                          )}
                           <th className="px-3 py-2 font-normal text-center">{t('chat.terminal')}</th>
                           <th className="px-3 py-2 font-normal text-center">{t('chat.sandbox')}</th>
                           <th className="px-3 py-2 font-normal text-center">{t('chat.replySummary')}</th>
+                          <th className="px-3 py-2 font-normal text-center">{t('chat.sharedInvestigation')}</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {buildProjectSettingRows(projectSettings).map((row) => {
+                        {buildProjectSettingRows({ ...projectSettings, knownAiTools: KNOWN_AI_TOOLS, modelCatalog: AI_MODEL_CATALOG }).map((row) => {
                           /**
                            * トグル1セル分のレンダリング。Tailwind はビルド時に静的スキャンでクラス名を
                            * 抽出するため、`peer-checked:bg-...` を実行時の変数補間で組み立てると（例:
                            * `peer-checked:${color}`）本番ビルドに含まれず無色になる。色クラスは必ず
                            * 呼び出し側でリテラル文字列として渡す（ChatPage.tsx の既存トグルと同じ方針）。
                            */
-                          const renderCell = <TitleKey extends TranslationKey>(
-                            field: 'terminal' | 'sandbox' | 'summary',
+                          const renderToggleLabel = <TitleKey extends TranslationKey>(
+                            field: 'terminal' | 'sandbox' | 'summary' | 'sharedInvestigation',
                             cell: ProjectSettingToggleCell<TitleKey>,
                             trackClassName: string
                           ) => {
                             const savingKey = `${row.projectId}:${field}`;
                             const saving = projectSettingSaving.has(savingKey);
                             return (
-                              <td key={field} className="px-3 py-2 text-center">
-                                <label
-                                  className={`inline-flex ${cell.clickable && !saving ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}
-                                  title={t(cell.titleKey)}
-                                >
-                                  <div className="relative">
-                                    <input
-                                      type="checkbox"
-                                      checked={cell.enabled}
-                                      disabled={!cell.clickable || saving}
-                                      onChange={() => handleToggleProjectSetting(row.projectId, field, cell.enabled)}
-                                      className="sr-only peer"
-                                    />
-                                    <div className={trackClassName}></div>
-                                    <div className="absolute left-[2px] top-[2px] bg-white w-4 h-4 rounded-full transition-transform peer-checked:translate-x-4"></div>
-                                  </div>
-                                </label>
-                              </td>
+                              <label
+                                className={`inline-flex ${cell.clickable && !saving ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}
+                                title={t(cell.titleKey)}
+                              >
+                                <div className="relative">
+                                  <input
+                                    type="checkbox"
+                                    checked={cell.enabled}
+                                    disabled={!cell.clickable || saving}
+                                    onChange={() => handleToggleProjectSetting(row.projectId, field, cell.enabled)}
+                                    className="sr-only peer"
+                                  />
+                                  <div className={trackClassName}></div>
+                                  <div className="absolute left-[2px] top-[2px] bg-white w-4 h-4 rounded-full transition-transform peer-checked:translate-x-4"></div>
+                                </div>
+                              </label>
                             );
                           };
 
+                          const renderCell = <TitleKey extends TranslationKey>(
+                            field: 'terminal' | 'sandbox' | 'summary' | 'sharedInvestigation',
+                            cell: ProjectSettingToggleCell<TitleKey>,
+                            trackClassName: string
+                          ) => (
+                            <td key={field} className="px-3 py-2 text-center">
+                              {renderToggleLabel(field, cell, trackClassName)}
+                            </td>
+                          );
+
+                          const isEditingTools = sharedInvestigationEditingId === row.projectId;
+
                           return (
-                            <tr key={row.projectId} className="border-t border-[var(--border-color)]">
-                              <td className="px-3 py-2 text-[var(--text-primary)] truncate max-w-[12rem]" title={row.label}>
-                                {row.label}
-                              </td>
-                              {renderCell('terminal', row.terminal, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-violet-500 transition-colors')}
-                              {renderCell('sandbox', row.sandbox, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-emerald-500 transition-colors')}
-                              {renderCell('summary', row.summary, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-blue-500 transition-colors')}
-                            </tr>
+                            <Fragment key={row.projectId}>
+                              <tr className="border-t border-[var(--border-color)]">
+                                <td className="px-3 py-2 text-[var(--text-primary)] truncate max-w-[12rem]" title={row.label}>
+                                  {row.label}
+                                </td>
+                                <td className="px-3 py-2 text-center">
+                                  <select
+                                    value={row.ai.value}
+                                    disabled={projectSettingSaving.has(`${row.projectId}:ai`)}
+                                    onChange={(e) => handleChangeDefaultAi(row.projectId, row.ai.value, e.target.value)}
+                                    title={t(row.ai.titleKey)}
+                                    className="bg-[var(--bg-primary)] text-[var(--text-primary)] text-xs rounded border border-[var(--border-color)] px-1.5 py-0.5 disabled:opacity-50"
+                                  >
+                                    {row.ai.options.map((tool) => (
+                                      <option key={tool} value={tool}>{AI_TOOL_NAMES[tool] || tool}</option>
+                                    ))}
+                                  </select>
+                                </td>
+                                {projectSettings.projectModelEnabled && (
+                                  <td className="px-3 py-2 text-center">
+                                    {row.model.options.length === 0 ? (
+                                      <span className="text-[var(--text-muted)]">-</span>
+                                    ) : (
+                                      <select
+                                        value={row.model.value}
+                                        disabled={projectSettingSaving.has(`${row.projectId}:model`)}
+                                        onChange={(e) => handleChangeAiModel(row.projectId, row.model.value, e.target.value)}
+                                        className="max-w-[12rem] bg-[var(--bg-primary)] text-[var(--text-primary)] text-xs rounded border border-[var(--border-color)] px-1.5 py-0.5 disabled:opacity-50"
+                                      >
+                                        <option value="">{t('agentSettings.modelDefault')}</option>
+                                        {row.model.options.map((o) => (
+                                          <option key={o.id} value={o.id}>{o.name}</option>
+                                        ))}
+                                      </select>
+                                    )}
+                                  </td>
+                                )}
+                                {renderCell('terminal', row.terminal, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-violet-500 transition-colors')}
+                                {renderCell('sandbox', row.sandbox, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-emerald-500 transition-colors')}
+                                {renderCell('summary', row.summary, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-blue-500 transition-colors')}
+                                <td className="px-3 py-2 text-center">
+                                  <div className="flex items-center justify-center gap-1.5">
+                                    {renderToggleLabel('sharedInvestigation', row.sharedInvestigation, 'w-9 h-5 bg-slate-300 dark:bg-slate-600 peer-focus:outline-none rounded-full peer peer-checked:bg-amber-500 transition-colors')}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        isEditingTools
+                                          ? handleCancelEditSharedInvestigationTools()
+                                          : handleStartEditSharedInvestigationTools(row.projectId, row.sharedInvestigationTools)
+                                      }
+                                      className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-[var(--bg-hover)] text-[var(--text-faint)] transition-colors whitespace-nowrap"
+                                      title={t('agentSettings.sharedInvestigationToolsEdit')}
+                                    >
+                                      {t('agentSettings.sharedInvestigationToolsEdit')}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                              {isEditingTools && (
+                                <tr className="border-t border-[var(--border-color)] bg-[var(--bg-tertiary)]/30">
+                                  <td colSpan={projectSettings.projectModelEnabled ? 7 : 6} className="px-3 py-2">
+                                    <label className="block text-[10px] text-[var(--text-faint)] mb-1">
+                                      {t('agentSettings.sharedInvestigationToolsLabel')}
+                                    </label>
+                                    <textarea
+                                      value={sharedInvestigationDraft}
+                                      onChange={(e) => setSharedInvestigationDraft(e.target.value)}
+                                      rows={3}
+                                      placeholder="Bash(node .tools/dbq/q.js *)"
+                                      className="w-full px-2 py-1 rounded bg-[var(--bg-secondary)] border border-[var(--border-color)] text-[var(--text-primary)] text-xs font-mono placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--accent-blue)]"
+                                      autoFocus
+                                    />
+                                    <p className="text-[10px] text-[var(--text-danger)] mt-1">
+                                      {t('agentSettings.sharedInvestigationToolsWarning')}
+                                    </p>
+                                    <div className="flex items-center gap-2 mt-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSaveSharedInvestigationTools(row.projectId)}
+                                        disabled={sharedInvestigationSaving}
+                                        className="text-xs px-2 py-1 rounded bg-[var(--accent-blue)] text-white hover:opacity-90 transition-opacity disabled:opacity-50"
+                                      >
+                                        {t('agentSettings.sharedInvestigationToolsSave')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={handleCancelEditSharedInvestigationTools}
+                                        disabled={sharedInvestigationSaving}
+                                        className="text-xs px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] transition-colors disabled:opacity-50"
+                                      >
+                                        {t('agentSettings.sharedInvestigationToolsCancel')}
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </Fragment>
                           );
                         })}
                       </tbody>

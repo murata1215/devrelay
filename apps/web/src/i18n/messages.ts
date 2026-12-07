@@ -217,6 +217,16 @@ export const messages = {
   'chat.replySummaryOn': { en: 'Summary: ON (replies are summarized, full text in a detail link)', ja: '要約: ON（本文は要約、詳細リンクに全文）' },
   'chat.replySummaryOff': { en: 'Summary: OFF (replies are shown in full)', ja: '要約: OFF（回答をそのまま表示）' },
   'chat.replySummaryNoKey': { en: 'Summary: no AI provider key configured for it (Settings → AI Provider Settings → "Reply Summary")', ja: '要約: 要約用の AI プロバイダーが未設定です（設定画面「AI Provider Settings」の「返事の要約」で設定してください）' },
+  // 共用調査モードサイクル（2026-12-05）: 共用調査スイッチ（Project 単位）
+  'chat.sharedInvestigation': { en: 'Shared Investigation', ja: '共用調査' },
+  'chat.sharedInvestigationOn': { en: 'Shared Investigation: ON (cross-user ask may run the commands listed below via Bash)', ja: '共用調査: ON（クロスユーザー ask で下記の許可コマンドに限り Bash を実行できます）' },
+  'chat.sharedInvestigationOff': { en: 'Shared Investigation: OFF', ja: '共用調査: OFF' },
+  'chat.sharedInvestigationUnsupported': { en: 'Shared Investigation: this agent does not support it', ja: '共用調査: この Agent は対応していません' },
+  'agentSettings.sharedInvestigationToolsLabel': { en: 'Allowed commands (one rule per line, e.g. Bash(node .tools/dbq/q.js *))', ja: '許可コマンド（1行1ルール。例: Bash(node .tools/dbq/q.js *)）' },
+  'agentSettings.sharedInvestigationToolsWarning': { en: '⚠️ A broad rule like Bash(node *) is close to arbitrary code execution. List only exact commands you trust a stranger to run.', ja: '⚠️ Bash(node *) のような広いルールは任意コード実行に近づきます。他人に実行させてよいコマンドだけを具体的に列挙してください。' },
+  'agentSettings.sharedInvestigationToolsEdit': { en: 'Edit rules', ja: 'ルール編集' },
+  'agentSettings.sharedInvestigationToolsSave': { en: 'Save', ja: '保存' },
+  'agentSettings.sharedInvestigationToolsCancel': { en: 'Cancel', ja: 'キャンセル' },
   // プロジェクト設定サイクル（2026-12-05）: チャットヘッダーから Agent Settings モーダルへの導線
   'chat.openAgentSettings': { en: 'Open agent settings', ja: 'エージェント設定を開く' },
   // プロジェクト設定サイクル（2026-12-05）: Agent Settings モーダルの「プロジェクト設定」セクション
@@ -224,6 +234,12 @@ export const messages = {
   'agentSettings.projectSectionHint': { en: 'Configure these per project on this agent.', ja: 'このエージェントのプロジェクトごとに設定します。' },
   'agentSettings.projectColumn': { en: 'Project', ja: 'プロジェクト' },
   'agentSettings.noProjects': { en: 'No projects found on this agent yet.', ja: 'このエージェントにはまだプロジェクトがありません。' },
+  // プロジェクト AI 選択サイクル（2026-12-06）: Agent Settings モーダル「プロジェクト設定」の「AI」列
+  'agentSettings.aiColumn': { en: 'AI', ja: 'AI' },
+  'agentSettings.modelColumn': { en: 'Model', ja: 'モデル' },
+  'agentSettings.modelDefault': { en: '(personal setting)', ja: '(個人設定に従う)' },
+  'chat.defaultAiHint': { en: 'Default AI for new threads in this project. Takes effect from the next new thread (open threads keep their current AI).', ja: 'このプロジェクトの新しいスレッドで使う既定 AI です。次に作る新しいスレッドから有効になります（開いているスレッドは変わりません）。' },
+  'chat.defaultAiHintUnknown': { en: 'Default AI for new threads. The agent is offline, so availability could not be checked.', ja: '新しいスレッドで使う既定 AI です。エージェントがオフラインのため在庫確認はできていません。' },
   'thread.panelTitle': { en: 'Threads', ja: 'スレッド' },
   'thread.new': { en: '+ New', ja: '＋ 新規' },
   'thread.creating': { en: 'Creating...', ja: '作成中...' },

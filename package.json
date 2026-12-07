@@ -9,6 +9,9 @@
     "build": "pnpm -r build",
     "lint": "pnpm -r lint",
     "clean": "pnpm -r clean",
+    "restart:server": "node apps/server/dist/scripts/restart-when-idle.js",
+    "restart:server:status": "node apps/server/dist/scripts/restart-when-idle.js --status",
+    "restart:server:force": "node apps/server/dist/scripts/restart-when-idle.js --force",
     "version:update": "node scripts/update-version.js",
     "deploy-agent": "pnpm build && cp -r agents/linux/dist/* ~/.devrelay/agent/agents/linux/dist/ && echo '✅ Agent deployed to ~/.devrelay/agent/'"
   },

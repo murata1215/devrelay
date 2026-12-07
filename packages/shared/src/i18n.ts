@@ -168,9 +168,15 @@ export const chatMessages = {
 
   // --- ai (a) ---
   'ai.noTools': { en: '⚠️ No AI tools are configured.', ja: '⚠️ AI ツールが設定されていません。' },
-  'ai.listHeader': { en: '🤖 **AI Tools**\n\n{list}\n\nSwitch with `a 1` or `a claude`', ja: '🤖 **AI ツール**\n\n{list}\n\n`a 1` または `a claude` で切り替え' },
+  // プロジェクト AI 選択サイクル（2026-12-06）: `a`（プロジェクトの既定も変更）と `a!`（このスレッドだけ）の
+  // 案内文を分ける。{scopeHint} は呼び出し側（handleAiList）が scope に応じて差し込む
+  'ai.listHeader': { en: '🤖 **AI Tools**\n\n{list}\n\n{scopeHint}', ja: '🤖 **AI ツール**\n\n{list}\n\n{scopeHint}' },
+  'ai.scopeHintProject': { en: 'Switch with `a 1` or `a claude` (also changes this project\'s default AI for new threads). Use `a!` for this thread only.', ja: '`a 1` または `a claude` で切り替え（このプロジェクトの既定 AI＝新しいスレッドの AI も変更します）。このスレッドだけなら `a!` を使ってください。' },
+  'ai.scopeHintThread': { en: 'Switch with `a! 1` or `a! claude` (this thread only; the project\'s default AI stays unchanged).', ja: '`a! 1` または `a! claude` で切り替え（このスレッドだけ。プロジェクトの既定は変わりません）。' },
+  'ai.projectDefaultMark': { en: ' (project default)', ja: '（プロジェクトの既定）' },
   'ai.listFailed': { en: '❌ Failed to get AI tool list.', ja: '❌ AI ツール一覧の取得に失敗しました。' },
   'ai.switched': { en: '🔄 Switched AI to **{name}**', ja: '🔄 AI を **{name}** に切り替えました' },
+  'ai.switchedThreadOnly': { en: '🔄 Switched AI to **{name}** for this thread only (the project\'s default AI stays unchanged)', ja: '🔄 このスレッドだけ AI を **{name}** に切り替えました（プロジェクトの既定は変わりません）' },
   'ai.switchFailed': { en: '❌ Failed to switch AI: {error}', ja: '❌ AI 切り替えに失敗しました: {error}' },
   'ai.switchFailedGeneric': { en: '❌ Failed to switch AI.', ja: '❌ AI 切り替えに失敗しました。' },
   'ai.unknownError': { en: 'unknown error', ja: '不明なエラー' },

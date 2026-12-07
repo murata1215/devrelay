@@ -12,6 +12,7 @@ import { prisma } from '../db/client.js';
 import { isThreadHandoverEnabled } from './thread-handover-rules.js';
 import { AGREEMENT_VERSION } from './agreement-template.js';
 import { isTestflightEnabled } from './testflight-manager.js';
+import { isProjectModelEnabled } from './project-model-rules.js';
 
 /**
  * 「w」コマンドのワンショット exec プロンプト。
@@ -21,6 +22,37 @@ import { isTestflightEnabled } from './testflight-manager.js';
  */
 function resolveWCommandPrompt(context: UserContext): string {
   return getWCommandPrompt(context.language ?? DEFAULT_CHAT_LANGUAGE);
+}
+
+const MODEL_TOOL_NAMES = ['claude', 'codex', 'gemini', 'devin', 'opencode'] as const;
+
+/** `l` の個人設定（UserSettings）向けの引数を解釈する（`l me:` の後ろ、または旧書式） */
+function parsePersonalModelArg(arg: string): UserCommand {
+  // `codex` `gemini` 等: ツール名単体 → そのツールの一覧表示
+  if ((MODEL_TOOL_NAMES as readonly string[]).includes(arg)) {
+    return { type: 'model:list', tool: arg as ModelSelectableAiTool };
+  }
+
+  // `codex:plan:gpt-5.6-terra`: ツール明示 + plan/exec 指定
+  const toolModeMatch = arg.match(/^(claude|codex|gemini|devin|opencode):(plan|exec):(.+)$/);
+  if (toolModeMatch) {
+    return { type: 'model:set', target: toolModeMatch[2] as 'plan' | 'exec', model: toolModeMatch[3], tool: toolModeMatch[1] as ModelSelectableAiTool };
+  }
+
+  // `codex:gpt-5.6-terra`: ツール明示、plan/exec 両方
+  const toolBothMatch = arg.match(/^(claude|codex|gemini|devin|opencode):(.+)$/);
+  if (toolBothMatch) {
+    return { type: 'model:set', target: 'both', model: toolBothMatch[2], tool: toolBothMatch[1] as ModelSelectableAiTool };
+  }
+
+  // `plan:haiku` `exec:opus`: ツール省略（現在セッションのツール）+ plan/exec 指定
+  const colonMatch = arg.match(/^(plan|exec):(.+)$/);
+  if (colonMatch) {
+    return { type: 'model:set', target: colonMatch[1] as 'plan' | 'exec', model: colonMatch[2] };
+  }
+
+  // `sonnet`: ツール省略、plan/exec 両方
+  return { type: 'model:set', target: 'both', model: arg };
 }
 
 /**
@@ -278,49 +310,62 @@ export function parseCommand(input: string, context: UserContext): UserCommand {
     const arg = aMatch[1];
     if (/^\d+$/.test(arg)) {
       // 'a 1', 'a 2' etc - select from AI list
-      return { type: 'select', number: parseInt(arg) };
+      // 追補（2026-12-07）: scope:'project' を明示する。直前に `a!` を使っていて
+      // lastListType が 'ai:thread' のまま残っていても、`a <number>` は常にプロジェクトの
+      // 既定も変える（コマンド自身の scope が lastListType より優先されるようにするため）
+      return { type: 'select', number: parseInt(arg), scope: 'project' };
     } else {
       // 'a claude', 'a gemini' etc - direct switch
       return { type: 'ai:switch', tool: arg as AiTool };
     }
   }
-  
+
+  // 3.55. プロジェクト AI 選択サイクル（2026-12-06）: 'a! <number>' / 'a! <tool>'
+  // 3.5 と完全に同形だが scope:'thread' を付ける（このスレッドだけ変更、プロジェクトの既定は変えない）
+  const aBangMatch = normalized.match(/^a!\s+(\d+|claude|gemini|codex|aider|devin|opencode)$/);
+  if (aBangMatch) {
+    const arg = aBangMatch[1];
+    if (/^\d+$/.test(arg)) {
+      return { type: 'select', number: parseInt(arg), scope: 'thread' };
+    } else {
+      return { type: 'ai:switch', tool: arg as AiTool, scope: 'thread' };
+    }
+  }
+
   // 3.6. 「l」コマンド: AI モデル選択（#309: claude 専用から codex/gemini/devin にも拡張）
-  // l → 現在セッションのツールのモデル一覧、l sonnet → 両方設定、l plan:haiku → plan のみ、l exec:opus → exec のみ
-  // l codex → codex の一覧、l codex:gpt-5.6-terra → codex の両方設定、l codex:plan:gpt-5.6-terra → codex の plan のみ
-  const MODEL_TOOL_NAMES = ['claude', 'codex', 'gemini', 'devin', 'opencode'] as const;
+  // プロジェクトモデル固定サイクル（2026-12-07）: `a`/`a!` と同じ範囲の分け方にする。
+  //   l <値> → プロジェクトのモデル、l! <値> → このスレッドだけ、l off / l! off → 固定解除
+  //   l me:… → 個人設定（旧書式 `l plan:…` / `l codex:…` も当面は個人設定として扱う）
+  // DEVRELAY_PROJECT_MODEL=0 のときは従来どおり `l <値>` も個人設定。
+  const projectModel = isProjectModelEnabled(process.env.DEVRELAY_PROJECT_MODEL);
   if (normalized === 'l') {
     return { type: 'model:list' };
+  }
+  if (projectModel && normalized === 'l!') {
+    return { type: 'model:list', scope: 'thread' };
+  }
+  const lBangMatch = projectModel ? normalized.match(/^l!\s+(.+)$/) : null;
+  if (lBangMatch) {
+    const arg = lBangMatch[1].trim();
+    return { type: 'model:pin', scope: 'thread', value: arg === 'off' ? null : arg };
   }
   const lMatch = normalized.match(/^l\s+(.+)$/);
   if (lMatch) {
     const arg = lMatch[1].trim();
+    if (!projectModel) return parsePersonalModelArg(arg);
 
-    // `l codex` `l gemini` 等: ツール名単体 → そのツールの一覧表示
+    if (arg === 'off') return { type: 'model:pin', scope: 'project', value: null };
+    if (arg === 'me') return { type: 'model:list' };
+    if (arg.startsWith('me:')) return parsePersonalModelArg(arg.slice(3));
+    // `l codex` 等のツール名単体は一覧表示のまま
     if ((MODEL_TOOL_NAMES as readonly string[]).includes(arg)) {
       return { type: 'model:list', tool: arg as ModelSelectableAiTool };
     }
-
-    // `l codex:plan:gpt-5.6-terra` `l codex:exec:gpt-5.6-sol`: ツール明示 + plan/exec 指定
-    const toolModeMatch = arg.match(/^(claude|codex|gemini|devin|opencode):(plan|exec):(.+)$/);
-    if (toolModeMatch) {
-      return { type: 'model:set', target: toolModeMatch[2] as 'plan' | 'exec', model: toolModeMatch[3], tool: toolModeMatch[1] as ModelSelectableAiTool };
+    // 旧書式（plan:/exec:/<tool>:）は個人設定として動かし、`l me:` を案内する
+    if (/^(plan|exec|claude|codex|gemini|devin|opencode):.+$/.test(arg)) {
+      return { ...parsePersonalModelArg(arg), legacy: true } as UserCommand;
     }
-
-    // `l codex:gpt-5.6-terra`: ツール明示、plan/exec 両方
-    const toolBothMatch = arg.match(/^(claude|codex|gemini|devin|opencode):(.+)$/);
-    if (toolBothMatch) {
-      return { type: 'model:set', target: 'both', model: toolBothMatch[2], tool: toolBothMatch[1] as ModelSelectableAiTool };
-    }
-
-    // `l plan:haiku` `l exec:opus`: ツール省略（現在セッションのツール）+ plan/exec 指定
-    const colonMatch = arg.match(/^(plan|exec):(.+)$/);
-    if (colonMatch) {
-      return { type: 'model:set', target: colonMatch[1] as 'plan' | 'exec', model: colonMatch[2] };
-    }
-
-    // `l sonnet`: ツール省略、plan/exec 両方
-    return { type: 'model:set', target: 'both', model: arg };
+    return { type: 'model:pin', scope: 'project', value: arg };
   }
 
   // 4. Check log with count
@@ -375,6 +420,10 @@ function parseShortcut(shortcut: string, context: UserContext): UserCommand {
       return { type: 'link' };
     case 'a':
       return { type: 'ai:list' };
+    // プロジェクト AI 選択サイクル（2026-12-06）: `a!` はこのスレッドだけ AI を変更する
+    // （プロジェクトの既定 = Project.defaultAi は変えない）
+    case 'a!':
+      return { type: 'ai:list', scope: 'thread' };
     case 'n':
       // スレッド引継ぎ（next thread）。キルスイッチ OFF 時は従来どおり AI プロンプトとして扱う
       if (!isThreadHandoverEnabled(process.env.DEVRELAY_THREAD_HANDOVER)) {
@@ -472,24 +521,26 @@ export function getHelpText(lang: Language = DEFAULT_CHAT_LANGUAGE, opts: HelpTe
 \`log20\` - 会話ログ (20件)`);
 
   sections.push(en ? `**AI switching**
-\`a\` - List/switch AI tools
+\`a\` - List/switch AI tools (also changes this project's default AI for new threads)
 \`a 1\`, \`a 2\` - Select from the list by number
-\`l\` - Model list (shows settings for the current session's tool)
-\`l sonnet\` - Change both Plan/Exec models (current tool)
-\`l plan:haiku\` - Change Plan only (current tool)
-\`l exec:opus\` - Change Exec only (current tool)
-\`l devin\` / \`l codex\` - Show model settings of the given tool
-\`l devin:<model>\` - Change both Plan/Exec models of the given tool
-\`l codex:plan:gpt-5.6-terra\` - Change the given tool's Plan only` : `**AI切り替え**
-\`a\` - AI ツール一覧・切り替え
+\`a!\` - Same, but only for this thread (the project's default AI stays unchanged)
+\`a! 1\`, \`a! 2\` - Select from the list by number (this thread only)
+\`l\` - Model list and the model currently in effect
+\`l 3\`, \`l kimi-k3.1-pro\` - Pin this project's model (new and current thread)
+\`l! 3\`, \`l! glm-5.3\` - Pin the model for this thread only
+\`l off\` / \`l! off\` - Remove the pin
+\`l me:sonnet\`, \`l me:plan:haiku\` - Change your personal default models
+\`l devin\` / \`l codex\` - Show model settings of the given tool` : `**AI切り替え**
+\`a\` - AI ツール一覧・切り替え（このプロジェクトの既定 AI＝新しいスレッドの AI も変更する）
 \`a 1\`, \`a 2\` - 一覧から番号で選択
-\`l\` - AI モデル一覧（現在セッションのツールの設定を表示）
-\`l sonnet\` - Plan/Exec 両方のモデルを変更（現在のツール）
-\`l plan:haiku\` - Plan のみ変更（現在のツール）
-\`l exec:opus\` - Exec のみ変更（現在のツール）
-\`l devin\` / \`l codex\` - 指定したツールのモデル設定を表示
-\`l devin:<モデル>\` - 指定したツールの Plan/Exec 両方を変更
-\`l codex:plan:gpt-5.6-terra\` - 指定したツールの Plan のみ変更`);
+\`a!\` - 同じ操作だが、このスレッドだけ変更（プロジェクトの既定は変えない）
+\`a! 1\`, \`a! 2\` - 一覧から番号で選択（このスレッドだけ）
+\`l\` - モデル一覧と、いま使われるモデル
+\`l 3\`, \`l kimi-k3.1-pro\` - このプロジェクトのモデルを固定
+\`l! 3\`, \`l! glm-5.3\` - このスレッドだけモデルを固定
+\`l off\` / \`l! off\` - 固定を解除
+\`l me:sonnet\`, \`l me:plan:haiku\` - 個人設定（固定していないときの既定）を変更
+\`l devin\` / \`l codex\` - 指定したツールのモデル設定を表示`);
 
   sections.push(showLink && (en ? `**Account linking**
 \`link\` - Link with your WebUI account` : `**アカウント連携**

@@ -48,7 +48,10 @@ import { createNotification } from './notification-service.js';
 import { buildAgreementApplyPrompt } from './agreement-template.js';
 import { buildToolApprovalPromptPayload, type ToolApprovalPromptPayloadWithSession } from './tool-approval-payload.js';
 import Anthropic from '@anthropic-ai/sdk';
-import { getUserSetting, getApiKeyForProvider, getApiKeyForTerminalAi, SettingKeys, resolveModelForTool, resolveSessionLanguage } from './user-settings.js';
+import { getUserSetting, getApiKeyForProvider, getApiKeyForTerminalAi, SettingKeys, resolveModelForTool, resolveSessionLanguage, modelSettingKey } from './user-settings.js';
+import { isAiSettingLocked } from './org-ai-defaults.js';
+import { isProjectModelEnabled, decideScopedModel, type DecideScopedModelInput } from './project-model-rules.js';
+import type { ModelSelectableAiTool } from '@devrelay/shared';
 import { buildBacklogPromptLine } from './backlog.js';
 import { isBriefReplyEnabled, shouldPrependBriefReplyLine, BRIEF_REPLY_PROMPT_LINE } from './brief-reply-rules.js';
 import { isThreadStateBadgeEnabled, hasPlanMarkerLine, stripPlanMarkerLine, PLAN_MARKER_PROMPT_LINE } from './thread-state-rules.js';
@@ -81,6 +84,7 @@ import {
   resolveAgentFrameMismatchPolicy,
   decideAgentFrame,
 } from './org-isolation-guard.js';
+import { isProjectAiEnabled, decideAiToolSubstitutionWrite } from './project-ai-rules.js';
 
 /** サーバーが要求する最小プロトコルバージョン（これ未満の Agent は会話制限） */
 const MIN_PROTOCOL_VERSION = 0; // TODO: revert to 1 after agent update
@@ -1414,23 +1418,33 @@ async function handleSessionAiTool(payload: { machineId: string; sessionId: stri
 
   // Update session in DB
   try {
+    // 別の AI に差し替わったスレッドのモデル固定は外す
+    await prisma.session.updateMany({ where: { id: sessionId, aiTool: { not: aiTool } }, data: { aiModel: null } });
     const session = await prisma.session.update({
       where: { id: sessionId },
       data: { aiTool },
       select: { projectId: true, project: { select: { defaultAi: true } } },
     });
     // 2026-10-02 修正: このメッセージは Agent が要求ツールを未インストールの別ツールへ
-    // 無断で差し替えた場合にのみ送られてくる。Project.defaultAi を揃えておかないと、
-    // 次に作る新規スレッドでも同じ不一致（サーバーは要求ツール用のモデル設定を解決し続け、
-    // 実際に動くツールへモデル未指定のまま渡る）が再発する。
-    // `a` コマンド（handleAiToolSelect, command-handler.ts）と同じ「実態に合わせる」方針。
+    // 無断で差し替えた場合にのみ送られてくる。
+    // プロジェクト AI 選択サイクル（2026-12-06）: `decideAiToolSubstitutionWrite()` が既定で false
+    // を返すため、Project.defaultAi（= ユーザーの意思であるプロジェクトの席）はもう書き換えない。
+    // 実行時の差し替え自体は `pickAvailableAiTool()` が毎回やり直すため、席を動かす必要が無い
+    // （キルスイッチ `DEVRELAY_PROJECT_AI=0` で #307 時点の「実態に合わせる」旧挙動に戻せる）。
     if (session.project.defaultAi !== aiTool) {
-      await prisma.project.update({
-        where: { id: session.projectId },
-        data: { defaultAi: aiTool },
-      }).catch((err) => {
-        console.error('⚠️ Could not update project.defaultAi from session aiTool report:', err);
+      const shouldWrite = decideAiToolSubstitutionWrite({
+        enabled: isProjectAiEnabled(process.env.DEVRELAY_PROJECT_AI),
       });
+      if (shouldWrite) {
+        await prisma.project.update({
+          where: { id: session.projectId },
+          data: { defaultAi: aiTool, aiModel: null },
+        }).catch((err) => {
+          console.error('⚠️ Could not update project.defaultAi from session aiTool report:', err);
+        });
+      } else {
+        console.log(`ℹ️ Session ${sessionId} substituted AI to ${aiTool} but kept project.defaultAi unchanged (project-ai-rules)`);
+      }
     }
   } catch (err) {
     console.error(`⚠️ Could not update session AI tool:`, err);
@@ -1499,6 +1513,23 @@ export function isAgentConnected(machineId: string): boolean {
   return connectedAgents.has(machineId);
 }
 
+type ModelPins = Pick<DecideScopedModelInput, 'sessionAiTool' | 'sessionModel' | 'projectAiTool' | 'projectModel'>;
+
+/**
+ * このターンで使う固定モデル（スレッド `l!` / プロジェクト `l`）を返す。無ければ null。
+ * 組織がそのモデル設定をロックしている人には固定を適用しない（個人設定と同じ扱い）。
+ */
+async function resolvePinnedModel(userId: string, aiTool: ModelSelectableAiTool, mode: 'plan' | 'exec', pins: ModelPins) {
+  const pinned = decideScopedModel({
+    enabled: isProjectModelEnabled(process.env.DEVRELAY_PROJECT_MODEL),
+    resolvedAiTool: aiTool,
+    ...pins,
+  });
+  if (!pinned) return null;
+  if (await isAiSettingLocked(userId, modelSettingKey(aiTool, mode), process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) return null;
+  return pinned;
+}
+
 /**
  * マシンの表示名を取得するヘルパー
  * displayName が設定されていれば displayName、なければ name を返す
@@ -1558,10 +1589,12 @@ export async function startSession(
    * （`cross-ask-isolation-rules.ts` の `decideCrossAskIsolation()` が決定）。
    */
   statePolicy?: EphemeralStatePolicy,
+  /** 共用調査モードサイクル（2026-12-05）: `executeCrossProjectQuery()` の JSDoc 参照。 */
+  crossAskBashAllow?: string[],
 ) {
   sendToAgent(machineId, {
     type: 'server:session:start',
-    payload: { sessionId, projectName, projectPath, aiTool, agentScopeId, statePolicy }
+    payload: { sessionId, projectName, projectPath, aiTool, agentScopeId, statePolicy, crossAskBashAllow }
   });
 }
 
@@ -1598,7 +1631,7 @@ export async function sendPromptToAgent(
    * サイクルG/案C′: `statePolicy` もここに同乗させる（`startSession` の `statePolicy` と同じ値を
    * 渡すこと。Agent 側は `payload.statePolicy ?? sessionInfo.statePolicy` で両者を補完する）。
    */
-  scopeOptions?: { agentScopeId?: string; resumeSessionId?: string; turnId?: string; handoverTurn?: boolean; statePolicy?: EphemeralStatePolicy },
+  scopeOptions?: { agentScopeId?: string; resumeSessionId?: string; turnId?: string; handoverTurn?: boolean; statePolicy?: EphemeralStatePolicy; crossAskBashAllow?: string[] },
 ) {
   // #316/#320: language 未指定時は UserSettings.language で補完する（単一情報源方式、#306 と同じ設計）
   // outdatedAgents チェックのエラーメッセージでも使うため、先に解決しておく
@@ -1628,10 +1661,11 @@ export async function sendPromptToAgent(
   let sessionAiToolForFallback: AiTool | undefined;
   let projectDefaultAiForFallback: AiTool | undefined;
   let backlogUsageCase: string | null = null;
+  let modelPins: ModelPins = {};
   try {
     const session = await prisma.session.findUnique({
       where: { id: sessionId },
-      select: { aiTool: true, usageCase: true, project: { select: { terminalMode: true, sandboxEnabled: true, replySummaryEnabled: true, defaultAi: true } } },
+      select: { aiTool: true, aiModel: true, usageCase: true, project: { select: { terminalMode: true, sandboxEnabled: true, replySummaryEnabled: true, defaultAi: true, aiModel: true } } },
     });
     terminalMode = !!session?.project?.terminalMode;
     sandboxEnabled = !!session?.project?.sandboxEnabled;
@@ -1643,6 +1677,12 @@ export async function sendPromptToAgent(
     }
     sessionAiToolForFallback = session?.aiTool as AiTool | undefined;
     projectDefaultAiForFallback = session?.project?.defaultAi as AiTool | undefined;
+    modelPins = {
+      sessionAiTool: session?.aiTool,
+      sessionModel: session?.aiModel,
+      projectAiTool: session?.project?.defaultAi,
+      projectModel: session?.project?.aiModel,
+    };
   } catch {
     // DB 失敗時は false / デフォルト aiTool のまま（既存挙動を維持）
   }
@@ -1670,14 +1710,22 @@ export async function sendPromptToAgent(
   // ask / teamexec / MCP 経由の呼び出しは model を渡さないため、
   // ここで補完しないと SDK/CLI が自前のデフォルトを使ってしまい、ユーザーが設定したモデルが無視される
   let resolvedModel = model;
+  let modelSource = model !== undefined ? 'explicit' : 'settings';
   if (resolvedModel === undefined && isModelSelectableAiTool(resolvedAiTool)) {
     try {
-      resolvedModel = await resolveModelForTool(userId, resolvedAiTool, 'plan');
+      // プロジェクトモデル固定サイクル（2026-12-07）: スレッド/プロジェクトの固定 → 個人設定の順
+      const pinned = await resolvePinnedModel(userId, resolvedAiTool, 'plan', modelPins);
+      if (pinned) {
+        resolvedModel = pinned.model;
+        modelSource = pinned.source;
+      } else {
+        resolvedModel = await resolveModelForTool(userId, resolvedAiTool, 'plan');
+      }
     } catch {
       // 設定取得に失敗しても送信は継続（従来どおり undefined = SDK/CLI デフォルト）
     }
   }
-  console.log(`🧠 sendPromptToAgent model resolved: ${resolvedModel ?? '(default)'} (aiTool=${resolvedAiTool}, explicit=${model ?? 'none'}${substitutedLog})`);
+  console.log(`🧠 sendPromptToAgent model resolved: ${resolvedModel ?? '(default)'} (aiTool=${resolvedAiTool}, source=${modelSource}${substitutedLog})`);
 
   // #332: permissionPolicy 未指定時は 'interactive' に解決して常に明示値を送る
   const resolvedPermissionPolicy = permissionPolicy ?? 'interactive';
@@ -1738,6 +1786,7 @@ export async function sendPromptToAgent(
       turnId: scopeOptions?.turnId,
       ...(scopeOptions?.handoverTurn ? { handoverTurn: true } : {}),
       statePolicy: scopeOptions?.statePolicy,
+      crossAskBashAllow: scopeOptions?.crossAskBashAllow,
     }
   });
 }
@@ -1807,6 +1856,13 @@ export function executeCrossProjectQuery(
    * `.devrelay/` 直下を共有しない一時セッション扱いのまま（`agentScopeId` を一切送らない）。
    */
   agentScopeId?: string,
+  /**
+   * 共用調査モードサイクル（2026-12-05）: 所有者が明示列挙した Bash コマンドの許可リスト
+   * （`shared-investigation-rules.ts` の `decideSharedInvestigation()` が決定）。
+   * 未指定（同一ユーザー ask / フラグ OFF / capability 未申告 / 許可リスト空）の場合は
+   * 従来どおり送らない＝ Agent 側は Read/Grep/Glob のみに縮退したまま。
+   */
+  crossAskBashAllow?: string[],
 ): Promise<{ output: string; files?: FileAttachment[] }> {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -1818,7 +1874,7 @@ export function executeCrossProjectQuery(
     pendingCrossQueries.set(sessionId, { resolve, reject, timeout });
 
     // セッション開始 → プロンプト送信
-    startSession(machineId, sessionId, projectName, projectPath, aiTool, agentScopeId, statePolicy);
+    startSession(machineId, sessionId, projectName, projectPath, aiTool, agentScopeId, statePolicy, crossAskBashAllow);
     // 少し待ってからプロンプト送信（セッション登録のタイミング確保）
     setTimeout(() => {
       // プランモード書き込みゲート穴の根治: ask（クロスプロジェクトクエリ）経由も
@@ -1836,7 +1892,7 @@ export function executeCrossProjectQuery(
         undefined, // model
         undefined, // language
         resolvePermissionPolicy('ask'),
-        statePolicy || agentScopeId ? { statePolicy, agentScopeId } : undefined,
+        statePolicy || agentScopeId || crossAskBashAllow ? { statePolicy, agentScopeId, crossAskBashAllow } : undefined,
       ).catch((err: Error) => {
         // サイクルSB-1b: sendPromptToAgent が同期 throw ではなく reject で失敗を返す経路が
         // 増えたため（Sandbox capability 未申告の拒否）、runHandoverTurn と同じく確実に
@@ -2458,7 +2514,7 @@ export async function execConversation(
   // `a` で選択した AI ツール（例: Devin CLI）が無視されてしまう。
   const session = await prisma.session.findUnique({
     where: { id: sessionId },
-    select: { aiTool: true, project: { select: { terminalMode: true, sandboxEnabled: true, defaultAi: true } } },
+    select: { aiTool: true, aiModel: true, project: { select: { terminalMode: true, sandboxEnabled: true, defaultAi: true, aiModel: true } } },
   });
   const terminalMode = !!session?.project?.terminalMode;
   const sandboxEnabled = !!session?.project?.sandboxEnabled;
@@ -2496,7 +2552,14 @@ export async function execConversation(
   let resolvedModel = model;
   if (resolvedModel === undefined && isModelSelectableAiTool(resolvedAiTool)) {
     try {
-      resolvedModel = await resolveModelForTool(userId, resolvedAiTool, 'exec');
+      // sendPromptToAgent と同じ順（固定 → 個人設定）
+      const pinned = await resolvePinnedModel(userId, resolvedAiTool, 'exec', {
+        sessionAiTool: session?.aiTool,
+        sessionModel: session?.aiModel,
+        projectAiTool: session?.project?.defaultAi,
+        projectModel: session?.project?.aiModel,
+      });
+      resolvedModel = pinned?.model ?? await resolveModelForTool(userId, resolvedAiTool, 'exec');
     } catch {
       // 取得失敗時は従来どおり undefined = SDK/CLI デフォルト
     }

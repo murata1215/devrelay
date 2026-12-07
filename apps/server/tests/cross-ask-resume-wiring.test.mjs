@@ -108,7 +108,9 @@ describe('agent-manager.ts: executeCrossProjectQuery が agentScopeId を startS
 
   test('startSession( 呼び出しが agentScopeId 引数（undefined 固定ではない）を渡している', () => {
     const idx = source.indexOf('export function executeCrossProjectQuery');
-    const body = source.slice(idx, idx + 1500);
+    // 共用調査モードサイクル（2026-12-05）: crossAskBashAllow パラメータの JSDoc 追加で
+    // 呼び出し行の位置が後ろへずれたため、窓を 1500→2000 へ広げた（2026-12-02 の同種の罠と同じ対応）。
+    const body = source.slice(idx, idx + 2000);
     const startSessionCallIdx = body.indexOf('startSession(machineId, sessionId, projectName, projectPath, aiTool,');
     assert.ok(startSessionCallIdx > 0, 'startSession call not found in executeCrossProjectQuery body');
     const callLine = body.slice(startSessionCallIdx, startSessionCallIdx + 120);

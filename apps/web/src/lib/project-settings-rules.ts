@@ -14,12 +14,24 @@ import { decideSandboxToggle } from './sandbox-toggle-rules.js';
 import type { SandboxToggleReason, SandboxToggleDecision } from './sandbox-toggle-rules.js';
 import { decideReplySummaryToggle } from './reply-summary-toggle-rules.js';
 import type { ReplySummaryToggleDecision } from './reply-summary-toggle-rules.js';
+import { decideSharedInvestigationToggle } from './shared-investigation-toggle-rules.js';
+import type { SharedInvestigationToggleDecision } from './shared-investigation-toggle-rules.js';
+import { decideProjectAiSelect } from './project-ai-select-rules.js';
+import type { ProjectAiSelectDecision } from './project-ai-select-rules.js';
 
 /** 入力: GET /api/machines/:id/project-settings のレスポンス形 */
 export interface ProjectSettingsInput {
   sandboxSupported: boolean;
   sandboxReason: SandboxToggleReason;
   replySummaryKeyConfigured: boolean;
+  /** 共用調査モードサイクル（2026-12-05） */
+  sharedInvestigationSupported: boolean;
+  /** プロジェクト AI 選択サイクル（2026-12-06）: マシン単位で選べる AI 一覧（Agent 未接続なら空配列） */
+  availableAiTools: string[];
+  /** 既知の全 AI ツール名（`AI_TOOL_NAMES` のキー等）。呼び出し側（MachinesPage.tsx）から渡す */
+  knownAiTools: string[];
+  /** プロジェクトモデル固定サイクル（2026-12-07）: AI ごとのモデル一覧（`AI_MODEL_CATALOG`）。呼び出し側から渡す */
+  modelCatalog?: Record<string, ReadonlyArray<{ id: string; name: string }>>;
   projects: Array<{
     id: string;
     name: string;
@@ -27,6 +39,10 @@ export interface ProjectSettingsInput {
     terminalMode: boolean;
     sandboxEnabled: boolean;
     replySummaryEnabled: boolean;
+    sharedInvestigation: boolean;
+    sharedInvestigationTools: string;
+    defaultAi: string;
+    aiModel?: string | null;
   }>;
 }
 
@@ -45,6 +61,20 @@ export interface ProjectSettingRow {
   terminal: ProjectSettingToggleCell<TerminalToggleTitleKey>;
   sandbox: ProjectSettingToggleCell<SandboxToggleDecision['titleKey']>;
   summary: ProjectSettingToggleCell<ReplySummaryToggleDecision['titleKey']>;
+  sharedInvestigation: ProjectSettingToggleCell<SharedInvestigationToggleDecision['titleKey']>;
+  /** トグルセルとは別枠（許可コマンドルールは textarea で編集するため） */
+  sharedInvestigationTools: string;
+  /** プロジェクト AI 選択サイクル（2026-12-06）: セレクトの現在値・選択肢・案内文キー */
+  ai: { value: string } & ProjectAiSelectDecision;
+  /** プロジェクトモデル固定: value='' は固定なし。options が空ならモデル指定に非対応の AI */
+  model: { value: string; options: Array<{ id: string; name: string }> };
+}
+
+/** モデル欄の選択肢。一覧に無い固定値（`l <ID>` で指定した新モデル等）も選択肢に残す */
+function buildModelSelect(value: string, catalog: ReadonlyArray<{ id: string; name: string }>): ProjectSettingRow['model'] {
+  const options = catalog.map((m) => ({ id: m.id, name: m.name }));
+  if (value && !options.some((o) => o.id === value)) options.push({ id: value, name: value });
+  return { value, options };
 }
 
 /**
@@ -66,6 +96,15 @@ export function buildProjectSettingRows(input: ProjectSettingsInput): ProjectSet
       replySummaryEnabled: project.replySummaryEnabled,
       keyConfigured: input.replySummaryKeyConfigured,
     });
+    const sharedInvestigationDecision = decideSharedInvestigationToggle({
+      sharedInvestigation: project.sharedInvestigation,
+      supported: input.sharedInvestigationSupported,
+    });
+    const aiDecision = decideProjectAiSelect({
+      defaultAi: project.defaultAi,
+      availableAiTools: input.availableAiTools,
+      knownAiTools: input.knownAiTools,
+    });
 
     return {
       projectId: project.id,
@@ -85,6 +124,14 @@ export function buildProjectSettingRows(input: ProjectSettingsInput): ProjectSet
         clickable: true,
         titleKey: summaryDecision.titleKey,
       },
+      sharedInvestigation: {
+        enabled: project.sharedInvestigation,
+        clickable: true,
+        titleKey: sharedInvestigationDecision.titleKey,
+      },
+      sharedInvestigationTools: project.sharedInvestigationTools,
+      ai: { value: project.defaultAi, ...aiDecision },
+      model: buildModelSelect(project.aiModel ?? '', input.modelCatalog?.[project.defaultAi] ?? []),
     };
   });
 }

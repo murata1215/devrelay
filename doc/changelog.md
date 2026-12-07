@@ -6,6 +6,119 @@
 
 ## 実装済み機能
 
+### プロジェクトモデル固定サイクル (2026-12-07)
+
+- `l <モデル>` でプロジェクト、`l! <モデル>` でスレッドのモデルを固定できるようにした（`off` で解除）。
+  個人設定の変更は `l me:…`。Agent Settings に「モデル」列を追加。DB 0043。詳細 `doc/devlog/2026-12-07_project_model.md`
+
+### Pulse 実行中可視性サイクル (2026-12-07)
+
+- ユーザー「処理は動いているのに右の Pulse（会話履歴レール）でくるくるしていない」を受けて調査。
+  真因は MCP `approve_implementation`（プラン承認 → exec 開始）だけが `touchSessionActivity()`
+  を呼んでおらず、承認して exec が始まった後も `Session.lastActiveAt` がプラン投入時刻のまま
+  更新されないこと。Pulse は `GET /api/threads?limit=20`（全プロジェクト横断）を
+  `orderBy: lastActiveAt desc` で呼ぶため、実行中スレッドが20件のカットオフから溢れて
+  行ごと消えていた
+- `apps/server/src/mcp/tools.ts`: `approve_implementation` に `touchSessionActivity(submissionId)`
+  を1行追加して根治（既存4経路と揃える）
+- 多層防御として新規純関数 `services/rail-running-first.ts`（`mergeRunningFirst()`）を追加。
+  `GET /api/threads` で実行中ターン台帳（`inFlightTurns`）に載っているがページに無い
+  セッションを先頭に差し込む。キルスイッチ `DEVRELAY_RAIL_RUNNING_FIRST`（既定 ON）
+- スピナー表示 TTL（`RUNNING_DISPLAY_TTL_MS`）を既定30分 → 2時間に延長し、
+  `DEVRELAY_RAIL_RUNNING_TTL_MS` で可変化（出力無しで長時間走る exec でスピナーが早期に
+  消える問題への対応。`services/thread-activity.ts` の `resolveRunningDisplayTtlMs()`）
+- DB 変更なし
+- 詳細 `doc/devlog/2026-12-07_rail_running_visibility.md`
+
+### 再起動案内の cwd 事故根治サイクル (2026-12-07)
+
+- ユーザーがホームディレクトリ（`/home/devrelay`。別の pnpm workspace になっている）で
+  `pnpm --filter @devrelay/server restart:when-idle` を実行し、「No projects matched the
+  filters」のまま **exit 0 で素通りし何も再起動されなかった**事故を根治
+- 真因: pnpm は `--filter` のマッチ0件を既定ではエラーにしない。案内文の出どころ
+  （`CLAUDE.md`）が `cd` を伴わない裸のコマンドだった
+- ルート `package.json` に `restart:server`/`restart:server:status`/`restart:server:force` を
+  新設し、`--filter` 経由を廃止（`package.json` が無い場所で打てば pnpm 自身が非ゼロ終了で
+  エラーにする構造に変更。実機で `ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND` を確認）
+- `apps/server/src/scripts/restart-when-idle.ts` の `.env` 読み込みを
+  `import 'dotenv/config'`（cwd 依存）から `__dirname` 基準の明示パス指定に変更
+- `CLAUDE.md`・`rules/project.md`・`README.md`/`README_JA.md`・
+  `doc/onprem-windows-setup-guide.md` の再起動案内を `cd <path> && pnpm restart:server` 形式に
+  統一
+- 新規テスト `apps/server/tests/restart-guidance.test.mjs`（案内文・スクリプト定義・
+  cwd 非依存の読み込みを機械的に固定）
+- DB 変更なし
+- 詳細 `doc/devlog/2026-12-07_restart_guidance_cwd_fix.md`
+
+### プロジェクト AI 選択サイクル (2026-12-06)
+
+- ユーザー要望（プロジェクトごとに使う AI を決める仕組みが欲しい。Windows 機移行時に `chatgpt`
+  プロジェクトの席が claude のままになり絵が描けなくなった事故がきっかけ）を受け、既存の
+  `Project.defaultAi`（新スレッドの既定 AI＝「席」。#307 で `a` コマンドは既にこれも書いていた）の
+  不整合4点を根治
+- 新スレッド作成時の AI 決定が入口ごとに食い違っていた（`//connect`/`p` だけ「直近スレッドの
+  aiTool」を優先、`POST /api/threads`・MCP `submit_instruction`/`ask_project` は `defaultAi` 直読み）
+  のを `decideNewThreadAi()` で統一。キルスイッチ `DEVRELAY_PROJECT_AI`（既定 ON）OFF 時は
+  `//connect`/`p` のみ旧挙動（直近スレッド継承）に戻る
+- Agent の「要求 AI を無断で別ツールへ差し替えた」報告（`agent:session:aiTool`）が
+  `Project.defaultAi` まで書き換えていたのを `decideAiToolSubstitutionWrite()` でゲート（既定で
+  書き換えない。実行時の差し替え自体は `pickAvailableAiTool()` が毎回やり直すため席を動かす必要が無い）
+- コマンド `a!` を新設（`a! 1`/`a! codex` 等）。`a` は従来どおりプロジェクトの席とスレッドの両方を
+  変えるが、`a!` はこのスレッドの AI だけを変え、プロジェクトの既定は変えない
+- `GET`/`PUT /api/projects/:projectId/default-ai` を新設（既存 `terminal-mode`/`sandbox`/
+  `reply-summary` と同形）。WebUI の Agent Settings モーダル「プロジェクト設定」表に「AI」列
+  （セレクト）を追加し、プロジェクトの席を一覧・変更できるようにした
+- 新規純関数 `services/project-ai-rules.ts`（サーバー）・`lib/project-ai-select-rules.ts`（WebUI）
+- DB 変更なし（`Project.defaultAi` は既存列をそのまま使う）
+- **追補 (2026-12-07)**: `a!` の後に `a <number>`（短縮形）を使うと scope の無い裸の番号と区別
+  できず、直前の `a!` が残した `lastListType='ai:thread'` に引きずられてスレッド限定の切り替えに
+  なり、`Project.defaultAi` が変わらないバグを修正。`a <number>`/`a! <number>` はコマンド自身が
+  scope を常に明示するようにし、`handleSelect()` はコマンドの scope を `lastListType` より優先する
+  設計に変更（裸の番号のときだけ `lastListType` にフォールバック）
+- 詳細 `doc/devlog/2026-12-06_project_ai.md`
+
+### MCP list_projects 最近使った順サイクル (2026-12-06)
+
+- ユーザー要望（音声からDevRelayを操作するとき「さっきの続き」を再開しやすくしたい）を受け、
+  MCP `list_projects` に任意引数 `sortBy`（既定 `'name'`、`'recent'`）/ `limit` を追加
+- 調査の結果、`Project.lastUsedAt` は書き込みコードが存在せず使えないと判明（既存 `GET /api/projects`
+  の `orderBy: { lastUsedAt: 'desc' }` も実質無効なソートだった。別件として記録のみ）。代わりに
+  `Session.lastActiveAt`/`startedAt` の `groupBy` 集約（`_max`）から導出する（DB 変更なし。
+  `max(COALESCE(lastActiveAt, startedAt))` と `greater(max(lastActiveAt), max(startedAt))` の
+  数学的同値性を利用。証明は `services/project-recency.ts` のコメントに記載）
+- `sortBy:'recent'` のときだけ `lastActivityAt`（最後の指示/質問送信またはビルド完了の新しい方）・
+  `lastThreadTitle`（直近スレッドの題名、`title > autoTitle`）・`lastBuildSummary`（最新ビルド
+  要約）・`lastThreadId`（`get_conversation_history` へ繋ぐため）を追加で返す。省略時・キルスイッチ
+  `DEVRELAY_MCP_LIST_RECENT`（既定 ON）OFF 時は返却 JSON のキー構成まで含めて従来と完全に同一
+- 一時セッション（`teamexec_`/`crossquery_`等）は既存 `buildEphemeralSessionIdExclusion()` で
+  集約の where から除外。概要取得クエリは `limit` で絞った後に実行するため N+1 にならない
+- 新規純関数 `services/project-recency.ts`（外部 import ゼロ、`thread-scope.ts` と同じ流儀）
+- 詳細 `doc/devlog/2026-12-06_mcp_list_projects_recent.md`
+
+### 共用調査モードサイクル (2026-12-05)
+
+- ユーザー要望（DB/NFS を読み取り専用に固めた専用調査端末を社内複数人で共用したいが、購読型
+  クロスユーザー ask は `CROSS_ASK_TOOLS=['Read','Grep','Glob']` で Bash を構造的に禁止しており
+  DB SELECT 等が一切できない）を受け、Bash 禁止の根拠（2026-11-11 の所有者会話記録漏洩事故）が
+  成立しない専用プロジェクトに限り、所有者が明示列挙したコマンドだけ Bash を許可できるようにした
+- `Project.sharedInvestigation`（既定 false）+ `Project.sharedInvestigationTools`（改行区切りの
+  `Bash(cmd *)` 形式、既定 null）を追加（DB 0042）。`DEVRELAY_SHARED_INVESTIGATION`（既定 OFF）・
+  `Project.sharedInvestigation`・許可リスト非空・宛先 Agent の `'cross-ask-shared-investigation'`
+  capability 申告の4条件 AND（`services/shared-investigation-rules.ts` の `decideSharedInvestigation()`、
+  1つでも欠ければ fail-closed で縮退＝ask 自体は通常どおり成立し Read/Grep/Glob のみになる）
+- Agent 側（linux/macos）は `cross-ask-scope-rules.ts` の `decideCrossAskToolPermission()` に Bash
+  専用分岐を追加し、`plan-permission.ts` の `decideBashCommand()`（`readonlyBashCommands:[]` で
+  `cat`/`ls` 等への暗黙フォールバックを使わせない）＋トークン単位の越境チェック（絶対パス・`..`・
+  `~`・変数展開・既存の deny パス一覧の拒否）を ai-runner.ts 側で合成して判定する（コールバック注入、
+  `plan-permission.ts` の import は「外部 import ゼロ」規約のため行わない）
+- 実行/拒否された Bash コマンドの監査は新規実装不要と判明——クロス ask の PreToolUse フックは
+  既に無条件で `onAutoApproved`/`onPolicyDenied` を呼んでおり、既存の `ToolApproval` テーブルが
+  コマンド全文を含めて自動的に記録する
+- Agent Settings モーダルのプロジェクト設定テーブルに「共用調査」トグル＋「ルール編集」ボタン
+  （inline textarea）を追加。`agents/windows`（Electron 版）は `plan-gate-hook` 未申告のため
+  クロスユーザー ask 自体が成立せず対象外（capability 除外リストに追記のみ）
+- 詳細 `doc/devlog/2026-12-05_shared_investigation.md`
+
 ### 案件タグ組織設定サイクル (2026-12-05)
 
 - ユーザー指摘（チャット入力欄の上の「🏷 案件」欄を出すか出さないかを設定で分けたい、組織設定に

@@ -14,6 +14,7 @@ import {
   buildCrossAskEnv,
   decideCrossAskInitAssertion,
   CROSS_ASK_AUTO_MEMORY_DIR,
+  buildCrossAskTools,
 } from '../dist/services/cross-ask-scope-rules.js';
 
 const ALWAYS_ALLOW_PATH = () => true;
@@ -248,4 +249,146 @@ test('decideCrossAskInitAssertion: cwd 未提供（SDK バージョン差）な�
     '/proj',
   );
   assert.deepEqual(result, { ok: true });
+});
+
+// --- 共用調査モードサイクル（2026-12-05）: bashAllowed / isBashCommandAllowed ---
+
+test('buildCrossAskTools: false なら Read/Grep/Glob のみ、true なら Bash も含む', () => {
+  assert.deepEqual([...buildCrossAskTools(false)].sort(), ['Glob', 'Grep', 'Read']);
+  assert.deepEqual([...buildCrossAskTools(true)].sort(), ['Bash', 'Glob', 'Grep', 'Read']);
+  // CROSS_ASK_TOOLS 自体は変更されない（後方互換）
+  assert.deepEqual([...CROSS_ASK_TOOLS].sort(), ['Glob', 'Grep', 'Read']);
+});
+
+test('decideCrossAskToolPermission: bashAllowed 未指定/false なら Bash は notInAllowlist で deny（isBashCommandAllowed は呼ばれない）', () => {
+  let called = false;
+  const decision = decideCrossAskToolPermission({
+    toolName: 'Bash',
+    input: { command: 'ls' },
+    hasMcpServer: false,
+    hasAgentId: false,
+    isPathAllowed: ALWAYS_ALLOW_PATH,
+    isBashCommandAllowed: () => { called = true; return true; },
+  });
+  assert.equal(decision.behavior, 'deny');
+  assert.equal(decision.reason, 'crossAskPolicy:notInAllowlist');
+  assert.equal(called, false, 'bashAllowed=false なら isBashCommandAllowed を呼んではいけない');
+});
+
+test('decideCrossAskToolPermission: bashAllowed=true は isBashCommandAllowed の結果に従う', () => {
+  const allow = decideCrossAskToolPermission({
+    toolName: 'Bash',
+    input: { command: 'node .tools/dbq/q.js "select 1"' },
+    hasMcpServer: false,
+    hasAgentId: false,
+    isPathAllowed: ALWAYS_ALLOW_PATH,
+    bashAllowed: true,
+    isBashCommandAllowed: () => true,
+  });
+  assert.deepEqual(allow, { behavior: 'allow' });
+
+  const deny = decideCrossAskToolPermission({
+    toolName: 'Bash',
+    input: { command: 'rm -rf /' },
+    hasMcpServer: false,
+    hasAgentId: false,
+    isPathAllowed: ALWAYS_ALLOW_PATH,
+    bashAllowed: true,
+    isBashCommandAllowed: () => false,
+  });
+  assert.equal(deny.behavior, 'deny');
+  assert.equal(deny.reason, 'crossAskPolicy:bashCommandNotAllowed');
+});
+
+test('decideCrossAskToolPermission: bashAllowed=true でも isBashCommandAllowed 未指定なら deny（fail-closed）', () => {
+  const decision = decideCrossAskToolPermission({
+    toolName: 'Bash',
+    input: { command: 'ls' },
+    hasMcpServer: false,
+    hasAgentId: false,
+    isPathAllowed: ALWAYS_ALLOW_PATH,
+    bashAllowed: true,
+  });
+  assert.equal(decision.behavior, 'deny');
+  assert.equal(decision.reason, 'crossAskPolicy:bashCommandNotAllowed');
+});
+
+test('decideCrossAskToolPermission: Bash の command が空/非文字列なら isBashCommandAllowed を呼ばず deny', () => {
+  let called = false;
+  const markCalled = () => { called = true; return true; };
+  for (const input of [{ command: '' }, { command: '   ' }, { command: 123 }, {}]) {
+    called = false;
+    const decision = decideCrossAskToolPermission({
+      toolName: 'Bash',
+      input,
+      hasMcpServer: false,
+      hasAgentId: false,
+      isPathAllowed: ALWAYS_ALLOW_PATH,
+      bashAllowed: true,
+      isBashCommandAllowed: markCalled,
+    });
+    assert.equal(decision.behavior, 'deny', `input=${JSON.stringify(input)}`);
+    assert.equal(called, false, `input=${JSON.stringify(input)} で isBashCommandAllowed を呼んではいけない`);
+  }
+});
+
+test('decideCrossAskToolPermission: Bash に未知のキーがあれば isBashCommandAllowed を呼ばず deny', () => {
+  let called = false;
+  const decision = decideCrossAskToolPermission({
+    toolName: 'Bash',
+    input: { command: 'ls', run_in_background: true },
+    hasMcpServer: false,
+    hasAgentId: false,
+    isPathAllowed: ALWAYS_ALLOW_PATH,
+    bashAllowed: true,
+    isBashCommandAllowed: () => { called = true; return true; },
+  });
+  assert.equal(decision.behavior, 'deny');
+  assert.equal(decision.reason, 'crossAskPolicy:unknownArgument');
+  assert.equal(called, false);
+});
+
+test('decideCrossAskToolPermission: bashAllowed=true でも MCP/サブエージェント経由は Bash も deny', () => {
+  const mcp = decideCrossAskToolPermission({
+    toolName: 'Bash', input: { command: 'ls' }, hasMcpServer: true, hasAgentId: false,
+    isPathAllowed: ALWAYS_ALLOW_PATH, bashAllowed: true, isBashCommandAllowed: () => true,
+  });
+  assert.equal(mcp.reason, 'crossAskPolicy:mcpServer');
+
+  const agent = decideCrossAskToolPermission({
+    toolName: 'Bash', input: { command: 'ls' }, hasMcpServer: false, hasAgentId: true,
+    isPathAllowed: ALWAYS_ALLOW_PATH, bashAllowed: true, isBashCommandAllowed: () => true,
+  });
+  assert.equal(agent.reason, 'crossAskPolicy:subagent');
+});
+
+test('buildCrossAskSdkOverrides: bashAllowed=true は tools に Bash を含め、disallowedTools からは Bash を外す（BashOutput/KillShell は残す）', () => {
+  const overrides = buildCrossAskSdkOverrides(CROSS_ASK_AUTO_MEMORY_DIR, true);
+  assert.ok(overrides.tools.includes('Bash'));
+  assert.ok(!overrides.disallowedTools.includes('Bash'));
+  assert.ok(overrides.disallowedTools.includes('BashOutput'));
+  assert.ok(overrides.disallowedTools.includes('KillShell'));
+});
+
+test('buildCrossAskSdkOverrides: bashAllowed 未指定（既定 false）は従来どおり Bash を含まない', () => {
+  const overrides = buildCrossAskSdkOverrides(CROSS_ASK_AUTO_MEMORY_DIR);
+  assert.deepEqual([...overrides.tools].sort(), ['Glob', 'Grep', 'Read']);
+  assert.ok(overrides.disallowedTools.includes('Bash'));
+});
+
+test('decideCrossAskInitAssertion: bashAllowed=true なら init.tools に Bash があっても ok', () => {
+  const result = decideCrossAskInitAssertion(
+    { tools: ['Read', 'Grep', 'Glob', 'Bash'], mcp_servers: [], permissionMode: 'plan', cwd: '/proj' },
+    '/proj',
+    true,
+  );
+  assert.deepEqual(result, { ok: true });
+});
+
+test('decideCrossAskInitAssertion: bashAllowed=false（既定）なら init.tools に Bash があれば ng', () => {
+  const result = decideCrossAskInitAssertion(
+    { tools: ['Read', 'Bash'], mcp_servers: [], permissionMode: 'plan', cwd: '/proj' },
+    '/proj',
+  );
+  assert.equal(result.ok, false);
 });

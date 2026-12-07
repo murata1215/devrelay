@@ -11,7 +11,7 @@ import { broadcastRestartingNotice, resolveRestartNoticeWaitMs } from '../servic
 import { isRestartGateEnabled } from '../services/restart-gate-rules.js';
 import { isUpdateBusyGuardEnabled, decideManualUpdate, buildBusyHoldApiMessage, formatBusyReason } from '../services/update-busy-rules.js';
 import { validateCapabilityConfigInput } from '../services/capability-config-rules.js';
-import { encrypt, decrypt, getUserSetting, SettingKeys, getApiKeyForReplySummary } from '../services/user-settings.js';
+import { encrypt, decrypt, getUserSetting, SettingKeys, getApiKeyForReplySummary, modelSettingKey } from '../services/user-settings.js';
 import { createSession, resolveScopeOptionsForSession, getProgressTrackerAgeMs, listProgressTrackers, isSessionRunning } from '../services/session-manager.js';
 import { switchChatToThread } from '../services/command-handler.js';
 import { evaluateProjectOwnership, evaluateSessionOwnership, evaluateThreadCreate, evaluateThreadSwitch } from '../services/thread-api-guard.js';
@@ -23,7 +23,8 @@ import { stripAiNoise, pickFirstLabelUserMessage } from '../services/thread-labe
 import { resolveStoredDeliveryContent } from '../services/response-split.js';
 import { buildShareSuffix } from '../services/response-share-rules.js';
 import { isThreadAutoTitleEnabled } from '../services/thread-auto-title-rules.js';
-import { isConversationRailEnabled, resolveRunning } from '../services/thread-activity.js';
+import { isConversationRailEnabled, resolveRunning, resolveRunningDisplayTtlMs } from '../services/thread-activity.js';
+import { mergeRunningFirst, isRailRunningFirstEnabled } from '../services/rail-running-first.js';
 import { isThreadStateBadgeEnabled, resolveThreadState } from '../services/thread-state-rules.js';
 import { isDebugTurnsEnabled } from '../services/debug-turns-rules.js';
 import { resolveAgentRepoUrl, isAgentRepoTokenConfigured } from '../services/agent-repo-rules.js';
@@ -40,6 +41,7 @@ import { buildCrossAskTargetGroups, resolveCrossAskOrigin, type CrossAskTargetRo
 import { buildCrossAskSessionIdFilter } from '../services/thread-scope.js';
 import { parseThreadOrigin } from '../services/thread-origin.js';
 import { pickAvailableAiTool } from '../services/ai-tool-availability.js';
+import { normalizeDefaultAi } from '../services/project-ai-rules.js';
 import { decideAskReadOnlyEnforcement } from '../services/ask-guard.js';
 import { buildCrossAskScopeIdBase, parseCrossAskScopeGeneration, CROSS_ASK_SCOPE_ID_PREFIX, resolveCrossAskResumeMaxTurns } from '../services/cross-ask-resume-rules.js';
 import { decideCrossAskTargetMemoryState, countLatestGenerationTurns } from '../services/cross-ask-target-state.js';
@@ -53,7 +55,8 @@ import {
   validateAndConsumeLinkCode,
   unlinkPlatform,
 } from '../services/platform-link.js';
-import { encodeToken, isTraditionalCommand, outputFileBaseName } from '@devrelay/shared';
+import { encodeToken, isTraditionalCommand, outputFileBaseName, isUnsafeModelId, isModelSelectableAiTool } from '@devrelay/shared';
+import { isProjectModelEnabled } from '../services/project-model-rules.js';
 import { buildAgentWsUrl } from '../services/agent-token-url.js';
 import {
   getVapidPublicKey,
@@ -556,6 +559,10 @@ export async function apiRoutes(app: FastifyInstance) {
             terminalMode: true,
             sandboxEnabled: true,
             replySummaryEnabled: true,
+            sharedInvestigation: true,
+            sharedInvestigationTools: true,
+            defaultAi: true,
+            aiModel: true,
           },
           orderBy: { name: 'asc' },
         },
@@ -571,10 +578,21 @@ export async function apiRoutes(app: FastifyInstance) {
     // 要約の鍵設定有無はユーザー単位で一度だけ判定（既存 GET /projects/:id/reply-summary と同じ）
     const key = await getApiKeyForReplySummary(userId).catch(() => null);
 
+    // 共用調査モードサイクル（2026-12-05）: 宛先 Agent が capability を申告しているかもここで判定する
+    // （既存 GET /projects/:id/sandbox と同じ判定関数の流儀。マシン単位で一度だけ）。
+    const sharedInvestigationSupported = online && agentHasCapability(machine.id, 'cross-ask-shared-investigation');
+
+    // プロジェクト AI 選択サイクル（2026-12-06）: マシン単位で選べる AI の一覧（Agent 未接続なら空配列）。
+    // WebUI 側の「AI」セレクトの選択肢・在庫チェックに使う（GET/PUT /api/projects/:id/default-ai と同じ値）。
+    const availableAiTools = getAgentAvailableAiTools(machine.id);
+
     return {
       sandboxSupported,
       sandboxReason,
       replySummaryKeyConfigured: !!key,
+      sharedInvestigationSupported,
+      availableAiTools,
+      projectModelEnabled: isProjectModelEnabled(process.env.DEVRELAY_PROJECT_MODEL),
       projects: machine.projects,
     };
   });
@@ -933,6 +951,178 @@ export async function apiRoutes(app: FastifyInstance) {
     });
 
     return { success: true, replySummaryEnabled };
+  });
+
+  // ========================================
+  // プロジェクトの既定 AI（defaultAi）の取得・更新（プロジェクト AI 選択サイクル、2026-12-06）
+  // Project 単位の設定。terminal-mode/sandbox/reply-summary と同形。既定 "claude"。
+  // 新規スレッドの AI（`decideNewThreadAi()`）・ask/teamexec/MCP 経由の実行が参照する「席」。
+  // ========================================
+  app.get('/api/projects/:projectId/default-ai', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { defaultAi: true, machine: { select: { id: true } } },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    // オフラインでも現在値は返す（行き止まりを作らない方針。availableAiTools は
+    // Agent が未接続なら空配列になり、WebUI 側はそれを「在庫チェックできない」として扱う）。
+    const availableAiTools = getAgentAvailableAiTools(project.machine.id);
+
+    return { defaultAi: project.defaultAi, availableAiTools };
+  });
+
+  app.put('/api/projects/:projectId/default-ai', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const { defaultAi } = (request.body || {}) as { defaultAi?: unknown };
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { id: true, machine: { select: { id: true } } },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    const availableAiTools = getAgentAvailableAiTools(project.machine.id);
+    const result = normalizeDefaultAi(defaultAi, availableAiTools);
+    if (!result.ok) {
+      return reply.status(400).send({
+        error: result.reason === 'unavailable' ? 'defaultAi is not available on this machine' : 'defaultAi must be a known AI tool name',
+      });
+    }
+
+    // AI が実際に変わるときだけ、プロジェクトのモデル固定も外す（別の AI のモデル ID を残さない）
+    await prisma.project.updateMany({
+      where: { id: projectId, defaultAi: { not: result.aiTool } },
+      data: { defaultAi: result.aiTool, aiModel: null },
+    });
+
+    return { success: true, defaultAi: result.aiTool };
+  });
+
+  // ========================================
+  // プロジェクトのモデル固定（aiModel）の更新（プロジェクトモデル固定サイクル、2026-12-07）
+  // defaultAi で動くターンの plan/exec 両方に使う。null で解除（個人設定に従う）。
+  // 現在値は GET /api/machines/:id/project-settings が返す。
+  // ========================================
+  app.put('/api/projects/:projectId/ai-model', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const { aiModel } = (request.body || {}) as { aiModel?: unknown };
+
+    if (!isProjectModelEnabled(process.env.DEVRELAY_PROJECT_MODEL)) {
+      return reply.status(404).send({ error: 'Not found' });
+    }
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { defaultAi: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    if (aiModel !== null) {
+      if (typeof aiModel !== 'string' || !aiModel || aiModel.length > 200 || isUnsafeModelId(aiModel)) {
+        return reply.status(400).send({ error: 'aiModel must be a model ID or null' });
+      }
+      if (!isModelSelectableAiTool(project.defaultAi)) {
+        return reply.status(400).send({ error: 'This AI tool does not support model selection' });
+      }
+      for (const mode of ['plan', 'exec'] as const) {
+        if (await isAiSettingLocked(userId, modelSettingKey(project.defaultAi, mode), process.env.DEVRELAY_ORG_PROVIDER_DEFAULTS)) {
+          return reply.status(403).send({ error: 'Model settings are locked by your organization' });
+        }
+      }
+    }
+
+    await prisma.project.update({ where: { id: projectId }, data: { aiModel: aiModel as string | null } });
+    return { success: true, aiModel };
+  });
+
+  // ========================================
+  // 共用調査モード（sharedInvestigation）の取得・更新（共用調査モードサイクル、2026-12-05）
+  // Project 単位の設定。terminal-mode/sandbox/reply-summary と同形。既定 false/null。
+  // クロスユーザー ask（購読/招待）で、ここで明示列挙したコマンドに限り Bash を許可する
+  // （DEVRELAY_SHARED_INVESTIGATION とのAND。services/shared-investigation-rules.ts 参照）。
+  // ========================================
+  app.get('/api/projects/:projectId/shared-investigation', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { sharedInvestigation: true, sharedInvestigationTools: true, machine: { select: { id: true } } },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    const online = isAgentConnected(project.machine.id);
+    const capabilitySupported = online && agentHasCapability(project.machine.id, 'cross-ask-shared-investigation');
+
+    return {
+      sharedInvestigation: project.sharedInvestigation,
+      sharedInvestigationTools: project.sharedInvestigationTools ?? '',
+      capabilitySupported,
+    };
+  });
+
+  /** 1 行 1 ルールの `Bash(cmd *)` 形式（`plan-permission.ts` の `matchesToolRule()` が解釈する書式）。 */
+  const SHARED_INVESTIGATION_RULE_PATTERN = /^Bash\(.+\)$/;
+  const SHARED_INVESTIGATION_TOOLS_MAX_LENGTH = 4000;
+
+  app.put('/api/projects/:projectId/shared-investigation', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id;
+    const { projectId } = request.params as { projectId: string };
+    const body = (request.body || {}) as { sharedInvestigation?: boolean; sharedInvestigationTools?: string | null };
+
+    if (body.sharedInvestigation !== undefined && typeof body.sharedInvestigation !== 'boolean') {
+      return reply.status(400).send({ error: 'sharedInvestigation must be a boolean' });
+    }
+    let normalizedTools: string | null | undefined;
+    if (body.sharedInvestigationTools !== undefined) {
+      if (body.sharedInvestigationTools !== null && typeof body.sharedInvestigationTools !== 'string') {
+        return reply.status(400).send({ error: 'sharedInvestigationTools must be a string or null' });
+      }
+      if (typeof body.sharedInvestigationTools === 'string' && body.sharedInvestigationTools.length > SHARED_INVESTIGATION_TOOLS_MAX_LENGTH) {
+        return reply.status(400).send({ error: `sharedInvestigationTools must be at most ${SHARED_INVESTIGATION_TOOLS_MAX_LENGTH} characters` });
+      }
+      if (typeof body.sharedInvestigationTools === 'string') {
+        const lines = body.sharedInvestigationTools.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
+        const invalid = lines.filter((l) => !SHARED_INVESTIGATION_RULE_PATTERN.test(l));
+        if (invalid.length > 0) {
+          return reply.status(400).send({
+            error: `次の行が "Bash(...)" 形式ではありません（未対応の行は Bash を一切許可しません）: ${invalid.join(' / ')}`,
+          });
+        }
+        normalizedTools = lines.join('\n') || null;
+      } else {
+        normalizedTools = null;
+      }
+    }
+
+    const project = await prisma.project.findFirst({
+      where: { id: projectId, machine: { userId } },
+      select: { id: true },
+    });
+    if (!project) return reply.status(404).send({ error: 'Project not found' });
+
+    const updated = await prisma.project.update({
+      where: { id: projectId },
+      data: {
+        ...(body.sharedInvestigation !== undefined ? { sharedInvestigation: body.sharedInvestigation } : {}),
+        ...(normalizedTools !== undefined ? { sharedInvestigationTools: normalizedTools } : {}),
+      },
+      select: { sharedInvestigation: true, sharedInvestigationTools: true },
+    });
+
+    return {
+      success: true,
+      sharedInvestigation: updated.sharedInvestigation,
+      sharedInvestigationTools: updated.sharedInvestigationTools ?? '',
+    };
   });
 
   // ========================================
@@ -2045,7 +2235,54 @@ export async function apiRoutes(app: FastifyInstance) {
     // DB 側で並び替え済み。これは `threadSortKey`（lastActiveAt ?? startedAt）との
     // 差分を吸収する防御的な再ソートで、正常時は恒等変換になるのが正しい。
     // 【注意】ページ内の並べ替えしかできない。DB が take の外に落とした行は復活しない。
-    const sorted = sortThreadsDesc(sessions);
+    let sorted = sortThreadsDesc(sessions);
+
+    // Pulse 実行中可視性サイクル（2026-12-07）: `lastActiveAt` の更新漏れ（既存バグ。例:
+    // 本サイクルで修正した approve_implementation の漏れ）が今後また別経路で再発しても、
+    // 「動いているのに Pulse から消える」が起きないようにする多層防御。実行中ターン台帳
+    // （`inFlightTurns`）に載っているがページに含まれていないセッションを追加取得し、先頭に
+    // 差し込む（`limit` は超えさせない。除外条件は上のクエリと同一のものを適用する）。
+    if (isRailRunningFirstEnabled(process.env.DEVRELAY_RAIL_RUNNING_FIRST)) {
+      const runningNowMs = Date.now();
+      const runningTtlMs = resolveRunningDisplayTtlMs(process.env.DEVRELAY_RAIL_RUNNING_TTL_MS);
+      const pageIds = new Set(sorted.map((s) => s.id));
+      const runningIds = [...new Set(
+        inFlightTurns.listAll(runningNowMs)
+          .filter((e) => e.ageMs < runningTtlMs)
+          .map((e) => e.key)
+      )].filter((id) => !pageIds.has(id));
+      if (runningIds.length > 0) {
+        const runningExtra = await prisma.session.findMany({
+          where: {
+            userId,
+            status: { in: ['active', 'ended'] },
+            id: { in: runningIds },
+            ...(projectId ? { projectId } : {}),
+            ...(origin ? { origin } : {}),
+            project: { deletedAt: null },
+            machine: { deletedAt: null },
+            ...buildEphemeralSessionIdExclusion(),
+            ...buildEmptyEndedThreadExclusion(
+              isHideEmptyEndedEnabled(process.env.DEVRELAY_THREADS_HIDE_EMPTY_ENDED)
+            ),
+          },
+          include: {
+            project: { select: { id: true, name: true } },
+            machine: { select: { id: true, name: true, displayName: true } },
+            _count: { select: { messages: true } },
+          },
+          orderBy: { lastActiveAt: { sort: 'desc', nulls: 'last' } },
+        });
+        if (runningExtra.length > 0) {
+          sorted = mergeRunningFirst({
+            pageRows: sorted,
+            runningRows: sortThreadsDesc(runningExtra),
+            limit,
+            getId: (s) => s.id,
+          });
+        }
+      }
+    }
 
     const connectedAgents = getConnectedAgents();
 
@@ -2172,6 +2409,9 @@ export async function apiRoutes(app: FastifyInstance) {
           progressTrackerAgeMs: getProgressTrackerAgeMs(s.id, nowMs),
           inFlightStartedAtMs: inFlightTurns.getStartedAt(s.machineId, s.id),
           nowMs,
+          // Pulse 実行中可視性サイクル（2026-12-07）: 既定2時間（DEVRELAY_RAIL_RUNNING_TTL_MS で可変）。
+          // Sandbox 実行等、出力無しで長時間走る exec でスピナーが早期に消える問題への対応。
+          displayTtlMs: resolveRunningDisplayTtlMs(process.env.DEVRELAY_RAIL_RUNNING_TTL_MS),
         }),
         // 会話履歴レール: 未確認（緑✓）判定用。キルスイッチ OFF 時は undefined（キー省略）。
         lastAiAt: railEnabled ? (lastAiAtBySession.get(s.id)?.toISOString() ?? null) : undefined,

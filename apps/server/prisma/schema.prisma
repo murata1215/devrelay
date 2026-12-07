@@ -201,11 +201,14 @@ model Project {
   displayName  String?   // ユーザーが設定する表示名（null なら name を使用）
   path         String
   defaultAi    String    @default("claude")
+  aiModel      String?   // プロジェクトモデル固定サイクル（2026-12-07）: defaultAi で動くときに使うモデル ID（plan/exec 共通）。null = 個人設定/組織既定に従う。defaultAi を変えたら null に戻す
   description  String?
   lastUsedAt   DateTime?
   terminalMode Boolean   @default(false)  // 端末インタフェースモード（PTY 経由で claude 起動）。新規プロジェクトはデフォルト無効
   sandboxEnabled Boolean @default(false)  // サイクルSB-1b: Sandbox 実行（仮想アカウント+外向き通信制限、Windows+claude のみ）。既定無効
   replySummaryEnabled Boolean @default(false)  // 要約スイッチサイクル（2026-11-28）: このプロジェクトで AI 回答契約（元文保存+本文要約+詳細リンク）を使うか。既定無効（プロジェクト単位でON）
+  sharedInvestigation Boolean @default(false)  // 共用調査モードサイクル（2026-12-05）: このプロジェクトへのクロスユーザー ask（購読/招待）で、所有者が明示列挙したコマンドに限り Bash を許可するか。既定無効（プロジェクト単位でON、DEVRELAY_SHARED_INVESTIGATION とのAND）
+  sharedInvestigationTools String? // 上記 ON 時に許可する Bash コマンドの allowedTools 形式ルール（改行区切り、例: "Bash(node .tools/dbq/q.js *)"）。空/null なら ON でも Bash は一切開かない（fail-closed）
   createdAt    DateTime  @default(now())
   deletedAt    DateTime? // ソフトデリート（#322）。Agent が projects.yaml で送ってこなくなったプロジェクトを非表示化。再出現で自動復活（null に戻る）
   // 高辻ナレッジ サイクル2: この案件で始まる会話の既定値（null = level 0・壁なし。D3）。
@@ -380,6 +383,7 @@ model Session {
   projectId     String
   project       Project   @relation(fields: [projectId], references: [id])
   aiTool        String    @default("claude")
+  aiModel       String?   // プロジェクトモデル固定サイクル（2026-12-07）: このスレッドだけのモデル固定（`l!`）。null = Project.aiModel → 個人設定。aiTool を変えたら null に戻す
   // 作成元。既存行と Web UI で作る通常スレッドは interactive、MCP の submit/ask は mcp。
   // 既存データを推測で分類しないため、マイグレーションでは interactive を既定値として保存する。
   origin        String    @default("interactive") // 'interactive' | 'mcp'

@@ -44,7 +44,8 @@ export function isTraditionalCommand(input: string): boolean {
   if (/^n\s+make$/i.test(trimmed)) return true;
 
   // 'l' (モデル一覧), 'l sonnet', 'l plan:haiku', 'l exec:opus' 等（モデル選択）
-  if (trimmed === 'l' || /^l\s+.+$/i.test(trimmed)) return true;
+  // `l!`（スレッドだけのモデル固定、2026-12-07）も同様
+  if (/^l!?(\s+.+)?$/i.test(trimmed)) return true;
 
   // 'login', 'login cancel', 'login <code#state>'（#326 Phase2: Claude リモート再ログイン）
   // ここでの判定は「トークン一致するか」のみ（大文字小文字を区別しない trimmed を使用）。

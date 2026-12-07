@@ -10,7 +10,7 @@ import type { AgentConfig } from './config.js';
 import { getBinDir } from './config.js';
 import { buildClaudeWrapperCmd } from './win-script-file.js';
 import { parseStreamJsonLine, formatContextUsage, isContextWarning, getContextWarningMessage, type ContextUsage } from './output-parser.js';
-import { matchesToolRule, isAllowedByRules, decidePlanPermission } from './plan-permission.js';
+import { matchesToolRule, isAllowedByRules, decidePlanPermission, decideBashCommand, splitShellSegments, tokenizeSegment } from './plan-permission.js';
 import { classifyCliFailure, isWorkspaceTrustError } from './cli-failure.js';
 import { buildDevinCapabilityDetail, formatDevinFlagList, isDevinBannerLine, isDevinToolRejectionText } from './devin-diagnostics.js';
 import { buildAtifDigest, resolveAtifTurnUsage, summarizeAtifEntry, endedWithoutAnswer, extractRejectionEvidence, extractBlockedCommands, sliceStepsFromOffset, type AtifStepSummary } from './devin-atif.js';
@@ -40,7 +40,7 @@ import { buildRawSdkOverrides, buildRawEnv, isRawToolDenied, buildRawDenyMessage
 import { isTurnStale } from './update-guard-rules.js';
 // サイクルS2a: クロス ask スコープ（isolated/resumable-scoped）の読める範囲・使えるツール制限。
 // SDK オプション上書き・deny 判定の純関数群（外部 import ゼロ）+ fs を要する実体パス判定。
-import { decideCrossAskToolPermission, buildCrossAskSdkOverrides, buildCrossAskEnv, decideCrossAskInitAssertion, CROSS_ASK_AUTO_MEMORY_DIR } from './cross-ask-scope-rules.js';
+import { decideCrossAskToolPermission, buildCrossAskSdkOverrides, buildCrossAskEnv, decideCrossAskInitAssertion, CROSS_ASK_AUTO_MEMORY_DIR, isDeniedProjectRelativePath } from './cross-ask-scope-rules.js';
 import { resolveProjectRootReal, checkCrossAskPath } from './cross-ask-path-guard.js';
 // サイクル SB-1a-2: チャット経路の Sandbox 実行（Windows + Claude Code 専用）。判定は本ファイルの
 // 単一のチョークポイント（`sendPromptToAiImpl()`、端末モード/SDK 分岐より前）のみで行う。
@@ -1029,6 +1029,12 @@ export interface SendPromptOptions {
    */
   crossAskScope?: boolean;
   /**
+   * 共用調査モードサイクル（2026-12-05）: クロスユーザー ask（`crossAskScope:true`）で Bash を
+   * 許可する場合の、所有者が明示列挙したコマンドルール（`Bash(cmd *)` 形式の文字列配列）。
+   * 空配列/未指定（既定）のときは従来どおり Bash を一切許可しない。
+   */
+  crossAskBashAllow?: readonly string[];
+  /**
    * #348: projectPath 上の永続状態（claude-session-id / context-usage）を書き込むかどうか。
    * 既定 true（従来どおり）。一時セッション（ask-member/teamexec-member/askDesc）は
    * connection.ts 側で false を渡し、他セッションの resume 先やコンテキスト表示を汚染しないようにする。
@@ -1180,6 +1186,41 @@ async function sendPromptToAiSdk(
   // サイクルS2a: system/init の実行時アサートを1ターンに1回だけ行うためのガード。
   let crossAskInitAssertionChecked = false;
 
+  // 共用調査モードサイクル（2026-12-05）: crossAskBashAllow が非空のときだけ Bash を許可する。
+  const crossAskBashAllowed = (options.crossAskBashAllow?.length ?? 0) > 0;
+  /**
+   * クロス ask スコープで Bash コマンド文字列そのものの可否を判定する。
+   * `plan-permission.ts` の `decideBashCommand()`（所有者が明示列挙したルールのみを対象に、
+   * `readonlyBashCommands:[]` で `cat`/`ls` 等への暗黙フォールバックを使わせない）に加え、
+   * `decideBashCommand()` がルールの自由記述部分（` *` の後ろ）までは検査しない点を補うため、
+   * 全トークンに対する越境チェック（`isDeniedProjectRelativePath()` + 絶対パス/`..`/`~`/
+   * 変数展開の拒否）を重ねる（所有者以外が実行する以上、二重の防御とする）。
+   */
+  const isCrossAskBashCommandAllowed = (command: string): boolean => {
+    const decision = decideBashCommand({
+      command,
+      allowedTools: options.crossAskBashAllow ? [...options.crossAskBashAllow] : [],
+      readonlyBashCommands: [],
+      writeBashCommands: PLAN_WRITE_BASH_COMMANDS,
+    });
+    if (decision.behavior !== 'allow') return false;
+    for (const segment of splitShellSegments(command)) {
+      for (const token of tokenizeSegment(segment)) {
+        if (isDeniedProjectRelativePath(token)) return false;
+        if (
+          token.startsWith('/') ||
+          token.startsWith('~') ||
+          token.includes('..') ||
+          token.includes('$') ||
+          /^[A-Za-z]:[\\/]/.test(token)
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
   /** SDK query のオプション構築 */
   const sdkOptions: Parameters<typeof query>[0]['options'] = {
     cwd: projectPath,
@@ -1283,9 +1324,9 @@ async function sendPromptToAiSdk(
     // 代入し、下記 PreToolUse フック・canUseTool・init アサートの3箇所から参照する。
     if (options.crossAskScope) {
       crossAskProjectRootReal = resolveProjectRootReal(projectPath);
-      Object.assign(sdkOptions, buildCrossAskSdkOverrides(CROSS_ASK_AUTO_MEMORY_DIR));
+      Object.assign(sdkOptions, buildCrossAskSdkOverrides(CROSS_ASK_AUTO_MEMORY_DIR, crossAskBashAllowed));
       sdkOptions.env = buildCrossAskEnv(sdkOptions.env ?? {});
-      console.log('🔒 [SDK] Using cross-ask scope mode (tools=Read,Grep,Glob; settingSources=[]; mcpServers={}; strictMcpConfig=true)');
+      console.log(`🔒 [SDK] Using cross-ask scope mode (tools=Read,Grep,Glob${crossAskBashAllowed ? ',Bash(shared-investigation)' : ''}; settingSources=[]; mcpServers={}; strictMcpConfig=true)`);
     } else {
       // サイクルS1（2026-11-12）: strictReadonly のときは sdkOptions.allowedTools を SDK に渡さない。
       // 渡した bare エントリ（裸の mcp__... など）が CLI 側の bare-allow ルールとして
@@ -1332,6 +1373,8 @@ async function sendPromptToAiSdk(
               hasAgentId: (hookInput as { agent_id?: string }).agent_id !== undefined,
               isPathAllowed: (rawValue: string) =>
                 !!crossAskProjectRootReal && checkCrossAskPath(crossAskProjectRootReal, rawValue).allowed,
+              bashAllowed: crossAskBashAllowed,
+              isBashCommandAllowed: isCrossAskBashCommandAllowed,
             });
             if (decision.behavior === 'deny') {
               console.warn(`🛑 [SDK] Denied by cross-ask scope gate: ${toolName} [${decision.reason}]`);
@@ -1439,6 +1482,8 @@ async function sendPromptToAiSdk(
           hasAgentId: false,
           isPathAllowed: (rawValue: string) =>
             !!crossAskProjectRootReal && checkCrossAskPath(crossAskProjectRootReal, rawValue).allowed,
+          bashAllowed: crossAskBashAllowed,
+          isBashCommandAllowed: isCrossAskBashCommandAllowed,
         });
         if (decision.behavior === 'deny') {
           console.warn(`🛑 [SDK] Denied by cross-ask scope gate (canUseTool fallback): ${toolName} [${decision.reason}]`);
@@ -1761,6 +1806,7 @@ async function sendPromptToAiSdk(
         const assertion = decideCrossAskInitAssertion(
           { tools: m.tools, mcp_servers: m.mcp_servers, permissionMode: m.permissionMode, cwd: m.cwd },
           crossAskProjectRootReal ?? projectPath,
+          crossAskBashAllowed,
         );
         if (!assertion.ok) {
           console.error(`🚨 [SDK] CROSS-ASK GATE REGRESSION: ${assertion.reason}`);

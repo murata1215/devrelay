@@ -15,7 +15,8 @@ export const SHORTCUTS: Record<string, string> = {
   'exec': 'exec',   // プラン実行開始（フルコマンド）
   'w': 'wrap',       // ドキュメント更新＋コミットプッシュ（wrap up）
   'link': 'link',   // プラットフォームリンクコード生成
-  'a': 'ai:list',   // AI ツール一覧・切り替え
+  'a': 'ai:list',   // AI ツール一覧・切り替え（プロジェクトの既定 AI も変更する）
+  'a!': 'ai:list',  // プロジェクト AI 選択サイクル（2026-12-06）: このスレッドだけ AI を変更（プロジェクトの既定は変えない）
   'n': 'handover:list', // スレッド引継ぎ（next thread）: 引継ぎ元の一覧。`n 1` で引継ぐ
   'ag': 'agreement', // DevRelay Agreement を CLAUDE.md に追加
   'agreement': 'agreement',

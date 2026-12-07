@@ -64,12 +64,22 @@ export const PROTOCOL_VERSION = 1;
  * サーバーは `Project.sandboxEnabled=true` のプロジェクトへの指示を、宛先 Agent が本 capability を
  * 未申告の場合は送信せず拒否する（'cross-ask-isolation' と同じ fail-closed 方針。制限なしで
  * 実行してしまう事故を防ぐため）。
+ *
+ * 'cross-ask-shared-investigation' = 共用調査モードサイクル（2026-12-05）: クロスユーザー ask で
+ * `Project.sharedInvestigation=true` のプロジェクトに限り、所有者が明示列挙した Bash コマンド
+ * （`Project.sharedInvestigationTools`）だけを許可する（`cross-ask-scope-rules.ts` の
+ * `decideCrossAskToolPermission()` が `isBashCommandAllowed` コールバックを使って判定）。
+ * `agents/linux`・`agents/macos` のみ申告する（`agents/windows` は `cross-ask-scope-rules.ts` 相当が
+ * 存在せず PreToolUse フックも実装できないため）。サーバーは `Project.sharedInvestigation=true` かつ
+ * 宛先 Agent が本 capability 未申告の場合、Bash を許可せず従来どおり `'isolated'`（Read/Grep/Glob のみ）
+ * に縮退する（'cross-ask-isolation' と同じ fail-closed 方針。縮退であって拒否ではない点が他の
+ * capability と異なる — フラグ OFF の宛先に送っても ask 自体は通常どおり成立する）。
  */
-export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host';
+export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host' | 'cross-ask-shared-investigation';
 
 /** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源）。
  *  'sandbox-host' は実行時条件付きのため、ここには含めず各 Agent の接続処理側で個別に扱う。 */
-export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make'];
+export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make', 'cross-ask-shared-investigation'];
 
 /**
  * 案C′（クロス ask のセッション継続）サイクルC1: 一時セッションの状態ポリシー。
@@ -750,6 +760,13 @@ export interface SessionStartPayload {
    * 'cross-ask-resume' capability を申告していない Agent はこのフィールドを無視して従来動作になる。
    */
   statePolicy?: EphemeralStatePolicy;
+  /**
+   * 共用調査モードサイクル（2026-12-05）: クロスユーザー ask で Bash を許可する場合、所有者が
+   * 明示列挙したコマンドルール（`UserSettings.allowedTools` と同じ `Bash(cmd *)` 形式の文字列配列）。
+   * `statePolicy` とは意図的に別フィールド（1つのフラグに複数の意味を載せない。`session-scope.ts` の
+   * `crossAskScope`/`refuseUnsafeAiTool` 分離と同じ理由）。未指定 = 従来どおり Bash は一切開かない。
+   */
+  crossAskBashAllow?: string[];
 }
 
 // AI ツール切り替え関連
@@ -943,6 +960,10 @@ export interface AiPromptPayload {
    * Agent 側は `payload.statePolicy ?? sessionInfo.statePolicy` で解決する。
    */
   statePolicy?: EphemeralStatePolicy;
+  /** 共用調査モードサイクル（2026-12-05）: SessionStartPayload.crossAskBashAllow と同じ意味。
+   *  `server:session:start`/`server:ai:prompt` の両方に載せ、片方欠落でも
+   *  `payload.crossAskBashAllow ?? sessionInfo.crossAskBashAllow` で解決する。 */
+  crossAskBashAllow?: string[];
 }
 
 // -----------------------------------------------------------------------------
@@ -1055,7 +1076,12 @@ export type UserCommand =
   | { type: 'machine:connect'; machineName: string }
   | { type: 'project:list' }
   | { type: 'project:connect'; projectName: string }
-  | { type: 'select'; number: number }
+  // プロジェクト AI 選択サイクル（2026-12-06、追補 2026-12-07）: scope='thread' は `a!` 経由
+  // （このスレッドだけ選択）、scope='project' は `a` 経由（プロジェクトの既定も書き換える）。
+  // どちらもコマンド自身が持つ scope を lastListType より優先する（`a!` の後に `a <番号>` の
+  // 短縮形を使っても、直前の `a!` が残した lastListType='ai:thread' に引きずられないようにするため）。
+  // 省略時（裸の番号 `1` 等）のみ lastListType にフォールバックする
+  | { type: 'select'; number: number; scope?: 'project' | 'thread' }
   | { type: 'status' }
   | { type: 'recent' }
   | { type: 'review' }  // Team のレビュアーへ一度だけ ask し、元の AI に再考させる
@@ -1074,13 +1100,21 @@ export type UserCommand =
   | { type: 'build' }     // ビルドログ表示
   | { type: 'quit' }
   | { type: 'help' }
-  | { type: 'ai:list' }   // AI ツール一覧
+  // プロジェクト AI 選択サイクル（2026-12-06）: scope='thread' は `a!` 経由（このスレッドだけ）。
+  // 省略時 = 'project'（`a` 経由。プロジェクトの既定 AI も変更する）
+  | { type: 'ai:list'; scope?: 'thread' }   // AI ツール一覧
   | { type: 'handover:make' }                  // スレッド引継ぎ: 今のスレッドの引継ぎ書を作る（`n make`、元スレッドで）
   | { type: 'handover:list' }                  // スレッド引継ぎ: 作成済み引継ぎ書の一覧（`n`、新スレッドで）
   | { type: 'handover:pick'; number: number }  // スレッド引継ぎ: 候補を選んで引継ぐ（`n 1`）
-  | { type: 'ai:switch'; tool: AiTool }
-  | { type: 'model:list'; tool?: ModelSelectableAiTool }  // AI モデル一覧（#309: tool 省略時は現在セッションのツール）
-  | { type: 'model:set'; target: 'both' | 'plan' | 'exec'; model: string; tool?: ModelSelectableAiTool }  // モデル設定（#309）
+  // プロジェクト AI 選択サイクル（2026-12-06）: scope='thread' は `a!` 経由（Session.aiTool のみ変更、
+  // Project.defaultAi は変更しない）。省略時 = 'project'（`a` 経由。従来どおり両方変更する）
+  | { type: 'ai:switch'; tool: AiTool; scope?: 'thread' }
+  // AI モデル一覧（#309: tool 省略時は現在セッションのツール）。scope='thread' は `l!`
+  | { type: 'model:list'; tool?: ModelSelectableAiTool; scope?: 'thread' }
+  // 個人設定のモデル変更（#309。`l me:…`）。legacy=true は `me:` 無しの旧書式（`l plan:haiku` 等）
+  | { type: 'model:set'; target: 'both' | 'plan' | 'exec'; model: string; tool?: ModelSelectableAiTool; legacy?: boolean }
+  // プロジェクトモデル固定サイクル（2026-12-07）: `l <値>`（project）/ `l! <値>`（thread）。value=null は固定解除
+  | { type: 'model:pin'; scope: 'project' | 'thread'; value: string | null }
   | { type: 'ai:prompt'; text: string }
   | { type: 'kill' }     // 実行中の AI プロセスを強制停止
   | { type: 'update'; force?: boolean }   // Agent バージョン確認・更新（サイクル3.1: force=true で busy 保留を無視）
@@ -1107,7 +1141,8 @@ export interface UserContext {
   userId: string;
   platform: Platform;
   chatId: string;
-  lastListType?: 'machine' | 'project' | 'recent' | 'ai' | 'handover';
+  // プロジェクト AI 選択サイクル（2026-12-06）: 'ai:thread' は `a!` で出した一覧（選択時にスレッドのみ変更）
+  lastListType?: 'machine' | 'project' | 'recent' | 'ai' | 'ai:thread' | 'handover' | 'model' | 'model:thread';
   lastListItems?: string[];
   currentMachineId?: string;
   currentMachineName?: string;

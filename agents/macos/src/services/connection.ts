@@ -258,6 +258,8 @@ interface SessionInfo {
    * payload 側が省略された場合のフォールバックに使う（`resolveSessionStatePolicy()` に渡す）。
    */
   statePolicy?: string;
+  /** 共用調査モードサイクル（2026-12-05）: `statePolicy` と同じ仕組みで保持する `crossAskBashAllow`。 */
+  crossAskBashAllow?: string[];
 }
 const sessionInfoMap = new Map<string, SessionInfo>();
 
@@ -1158,7 +1160,7 @@ async function handleScaffoldCreate(payload: ScaffoldCreatePayload, config: Agen
 }
 
 async function handleSessionStart(
-  payload: { sessionId: string; projectName: string; projectPath: string; aiTool: AiTool; agentScopeId?: string; statePolicy?: string },
+  payload: { sessionId: string; projectName: string; projectPath: string; aiTool: AiTool; agentScopeId?: string; statePolicy?: string; crossAskBashAllow?: string[] },
   config: AgentConfig
 ) {
   const { sessionId, projectName, projectPath, aiTool: requestedAiTool, agentScopeId } = payload;
@@ -1172,7 +1174,11 @@ async function handleSessionStart(
   // 許可リスト。サーバーが statePolicy を送らない限り（isolated 未配線の経路）、
   // isEphemeral の二値判定と完全に同じ結果になる。resolveEffectiveAiTool/resetApproveAllMode の
   // ガードに使うため、両方より前に計算する（サイクルG: 計算順序を前倒し）。
-  const statePolicy = resolveSessionStatePolicy(sessionId, { statePolicy: payload.statePolicy, agentScopeId });
+  const statePolicy = resolveSessionStatePolicy(sessionId, {
+    statePolicy: payload.statePolicy,
+    agentScopeId,
+    crossAskBashAllow: payload.crossAskBashAllow,
+  });
 
   // Devin 専用端末等でサーバー指定の AI が未インストールなら、実際に使えるツールへ差し替える
   const aiTool = await resolveEffectiveAiTool(requestedAiTool, config);
@@ -1260,7 +1266,8 @@ async function handleSessionStart(
     history,
     pendingWorkState: pendingWorkState || undefined,
     agentScopeId,
-    statePolicy: payload.statePolicy
+    statePolicy: payload.statePolicy,
+    crossAskBashAllow: payload.crossAskBashAllow
   });
   console.log(`📋 Session ${sessionId} -> Claude Session ${claudeSessionId}`);
 
@@ -1502,7 +1509,7 @@ async function handleWorkStateSave(payload: WorkStateSavePayload) {
   }
 }
 
-async function handleAiPrompt(payload: { sessionId: string; prompt: string; userId: string; files?: FileAttachment[]; missedMessages?: MissedMessage[]; execPrompt?: string; projectPath?: string; aiTool?: AiTool; forceNewSession?: boolean; model?: string; isWCommand?: boolean; language?: Language; permissionPolicy?: string; agentScopeId?: string; resumeSessionId?: string; turnId?: string; statePolicy?: string; handoverTurn?: boolean }) {
+async function handleAiPrompt(payload: { sessionId: string; prompt: string; userId: string; files?: FileAttachment[]; missedMessages?: MissedMessage[]; execPrompt?: string; projectPath?: string; aiTool?: AiTool; forceNewSession?: boolean; model?: string; isWCommand?: boolean; language?: Language; permissionPolicy?: string; agentScopeId?: string; resumeSessionId?: string; turnId?: string; statePolicy?: string; crossAskBashAllow?: string[]; handoverTurn?: boolean }) {
   const { sessionId, prompt, userId, files, missedMessages, execPrompt: callerExecPrompt } = payload;
   // #348/案C′: 一時セッションが projectPath 上の状態をどこまで読み書きしてよいかは、
   // sessionInfo 確定後に statePolicy（resolveSessionStatePolicy）として解決する（下記参照）。
@@ -1534,7 +1541,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
     console.log(`🔄 Auto-initializing session ${sessionId} (agent may have restarted)`);
     // 案C′ サイクルC1: sessionInfoMap 消失時は payload 側の statePolicy/agentScopeId から再解決する
     // （正常経路の statePolicy は下の guard 後に sessionInfo から改めて解決する）
-    const autoInitStatePolicy = resolveSessionStatePolicy(sessionId, { statePolicy: payload.statePolicy, agentScopeId: payload.agentScopeId });
+    const autoInitStatePolicy = resolveSessionStatePolicy(sessionId, { statePolicy: payload.statePolicy, agentScopeId: payload.agentScopeId, crossAskBashAllow: payload.crossAskBashAllow });
     const autoInitLoadedHistory = autoInitStatePolicy.scopedConversation ? await loadConversation(payload.projectPath, payload.agentScopeId) : [];
     // 案C′ 二段防御（④）: forcePlanTurn のときは load 時点で exec マーカーを取り除く
     const history = autoInitStatePolicy.forcePlanTurn ? autoInitLoadedHistory.filter(h => h.role !== 'exec') : autoInitLoadedHistory;
@@ -1551,6 +1558,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
       // core#336: MCP submission 単位のスコープ識別子（未指定 = 対話経路 = 従来どおり）
       agentScopeId: payload.agentScopeId,
       statePolicy: payload.statePolicy,
+      crossAskBashAllow: payload.crossAskBashAllow,
     };
     sessionInfoMap.set(sessionId, sessionInfo);
 
@@ -1591,6 +1599,7 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
   const statePolicy = resolveSessionStatePolicy(sessionId, {
     statePolicy: payload.statePolicy ?? sessionInfo.statePolicy,
     agentScopeId: sessionInfo.agentScopeId,
+    crossAskBashAllow: payload.crossAskBashAllow ?? sessionInfo.crossAskBashAllow,
   });
 
   // サイクルG（G-7 の一般化）: isolated（クロスユーザー ask）は、読み取り専用を権限で
@@ -1950,6 +1959,8 @@ async function handleAiPrompt(payload: { sessionId: string; prompt: string; user
     // サイクルS2a: クロス ask スコープの読める範囲・使えるツール制限ゲートを有効化するか。
     // `statePolicy.crossAskScope` をそのまま渡す（`strictReadonly`/`usePlanMode` には依存しない）。
     crossAskScope: statePolicy.crossAskScope,
+    // 共用調査モードサイクル（2026-12-05）: crossAskScope が true のときだけ ai-runner.ts 側で参照される。
+    crossAskBashAllow: statePolicy.crossAskBashAllow,
   };
 
   // ツール承認リクエストのコールバック（plan/exec 両モードで設定。plan モードでは AskUserQuestion のみ使用）

@@ -25,6 +25,7 @@ LINE、Discord、TelegramからClaude Code、Gemini CLI、Devin CLI等を操作�
 - **マルチブラウザ同期**: 異なるブラウザ間でチャットがリアルタイム同期
 - **Devin CLI 対応**: Devin for Terminal を spawn パターンで統合（`--prompt-file` + `-r <session-id>` 明示的セッション継続）、CLAUDE.md 互換、`x` コマンドでセッションクリア
 - **AI ツール自動検出**: Agent 起動時に `which`/`where` でインストール済み CLI を自動検出し config.yaml に追加（手動設定不要）
+- **プロジェクト / スレッドごとのモデル固定**: `l <番号|モデル>` でプロジェクト、`l! <番号|モデル>` でそのスレッドだけモデルを固定（`off` で解除。`a` / `a!` と同じ形）。個人設定の変更は `l me:<モデル>`。Agent Settings の「モデル」列でも設定できる
 - **端末インタフェースモード**: プロジェクトごとの「端末」トグルで Agent SDK の代わりに PTY 経由（`@homebridge/node-pty-prebuilt-multiarch` + `@xterm/headless`）で `claude` を起動。都度起動・都度終了で常駐ゼロ。Linux + Windows（CLI 版）で動作。SDK のセッションを `claude --resume <id>` で復元するので、SDK と端末モードが `~/.claude/projects/<hash>/sessions/<id>.jsonl` を共有して双方向に文脈継続。250ms ポーリングで信頼プロンプトや入力プロンプトを無音中も検出、番号付き選択肢（tool 承認・AskUserQuestion・trust dialog）は既存 WS 承認カード経路にブリッジ（WebUI/Discord/Telegram は変更なし）。完了検出は「画面アイドル 1.5 秒 + プロンプト復帰」。Windows インストーラーは `prebuild-install` が `conpty.node` をスキップした場合、ABI 一致の tarball を GitHub Releases から自動 download する fallback 付き
 
 ## 💡 トークン効率について
@@ -238,8 +239,12 @@ pm2 start /opt/devrelay/agents/linux/dist/index.js --name devrelay-agent
 
 # 管理コマンド
 pm2 status                                    # ステータス確認
-pm2 restart devrelay-server devrelay-agent     # 再起動
 pm2 logs devrelay-server                       # ログ確認
+
+# サーバー再起動（リポジトリのルートで実行。実行中の会話が終わるまで自動で待つ。
+# `pm2 restart devrelay-server` を直接打つより、こちらを使うこと）
+cd /opt/devrelay && pnpm restart:server
+# 状況だけ見る: pnpm restart:server:status / 待たずに今すぐ: pnpm restart:server:force
 
 # 自動起動設定
 pm2 save

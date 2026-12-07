@@ -142,3 +142,49 @@ describe('session-scope.ts: crossAskScope フィールドと isolated の forceP
     assert.match(body, /crossAskScope:\s*true,/);
   });
 });
+
+describe('共用調査モードサイクル（2026-12-05）: crossAskBashAllow / isCrossAskBashCommandAllowed の配線', () => {
+  test('decideBashCommand/splitShellSegments/tokenizeSegment が plan-permission.ts から import されている', () => {
+    assert.match(aiRunnerSource, /import \{ matchesToolRule, isAllowedByRules, decidePlanPermission, decideBashCommand, splitShellSegments, tokenizeSegment \} from '\.\/plan-permission\.js';/);
+  });
+
+  test('isDeniedProjectRelativePath が cross-ask-scope-rules.js から import されている', () => {
+    assert.match(aiRunnerSource, /isDeniedProjectRelativePath/);
+  });
+
+  test('isCrossAskBashCommandAllowed が readonlyBashCommands:[] で decideBashCommand を呼んでいる（cat/ls 等への暗黙フォールバックをさせない）', () => {
+    const idx = aiRunnerSource.indexOf('const isCrossAskBashCommandAllowed = (command: string): boolean => {');
+    assert.ok(idx !== -1);
+    const body = aiRunnerSource.slice(idx, idx + 600);
+    assert.match(body, /decideBashCommand\(\{/);
+    assert.match(body, /readonlyBashCommands:\s*\[\],/);
+    assert.match(body, /allowedTools:\s*options\.crossAskBashAllow/);
+  });
+
+  test('両方の decideCrossAskToolPermission 呼び出しが bashAllowed/isBashCommandAllowed を渡している', () => {
+    const matches = planBranch.match(/bashAllowed: crossAskBashAllowed,\s*\n\s*isBashCommandAllowed: isCrossAskBashCommandAllowed,/g) ?? [];
+    assert.ok(matches.length >= 2, `bashAllowed/isBashCommandAllowed を渡す呼び出しが ${matches.length} 回しかない`);
+  });
+
+  test('buildCrossAskSdkOverrides が crossAskBashAllowed を第2引数に渡している', () => {
+    const guardIdx = planBranch.indexOf('if (options.crossAskScope) {');
+    const guardBody = planBranch.slice(guardIdx, guardIdx + 400);
+    assert.match(guardBody, /buildCrossAskSdkOverrides\(CROSS_ASK_AUTO_MEMORY_DIR, crossAskBashAllowed\)/);
+  });
+
+  test('decideCrossAskInitAssertion が crossAskBashAllowed を第3引数に渡している', () => {
+    const idx = aiRunnerSource.indexOf('const assertion = decideCrossAskInitAssertion(');
+    assert.ok(idx !== -1);
+    const body = aiRunnerSource.slice(idx, idx + 300);
+    assert.match(body, /crossAskBashAllowed,/);
+  });
+
+  test('connection.ts: sendOptions に crossAskBashAllow: statePolicy.crossAskBashAllow が渡されている', () => {
+    assert.match(connectionSource, /crossAskBashAllow:\s*statePolicy\.crossAskBashAllow,/);
+  });
+
+  test('session-scope.ts: SessionStatePolicy に crossAskBashAllow が定義されている', () => {
+    const sessionScopeSource = readFileSync(path.join(agentRoot, 'src', 'services', 'session-scope.ts'), 'utf8');
+    assert.match(sessionScopeSource, /crossAskBashAllow: readonly string\[\];/);
+  });
+});

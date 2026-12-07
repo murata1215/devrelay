@@ -53,6 +53,8 @@
     "src/lib/mobile-layout-rules.ts",
     "src/lib/sandbox-toggle-rules.ts",
     "src/lib/reply-summary-toggle-rules.ts",
+    "src/lib/shared-investigation-toggle-rules.ts",
+    "src/lib/project-ai-select-rules.ts",
     "src/lib/project-settings-rules.ts",
     "src/lib/project-connect-rules.ts",
     "src/lib/send-target-rules.ts",

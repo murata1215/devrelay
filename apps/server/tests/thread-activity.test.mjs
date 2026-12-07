@@ -4,7 +4,7 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { isConversationRailEnabled, resolveRunning, RUNNING_DISPLAY_TTL_MS, RUNNING_FRESHNESS_MS } from '../dist/services/thread-activity.js';
+import { isConversationRailEnabled, resolveRunning, resolveRunningDisplayTtlMs, RUNNING_DISPLAY_TTL_MS, RUNNING_FRESHNESS_MS } from '../dist/services/thread-activity.js';
 
 describe('isConversationRailEnabled', () => {
   test('未設定（undefined）は有効', () => {
@@ -21,6 +21,34 @@ describe('isConversationRailEnabled', () => {
 
   test("未知の値（'x' 等）は有効（'0' のときだけ無効という既存キルスイッチと同じ流儀）", () => {
     assert.equal(isConversationRailEnabled('x'), true);
+  });
+});
+
+describe('resolveRunningDisplayTtlMs', () => {
+  test('未設定（undefined）は既定値（RUNNING_DISPLAY_TTL_MS）', () => {
+    assert.equal(resolveRunningDisplayTtlMs(undefined), RUNNING_DISPLAY_TTL_MS);
+  });
+
+  test('空文字・数値以外は既定値', () => {
+    assert.equal(resolveRunningDisplayTtlMs(''), RUNNING_DISPLAY_TTL_MS);
+    assert.equal(resolveRunningDisplayTtlMs('abc'), RUNNING_DISPLAY_TTL_MS);
+  });
+
+  test('0 以下は既定値（0 や負数を無効扱いにする）', () => {
+    assert.equal(resolveRunningDisplayTtlMs('0'), RUNNING_DISPLAY_TTL_MS);
+    assert.equal(resolveRunningDisplayTtlMs('-100'), RUNNING_DISPLAY_TTL_MS);
+  });
+
+  test('下限（5分）未満は5分にclampされる', () => {
+    assert.equal(resolveRunningDisplayTtlMs('1000'), 5 * 60 * 1000);
+  });
+
+  test('上限（6時間）超過は6時間にclampされる（台帳本体のTTLを超えさせない）', () => {
+    assert.equal(resolveRunningDisplayTtlMs(String(7 * 60 * 60 * 1000)), 6 * 60 * 60 * 1000);
+  });
+
+  test('範囲内の値はそのまま使われる', () => {
+    assert.equal(resolveRunningDisplayTtlMs(String(60 * 60 * 1000)), 60 * 60 * 1000);
   });
 });
 
@@ -85,7 +113,7 @@ describe('resolveRunning', () => {
       enabled: true,
       progressTrackerAgeMs: undefined,
       inFlightStartedAtMs: 0,
-      nowMs: sixHoursMs - 1, // 台帳の TTL（6h）内ではあるが表示用 TTL（30分）は超過
+      nowMs: sixHoursMs - 1, // 台帳の TTL（6h）内ではあるが表示用 TTL（既定2時間）は超過
     }), false);
   });
 

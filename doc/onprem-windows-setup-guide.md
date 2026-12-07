@@ -419,11 +419,20 @@ nssm set devrelay-server AppEnvironmentExtra "HTTPS_PROXY= " "HTTP_PROXY= " "htt
 `DEVRELAY_SERVICE_RESTART_CMD` をそのまま使うため `.env` の追加設定は不要）:
 
 ```powershell
-cd C:\devrelay\apps\server
-node dist\scripts\restart-when-idle.js
+cd C:\devrelay
+pnpm restart:server
 ```
 
-`--status` で待たずに状況だけ見る、`--force` で待たずに今すぐ再起動する。
+`pnpm restart:server:status` で待たずに状況だけ見る、`pnpm restart:server:force` で待たずに
+今すぐ再起動する。
+
+（2026-12-07 追補: 以前は `cd C:\devrelay\apps\server` の上で `node dist\scripts\
+restart-when-idle.js` を直接叩く形だったが、リポジトリ外（別ディレクトリ）で `pnpm --filter …`
+形式を打つと「No projects matched the filters」のまま何もせず exit 0 で終了する事故が Linux 機で
+発生したため、リポジトリルートの `pnpm restart:server` に統一した。`.env`（`DEVRELAY_SERVICE_
+RESTART_CMD` 等）の読み込みはスクリプト自身が `apps\server\.env` を絶対パスで指定するため、
+`C:\devrelay\apps\server` 以外の cwd から `node dist\scripts\restart-when-idle.js` を直接
+実行しても引き続き動く）
 
 `.env` の `DEVRELAY_SERVICE_STATUS_CMD` は `nssm status devrelay-server` でよい
 （`SERVICE_RUNNING` を返し、WebUI には `active` と表示される）。
@@ -455,7 +464,7 @@ WebUI のサービス再起動ボタン（システム管理者限定）を実�
 
 - [ ] サービスとして起動・自動起動設定が完了している
 - [ ] WebUI からサービス再起動を実行し、正常に反映される
-- [ ] `restart-when-idle.js --status` が動く（`.env` を正しく読めている確認。会話中でなければ「実行中の会話はありません」と出る）
+- [ ] `pnpm restart:server:status`（`C:\devrelay` で実行）が動く（`.env` を正しく読めている確認。会話中でなければ「実行中の会話はありません」と出る）
 - [ ] NSSM の `AppStopMethod*`（停止猶予）は変更していない（既定のままで良い。上記コールアウト参照）
 
 ---

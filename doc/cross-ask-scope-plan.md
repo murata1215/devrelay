@@ -156,3 +156,17 @@ windows は未変更のため 3 OS byte-identical の原則から本サイクル
 | S2e | 文書の仕上げ | 本ファイルと devlog のみ（CLAUDE.md・rules/project.md の更新は未実施） |
 
 DB 変更なし。`pm2 restart`・各機の `u` は実行しない。
+
+## 8. 共用調査モードサイクル（2026-12-05）での拡張
+
+`CROSS_ASK_TOOLS = ['Read', 'Grep', 'Glob']`（Bash 禁止）という本ファイルの前提に、プロジェクト
+単位の例外を追加した。DB/NFS を読み取り専用に固めた専用調査端末等、本ファイル §1〜2 で挙げた
+実被害の前提（所有者の会話記録・他プロジェクト名の漏洩、書き込みによる破壊）が成立しない
+プロジェクトに限り、所有者が `Project.sharedInvestigationTools` に明示列挙したコマンドだけ
+`decideCrossAskToolPermission()` の Bash 専用分岐（`isBashCommandAllowed` コールバック、
+`ai-runner.ts` が `plan-permission.ts` の `decideBashCommand()` + トークン単位の越境チェックを
+合成して実装）が許可する。条件は `DEVRELAY_SHARED_INVESTIGATION`（既定 OFF）・
+`Project.sharedInvestigation`・許可リスト非空・宛先 Agent の `'cross-ask-shared-investigation'`
+capability 申告の4条件 AND（`services/shared-investigation-rules.ts`）。詳細は
+`doc/devlog/2026-12-05_shared_investigation.md` 参照。本ファイルの §2〜7 の既存記述（パスゲート・
+`settingSources:[]`・auto-memory 遮断・`forcePlanTurn` 等）は一切変更していない。

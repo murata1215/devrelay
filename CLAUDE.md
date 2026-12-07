@@ -28,9 +28,11 @@ Discord/Telegram/LINE から Claude Code/Gemini CLI/Devin CLI をリモート操
 
 ```bash
 pnpm build
-# 再起動はユーザーが実行（会話が終わるまで自動で待つ。Linux/Windows 共通コマンド）:
-pnpm --filter @devrelay/server restart:when-idle
-# 状況だけ見る: --status を付ける。待たずに今すぐ再起動: --force を付ける
+# 再起動はユーザーが実行（会話が終わるまで自動で待つ。Linux/Windows 共通）
+# ⚠️ 必ずリポジトリのルートで実行する。別の場所（ホーム等）で `pnpm --filter …` を打つと
+#    「No projects matched the filters」と出るだけで何もせず終了し、再起動したつもりになる
+cd /opt/devrelay && pnpm restart:server
+# 状況だけ見る: pnpm restart:server:status / 待たずに今すぐ: pnpm restart:server:force
 ```
 
 再起動耐性サイクル（2026-11-25）により、`pm2 restart devrelay-server` を直接打っても
@@ -53,6 +55,9 @@ pnpm --filter @devrelay/server restart:when-idle
 - サービスの再起動は実行しない
 - **ソースコード（.ts ファイル等）を変更して `pnpm build` を実際に実行した場合のみ**「ビルド完了。以下のコマンドで再起動してください」と案内する
 - ドキュメント（.md）のみの変更ではビルド・再起動案内は不要
+- **再起動を案内するときは必ず `cd <リポジトリの絶対パス> && ` から始まる1行で出す**（2026-12-07、
+  `cd` 無しで `pnpm --filter …` とだけ案内し、ユーザーが別ディレクトリ（ホーム等）で実行して
+  「No projects matched the filters」のまま exit 0 で素通りした事故の再発防止）
 
 ## DB スキーマ変更時の必須手順（サイクルM1、2026-11-12）
 
@@ -110,6 +115,7 @@ pnpm --filter @devrelay/server restart:when-idle
 | DEVRELAY_TESTFLIGHT | testflight コマンド（`sudo`/`pm2`/`systemctl reload caddy`/`/etc/caddy/sites.d` 前提）を有効にするか（既定 `1`。`0` で無効化するキルスイッチ。社内オンプレ等 Linux+sudo+Caddy が無い環境では `0` を推奨） |
 | DEVRELAY_TESTFLIGHT_PORT_START | testflight 自動採番レンジの開始ポート（既定 `9300`、clamp 9001〜9900）。2026-10-18 の 9027 衝突事故後、新規採番は 9001-9299（手動プロジェクト・旧採番サービス用）と重ならない 9300-9499 に分離した。上限は 9499 固定 |
 | DEVRELAY_MCP_ASK | MCP の `ask_project` / `get_answer` ツールを登録するか（既定 `1`。`0` で登録自体をやめるキルスイッチ。`cancel_submission` と既存 8 ツールには影響しない） |
+| DEVRELAY_MCP_LIST_RECENT | MCP 音声操作向けサイクル（2026-12-06）: `list_projects` の任意引数 `sortBy:'recent'`（最近使った順＋`lastActivityAt`/`lastThreadTitle`/`lastBuildSummary`/`lastThreadId` を追加で返す）を有効にするか（既定 `1`。`0` で `sortBy`/`limit` を一切無視し常に従来の名前順・全件・7キーのみに縮退するキルスイッチ）。`sortBy` 省略時は ON/OFF に関わらず従来挙動と完全同一（キー構成まで不変）。DB 変更なし（`Session.lastActiveAt`/`startedAt` の集約で算出。`Project.lastUsedAt` は書き込みコードが無く使っていない） |
 | DEVRELAY_MCP_ANSWER_RAW | MCP `get_answer.answer` / `get_plan.planMarkdown`・`summary` から進捗表示行（📊 Rate Limit / 🔧 …を使用中... 等）を除去するかの逆キルスイッチ（既定 `0` = 除去する。`1` で従来どおり原文を返す）。`get_build_status.tail` 等の進捗確認用フィールドには影響しない |
 | DEVRELAY_PROGRESS_CANCEL_HINT | Discord/Telegram の進捗ボックス（実行中... N分経過）に「`k` で停止できます」の案内行（60秒経過後）を出すか（既定 `1`。`0` で無効化するキルスイッチ。WebUI は進捗表示に停止ボタンがあるため対象外） |
 | DEVRELAY_KNOWLEDGE | 会話ターンのナレッジ化（`KnowledgeChunk` への embedding 生成）と MCP `search_knowledge` / REST `GET /api/knowledge/search` を有効にするか（既定 `1`。`0` で MCP ツール未登録・REST 404・新規会話での行作成も停止するキルスイッチ。バックフィル CLI（`knowledge:backfill`）はこの変数を見ない＝明示実行は常時可。サイクル2 の `get_knowledge_thread` / `set_thread_classification` / `routes/knowledge-admin-api.ts` も同じキルスイッチを共用） |
@@ -123,6 +129,8 @@ pnpm --filter @devrelay/server restart:when-idle
 | DEVRELAY_BOT_LOGIN_TIMEOUT_MS | bot 起動 1 回分の試行タイムアウト（既定 `30000`、clamp 5000〜300000） |
 | DEVRELAY_BOT_RETRY_MAX_MS | bot 起動リトライ間隔の上限（既定 `300000`、clamp 10000〜3600000） |
 | DEVRELAY_CONVERSATION_RAIL | 右レール第3タブ「会話履歴」（直近20スレッド横断・実行中スピナー・未確認緑✓）向けに `GET /api/threads` が `running`/`lastAiAt` フィールドを返すか（既定 `1`。`0` で両フィールドを一切出さない＝旧レスポンスと構造的に同一になるキルスイッチ。DB 変更なし・既読状態はブラウザの localStorage 管理） |
+| DEVRELAY_RAIL_RUNNING_FIRST | Pulse 実行中可視性サイクル（2026-12-07）: `GET /api/threads` のページング（`orderBy: lastActiveAt desc` + `take: limit`）で `lastActiveAt` の更新漏れにより実行中スレッドがページから溢れて消える事故への多層防御。既定 `1`。`1` のとき、実行中ターン台帳（`inFlightTurns`）に載っているがページに含まれていないセッションを追加取得し、`limit` を超えないよう先頭に差し込む（`services/rail-running-first.ts` の `mergeRunningFirst()`）。`0` で追加クエリ・マージを一切行わず、従来どおり `lastActiveAt desc` の単純なページングに戻る。背景: MCP `approve_implementation` が `touchSessionActivity()` を呼んでおらず、承認して exec が始まった後も `Session.lastActiveAt` がプラン投入時刻のまま更新されない既存バグを同サイクルで根治済み（`mcp/tools.ts`）。本変数はそれでも将来別経路で同種の更新漏れが起きたときの保険 |
+| DEVRELAY_RAIL_RUNNING_TTL_MS | Pulse 実行中可視性サイクル: 右レール・`DEVRELAY_RAIL_RUNNING_FIRST` が「実行中」とみなす経過時間の上限（ms、既定 `7200000`=2時間、clamp 5分〜6時間）。Sandbox 実行等、出力無しで長時間走る exec で（旧既定30分だと）スピナーが早期に消えていた問題への対応。`inFlightTurns` 台帳本体の6時間 TTL は超えさせない（`services/thread-activity.ts` の `resolveRunningDisplayTtlMs()`） |
 | DEVRELAY_PUSH_DIAG | 2026-10-22 の FCM 無音故障（アプリ再インストール後、配信先の無いトークンへ送信し続けエラーも出ないまま無音で壊れた）の再発防止として追加した診断ログ（配信先 0 件の警告・送信結果1行ログ）を出すか（既定 `1`。`0` で従来どおり無言。`fcm-service.ts`） |
 | DEVRELAY_FCM_STRICT_DELETE | FCM トークン削除ポリシーを `invalid-argument` も削除対象にする旧挙動に戻すキルスイッチ（既定 `0` ＝安全側）。2026-11-02 の iPhone SE3 無音故障（唯一のトークンが `invalid-argument` 5連続失敗で誤って自動削除された）を受けて、既定では `invalid-argument` は連続失敗回数に関わらず一切削除しない（旧: 5回で削除）。`1` にすると即削除の対象になるが、それでも「削除すると配信先が0件になる場合は削除しない」ゼロ件ガードは常に先に適用される（端末1台しか無いユーザーでは `1` でも削除されない） |
 | DEVRELAY_FCM_TEST_API | 設定画面の「テスト通知を送る」が使う `POST /api/push/fcm/test` を有効にするか（既定 `1`。`0` で 404。`GET /api/push/fcm/devices`・`POST /api/push/fcm/verify`・`DELETE /api/push/fcm/devices/:tokenPrefix` には影響しない） |
@@ -164,12 +172,15 @@ pnpm --filter @devrelay/server restart:when-idle
 | DEVRELAY_SHUTDOWN_MARKER | 再起動耐性サイクル: 停止処理の自己診断（`apps/server/.runtime/shutdown.json`）を有効にするか。既定 `1`。停止開始時にマーカーを書き、正常完走したら消す。次回起動時にマーカーが残っていれば「前回の停止は途中で強制終了された」警告を起動ログに出す（fail-open）。`0` で診断自体を無効化 |
 | DEVRELAY_TURN_RECOVERY | 再起動耐性サイクル: 起動の先頭で「再起動前から実行中だったセッション」を DB から見つけ、①破壊的な起動時メンテナンス（`teamexec_`/`crossquery_`/`raw_` の無条件 ended 化・24h stale 掃除）から除外し、②実行中ターン台帳・進捗トラッカーを復元するか。既定 `1`。`0` で従来どおりの無条件掃除・出力ロストに戻るキルスイッチ（`services/turn-recovery.ts`） |
 | DEVRELAY_PROGRESS_REARM | 再起動耐性サイクル: tracker が無いセッションに出力を受けたとき（サーバー再起動後の late output 等）に進捗トラッカーを作り直すか（`ensureTrackerForLateOutput()`、`session-manager.ts`）。既定 `1`。`0` で従来どおり出力を捨てて「⚠️ No tracker found」のログのみに戻す |
-| DEVRELAY_INFLIGHT_STATE_FILE | 再起動耐性サイクル: 実行中の会話件数を `apps/server/.runtime/inflight.json` に5秒間隔で書き出すか（既定 `1`）。`pnpm --filter @devrelay/server restart:when-idle` CLI がこれを読んで「会話が終わるまで待ってから再起動」を判断する（認証無しのローカルファイル読み取りのみ。新しい HTTP エンドポイントは増やさない）。`0` で書き出しを止める（CLI は「状況不明」として扱い、待たずに再起動コマンドを実行する）。ファイルは所有者のみ読み書き（0o600） |
+| DEVRELAY_INFLIGHT_STATE_FILE | 再起動耐性サイクル: 実行中の会話件数を `apps/server/.runtime/inflight.json` に5秒間隔で書き出すか（既定 `1`）。`restart-when-idle` CLI（`cd <リポジトリルート> && pnpm restart:server`）がこれを読んで「会話が終わるまで待ってから再起動」を判断する（認証無しのローカルファイル読み取りのみ。新しい HTTP エンドポイントは増やさない）。`0` で書き出しを止める（CLI は「状況不明」として扱い、待たずに再起動コマンドを実行する）。ファイルは所有者のみ読み書き（0o600） |
 | DEVRELAY_RESTART_IDLE_COOLDOWN_MS | 再起動耐性サイクル 追補（2026-11-28）: 会話中ガードの3段目（実行中ターン・進捗トラッカーのどちらにも該当しないが、直近に AI 応答があっただけの冷却期間）の長さ（既定 `10000`＝10秒、clamp 0〜600000）。`0` でこの段の判定自体を行わない。`u`（Agent 自己更新）側の10分判定（`getMachineBusyState()`）とは完全に独立しており無改造（あちらは応答直後に Agent プロセスを触らないための妥当な長さのため）。チャットで再起動を頼むと、その応答自体が再起動を長時間止め続ける使用感の悪さを解消するために分離した |
 | DEVRELAY_INFLIGHT_DETAIL | 再起動耐性サイクル 追補（2026-11-28）: `inflight.json`・`restart-when-idle` CLI の待機表示・`--status` に、busy の根拠となっているマシン名・プロジェクト名・スレッド見出し（`sessions` キー）を含めるか。`off`（件数のみ、旧挙動）/ `id`（マシン名・プロジェクト名・経過時間のみ、会話の内容は出さない）/ `label`（既定。上記に加えスレッド見出し最大60字）。実機で「誰も会話していないはずなのに busy と出る」という誤解（正体は別マシンの会話だった）を受けて追加 |
 | DEVRELAY_WEB_COMMAND_TARGET | スレッド宛先バグ根治サイクル（2026-11-30）: WebUI のチャット画面で、左のスレッド一覧のハイライトと窓の中身・実際に AI が応答するスレッドが食い違う既存バグ（左記いずれもユーザーが見ているスレッドと違う所へ送られる）への対策。`web:command` の payload に `sessionId`（クライアントが見ているスレッド）が同送されたとき、それを検証してから実行するか（既定 `1`）。`0` で検証自体を行わず、常に従来どおり `ChannelSession.currentSessionId` のみで宛先を決める（挙動は本サイクル導入前と完全に同一）。検証NG（スレッドが存在しない・他人のもの・一時セッション・プロジェクト不一致）のときは誤配送せず `web:error` で送信を拒否する（fail-closed）。`//connect <projectId>` に `sessionId` が同送された場合の無言フォールバック防止（`decideConnectExplicit`）にも同じスイッチが効く。ended スレッドは拒否せず復活させる（一覧から選んだ＝使う意思表示とみなす）。詳細 `doc/devlog/2026-11-30_thread_target.md` |
 | DEVRELAY_SESSION_INFO_SELF_ONLY | スレッド宛先バグ根治サイクル（2026-11-30）: `web:session_info`（スレッド切替時の通知）を送信元ブラウザタブ自身にのみ再送するか（既定 `1`）。`0` で従来どおり同一セッションの全 web 参加者（他ブラウザタブ含む）へファンアウトする（他タブを頼んでもいないのに動かしてしまう経路の縮小、cycle6 事象2 対策の本来の対象=送信元タブへの再送は維持） |
 | DEVRELAY_REARM_REQUIRE_INFLIGHT | ゴースト進捗トラッカー根治（2026-12-02）: `ensureTrackerForLateOutput()`（再起動耐性サイクル）が tracker を再武装する前に、実行中ターン台帳（`inFlightTurns`）へこのセッションのエントリがあるかを確認するか（既定 `1`）。`0` で従来どおり台帳を見ずに常に再武装する（＝完了後に届いた遅延出力でゴースト tracker が再発するキルスイッチ）。`DEVRELAY_UPDATE_BUSY_GUARD=0`（台帳自体が populate されない設定）のときは本変数の値に関わらず常に再武装を許可する（誤連動防止、再起動復元の巻き添え事故を避けるため）。根治の背景・Agent 側対応（#291-B コンテキスト警告を完了メッセージ本文へ連結する変更・コンテキスト使用率の算出を `Query.getContextUsage()` に切り替え）は `doc/devlog/2026-12-02_phantom_progress_and_context_metric.md` 参照 |
+| DEVRELAY_SHARED_INVESTIGATION | 共用調査モードサイクル（2026-12-05）: 購読型クロスユーザー ask は `CROSS_ASK_TOOLS=['Read','Grep','Glob']`（`agents/{linux,macos}/src/services/cross-ask-scope-rules.ts`）で Bash を構造的に禁止しているが、DB/NFS を読み取り専用に固めた専用調査端末等、禁止の根拠（2026-11-11 の所有者会話記録漏洩事故）が成立しないプロジェクトに限り、所有者が明示列挙したコマンドだけ Bash を許可できるようにする組織キルスイッチ。**既定 `0`（OFF）**（`DEVRELAY_CROSS_TEAM` と同じ「新しい信頼境界は黙って開けない」方向）。`1` のとき、`Project.sharedInvestigation=true` かつ `Project.sharedInvestigationTools`（Agent Settings モーダルの「共用調査」トグル横「ルール編集」で設定、改行区切りの `Bash(cmd *)` 形式）が非空かつ宛先 Agent が `'cross-ask-shared-investigation'` capability を申告している場合のみ、Agent へ許可コマンド一覧（`crossAskBashAllow`）を送る（`services/shared-investigation-rules.ts` の `decideSharedInvestigation()`。1つでも欠ければ fail-closed で Bash 不可＝従来どおり）。Agent 側は許可リストに一致するコマンドのみ `plan-permission.ts` の `decideBashCommand()`（`readonlyBashCommands:[]` で `cat`/`ls` 等への暗黙フォールバックをさせない）＋トークン単位の越境チェック（絶対パス・`..`・`~`・変数展開・`cross-ask-scope-rules.ts` の deny パス一覧を拒否）の二重判定で実行を許可する。capability 未申告の宛先は ask 自体は成立し従来どおり Read/Grep/Glob のみに縮退する（ask 拒否ではなく機能縮退）。`agents/windows`（Electron 版）は `plan-gate-hook` 未申告のためクロスユーザー ask 自体が成立せず対象外。実行/拒否された Bash コマンドの監査は新規実装不要——既存の `ToolApproval` テーブル（`onAutoApproved`/`onPolicyDenied` コールバック経由）がコマンド全文を含めて自動的に記録する。詳細 `doc/devlog/2026-12-05_shared_investigation.md` |
+| DEVRELAY_PROJECT_AI | プロジェクト AI 選択サイクル（2026-12-06）: 「プロジェクトごとに使う AI を決める」仕組み。既定 `1`。`1`（既定）のとき、①新規スレッドの AI は入口（`//connect`/`p`・`POST /api/threads`・MCP `submit_instruction`/`ask_project`）を問わず常に `Project.defaultAi`（= プロジェクトの席）になる（`services/project-ai-rules.ts` の `decideNewThreadAi()`。従来は `//connect`/`p` 経由だけ「直近スレッドの aiTool」を優先していた）、②Agent が要求 AI を別ツールへ無断で差し替えた報告（`agent:session:aiTool`）を受けても `Project.defaultAi` は書き換えない（`decideAiToolSubstitutionWrite()`。実行時の差し替え自体は `pickAvailableAiTool()` が毎回やり直すため席を動かす必要が無い）。`0` で両方とも #307 時点の旧挙動に戻る。コマンド `a!`（`a! 1`/`a! codex` 等）は本変数に関わらず常時有効で、`Session.aiTool` だけを変える（`Project.defaultAi` は変えない。既存の `a` は両方変える従来挙動のまま）。WebUI の Agent Settings モーダル「プロジェクト設定」表の「AI」列（`GET/PUT /api/projects/:id/default-ai`）も本変数と独立に常時有効。DB 変更なし（`Project.defaultAi` は既存列） |
+| DEVRELAY_PROJECT_MODEL | プロジェクトモデル固定サイクル（2026-12-07）: `l <モデル>`（`Project.aiModel`）・`l! <モデル>`（`Session.aiModel`）の固定を有効にするか（既定 `1`）。優先順位は スレッド → プロジェクト → 個人設定（`l me:`） → 組織既定。固定値はそれを決めた AI で動くターンだけに使い、組織がモデルをロックしている人には効かない。`0` で固定を一切見ず、`l <値>` は従来どおり個人設定の変更になる（`PUT /api/projects/:id/ai-model` は 404、Agent Settings の「モデル」列は非表示）。DB 0043。詳細 `doc/devlog/2026-12-07_project_model.md` |
 
 WebUI 側キルスイッチ（再ビルド不要、ブラウザの開発者コンソールで切り替え）:
 - `localStorage.setItem('devrelay-thread-target', '0')` → 上記サーバー側キルスイッチと対になる WebUI 側の機構（宛先 sessionId の同送・`//connect` の REST switch 統合・窓とハイライトの再同期・送信時 fail-closed 判定）を無効化し、本サイクル導入前と完全に同一の挙動に戻す。`localStorage.removeItem('devrelay-thread-target')`（既定）で再度有効化
@@ -180,8 +191,8 @@ WebUI 側キルスイッチ（再ビルド不要、ブラウザの開発者コ�
 |---------|------|
 | User | ユーザー |
 | Machine | Agent マシン（deletedAt でソフトデリート、autoUpdate で自動更新、localCommit 等でバージョン表示） |
-| Project | プロジェクト（displayName でリネーム可能、terminalMode で PTY 経由 claude 起動、sandboxEnabled で Sandbox 実行対象、replySummaryEnabled で AI 回答契約＝本文要約＋詳細リンクをこのプロジェクトで使うか。後者2つは既定 false） |
-| Session | 作業セッション（= MCP submission。`autoTitle` は AI が付けたスレッド表示名（0033、ユーザー命名の `title` が優先）。`kind`='question' で ask_project の質問ターン、`cancelledAt` で cancel_submission の取消 claim。`handover*` 列でスレッド引継ぎ `n` の引継ぎ元・引継ぎ書を保持。`execCompletedAt`/`planReadyAt`（0037）はスレッド状態バッジ用。サーバーが検知した事実のみを記録） |
+| Project | プロジェクト（aiModel でモデル固定＝`l`、displayName でリネーム可能、terminalMode で PTY 経由 claude 起動、sandboxEnabled で Sandbox 実行対象、replySummaryEnabled で AI 回答契約＝本文要約＋詳細リンクをこのプロジェクトで使うか、sharedInvestigation + sharedInvestigationTools で共用調査モード＝クロスユーザー ask に限り明示列挙したコマンドのみ Bash を許可するか（`DEVRELAY_SHARED_INVESTIGATION` とのAND）。後者3項目は既定 false/false/null） |
+| Session | 作業セッション（= MCP submission。`aiModel` はこのスレッドだけのモデル固定＝`l!`。`autoTitle` は AI が付けたスレッド表示名（0033、ユーザー命名の `title` が優先）。`kind`='question' で ask_project の質問ターン、`cancelledAt` で cancel_submission の取消 claim。`handover*` 列でスレッド引継ぎ `n` の引継ぎ元・引継ぎ書を保持。`execCompletedAt`/`planReadyAt`（0037）はスレッド状態バッジ用。サーバーが検知した事実のみを記録） |
 | Message | 会話メッセージ（`shareToken`/`shareExpiresAt` は AI 回答契約サイクルの公開共有リンク、既定 OFF。`summary` は保存された元文の AI 要約キャッシュ） |
 | BuildLog | ビルド履歴 |
 | MessageFile | メッセージ添付ファイル（bytea BLOB + pgvector embedding） |

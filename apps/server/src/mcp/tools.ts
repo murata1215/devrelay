@@ -65,6 +65,15 @@ import { isKnowledgeAnswerEnabled, acquireAnswerSlot, releaseAnswerSlot, ANSWER_
 import { answerGuardState } from '../services/knowledge-answer-slot.js';
 import { resolveUserLanguage } from '../services/user-settings.js';
 import { isOrgIsolationFixesEnabled } from '../services/org-isolation-guard.js';
+import {
+  isListProjectsRecentEnabled,
+  normalizeListProjectsOptions,
+  resolveProjectActivityAt,
+  sortProjectsByRecency,
+  normalizeSummaryText,
+  ACTIVITY_SUMMARY_MAX_LENGTH,
+} from '../services/project-recency.js';
+import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
 import crypto from 'crypto';
 
 /**
@@ -88,12 +97,65 @@ export function registerMcpTools(server: McpServer, userId: string) {
 
   /**
    * list_projects — ユーザーのプロジェクト一覧を取得
+   *
+   * `sortBy:'recent'`（既定は従来どおり名前順）を指定すると、各プロジェクトの
+   * 最終アクティビティ時刻（`lastActivityAt`、最後の指示/質問送信またはビルド完了の新しい方）
+   * で新しい順に並べ、`lastActivityAt` / `lastThreadTitle` / `lastBuildSummary` / `lastThreadId`
+   * を追加で返す（MCP list_projects 最近使った順サイクル、2026-12-06）。
+   * キルスイッチ `DEVRELAY_MCP_LIST_RECENT`（既定 ON）。
+   * `sortBy` 省略時・OFF 時は返却 JSON のキー構成まで含めて従来と完全に同一。
    */
   server.tool(
     'list_projects',
-    'List all projects the user has access to. Use this when the user wants to know which projects are available or when the target project for an instruction is unclear.',
-    {},
-    async () => {
+    'List all projects the user has access to. Use this when the user wants to know which projects are available or when the target project for an instruction is unclear. ' +
+    'By default projects are sorted alphabetically by name. Pass sortBy:"recent" to instead get the most recently used projects first — ' +
+    'each project then also carries lastActivityAt (ISO timestamp of the last instruction/question sent or build completed, whichever is newer), ' +
+    'lastThreadTitle (the most recent thread\'s title, if any), lastBuildSummary (the most recent build\'s summary, if any), and lastThreadId ' +
+    '(pass this to get_conversation_history to resume reading that thread). Use sortBy:"recent" when the user wants to pick up where they left off.',
+    {
+      sortBy: z.enum(['name', 'recent']).optional().describe(
+        'Sort order (default "name" = alphabetical, the legacy behavior). Use "recent" to get the most ' +
+        'recently used projects first; each project then also carries lastActivityAt / lastThreadTitle / ' +
+        'lastBuildSummary / lastThreadId — use this to resume what the user was just working on.'),
+      limit: z.number().optional().describe(
+        'Max projects to return (sortBy "recent": default 20, max 100; sortBy "name": all projects unless given).'),
+    },
+    async ({ sortBy: rawSortBy, limit: rawLimit }) => {
+      const options = normalizeListProjectsOptions({
+        sortBy: rawSortBy,
+        limit: rawLimit,
+        enabled: isListProjectsRecentEnabled(process.env.DEVRELAY_MCP_LIST_RECENT),
+      });
+
+      const connectedAgents = getConnectedAgents();
+
+      if (options.sortBy === 'name') {
+        // 従来挙動そのもの（キー構成・並び順は完全に不変）。limit が明示された場合のみ take を足す。
+        const projects = await prisma.project.findMany({
+          where: { deletedAt: null, machine: { userId, deletedAt: null } },
+          include: {
+            machine: { select: { id: true, name: true, displayName: true, lastSeenAt: true } },
+          },
+          orderBy: { name: 'asc' },
+          ...(options.limit !== null ? { take: options.limit } : {}),
+        });
+
+        const result = projects.map(p => ({
+          id: p.id,
+          name: p.displayName || p.name,
+          path: p.path,
+          machine: (p as any).machine.displayName || (p as any).machine.name,
+          machineId: p.machineId,
+          online: connectedAgents.has(p.machineId),
+          aiTool: p.defaultAi,
+        }));
+
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify({ projects: result }, null, 2) }],
+        };
+      }
+
+      // sortBy === 'recent'
       const projects = await prisma.project.findMany({
         where: { deletedAt: null, machine: { userId, deletedAt: null } },
         include: {
@@ -101,17 +163,72 @@ export function registerMcpTools(server: McpServer, userId: string) {
         },
         orderBy: { name: 'asc' },
       });
+      const ids = projects.map(p => p.id);
 
-      const connectedAgents = getConnectedAgents();
-      const result = projects.map(p => ({
-        id: p.id,
-        name: p.displayName || p.name,
-        path: p.path,
-        machine: (p as any).machine.displayName || (p as any).machine.name,
-        machineId: p.machineId,
-        online: connectedAgents.has(p.machineId),
-        aiTool: p.defaultAi,
+      // 最終アクティビティ時刻: Session.lastActiveAt / startedAt の最大値（プロジェクト単位）。
+      // 一時セッション（teamexec_/crossquery_/askdesc_/raw_）は LIMIT の手前（この集約の where）で
+      // 除外する（取得後 filter は欠落バグになる、thread-scope.ts の不変条件）。
+      const grouped = ids.length === 0 ? [] : await prisma.session.groupBy({
+        by: ['projectId'],
+        where: { projectId: { in: ids }, userId, ...buildEphemeralSessionIdExclusion() },
+        _max: { lastActiveAt: true, startedAt: true },
+      });
+      const activityByProjectId = new Map<string, number | null>();
+      for (const row of grouped) {
+        activityByProjectId.set(row.projectId, resolveProjectActivityAt({
+          maxLastActiveAtMs: row._max.lastActiveAt ? row._max.lastActiveAt.getTime() : null,
+          maxStartedAtMs: row._max.startedAt ? row._max.startedAt.getTime() : null,
+        }));
+      }
+
+      const withActivity = projects.map(p => ({
+        project: p,
+        activityAtMs: activityByProjectId.get(p.id) ?? null,
       }));
+      const sorted = sortProjectsByRecency(
+        withActivity.map(w => ({ ...w, name: w.project.displayName || w.project.name }))
+      );
+      const limited = options.limit !== null ? sorted.slice(0, options.limit) : sorted;
+      const topIds = limited.map(w => w.project.id);
+
+      // 直近スレッドの題名と sessionId（title > autoTitle、api.ts の表示優先順位と同じ）。
+      // limit 後に絞って引くため、プロジェクトが何件あっても読む行数は limit 件に収まる。
+      const threadRows = topIds.length === 0 ? [] : await prisma.session.findMany({
+        where: { projectId: { in: topIds }, userId, ...buildEphemeralSessionIdExclusion() },
+        orderBy: { lastActiveAt: { sort: 'desc', nulls: 'last' } },
+        distinct: ['projectId'],
+        select: { id: true, projectId: true, title: true, autoTitle: true },
+      });
+      const threadByProjectId = new Map(threadRows.map(t => [t.projectId, t]));
+
+      // 最新ビルドの summary（N+1 回避、api.ts の /api/projects と同じ distinct パターン）。
+      const latestBuilds = topIds.length === 0 ? [] : await prisma.buildLog.findMany({
+        where: { projectId: { in: topIds }, userId },
+        orderBy: { buildNumber: 'desc' },
+        distinct: ['projectId'],
+        select: { projectId: true, summary: true },
+      });
+      const buildByProjectId = new Map(latestBuilds.map(b => [b.projectId, b]));
+
+      const result = limited.map(({ project: p, activityAtMs }) => {
+        const thread = threadByProjectId.get(p.id);
+        const build = buildByProjectId.get(p.id);
+        return {
+          id: p.id,
+          name: p.displayName || p.name,
+          path: p.path,
+          machine: (p as any).machine.displayName || (p as any).machine.name,
+          machineId: p.machineId,
+          online: connectedAgents.has(p.machineId),
+          aiTool: p.defaultAi,
+          lastActivityAt: activityAtMs !== null ? new Date(activityAtMs).toISOString() : null,
+          lastThreadTitle: thread
+            ? normalizeSummaryText(thread.title || thread.autoTitle, ACTIVITY_SUMMARY_MAX_LENGTH)
+            : null,
+          lastBuildSummary: build ? normalizeSummaryText(build.summary, ACTIVITY_SUMMARY_MAX_LENGTH) : null,
+          lastThreadId: thread ? thread.id : null,
+        };
+      });
 
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({ projects: result }, null, 2) }],
@@ -1135,6 +1252,12 @@ export function registerMcpTools(server: McpServer, userId: string) {
           undefined,
           { agentScopeId: submissionId, resumeSessionId: nonNullSession.planAiSessionId! },
         );
+        // Pulse 実行中可視性サイクル（2026-12-07）: submit_instruction/ask_project と同様に
+        // lastActiveAt を更新する。approve_implementation だけがこれを呼んでいなかったため、
+        // 承認→exec 開始後もプラン投入時刻のまま更新されず、`GET /api/threads` の
+        // `orderBy: lastActiveAt desc` + `take` で実行中スレッドが一覧から溢れて消える
+        // 既存バグがあった（Pulse の件数上限カットオフで特に顕著）。
+        touchSessionActivity(submissionId);
       } catch (err) {
         // core#336: claim 解放は自要求が取得した claim に限る。claim 時に設定した approvedAt
         // （claimedAt）との一致を条件に atomic に解放し、他要求が更新した状態を巻き戻さない。

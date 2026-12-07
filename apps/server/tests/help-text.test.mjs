@@ -102,6 +102,15 @@ test('getHelpText: web では link を出さず login を出す / discord・tele
   }
 });
 
+// プロジェクト AI 選択サイクル（2026-12-06）: `a!`（このスレッドだけ AI を変更）がヘルプに載っている
+test('getHelpText: ja/en 双方に `a!` が載っている', () => {
+  for (const lang of ['ja', 'en']) {
+    const t = getHelpText(lang);
+    assert.ok(t.includes('`a!`'), `${lang}: a! が含まれること`);
+    assert.ok(t.includes('`a! 1`'), `${lang}: a! 1 が含まれること`);
+  }
+});
+
 test('getHelpText: 未実装の sum を載せない・空行が二重にならない', () => {
   for (const lang of ['ja', 'en']) {
     for (const platform of [undefined, 'web', 'discord']) {

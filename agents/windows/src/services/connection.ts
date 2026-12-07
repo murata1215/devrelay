@@ -275,7 +275,12 @@ export async function connectToServer(config: AgentConfig, projects: Project[]) 
           // 見てクロスユーザー ask を未申告 Agent に対して断る）。
           // スレッド引継ぎ（thread-handover / thread-handover-make）も未実装のため申告しない
           // （サーバーは `n make` / `n 1` を「未対応」で断る）。
-          capabilities: AGENT_CAPABILITIES.filter((c) => c !== 'raw-completion' && c !== 'plan-gate-hook' && c !== 'thread-handover' && c !== 'thread-handover-make'),
+          // 共用調査モードサイクル（2026-12-05）: cross-ask-shared-investigation も同じ理由
+          // （cross-ask-scope-rules.ts 相当が存在せず PreToolUse フックを実装できない）で未申告。
+          // 実際には plan-gate-hook 未申告の時点でクロスユーザー ask 自体が成立しないため到達しないが、
+          // DEVRELAY_PLAN_GATE_CAPABILITY=0 等でそちらのチェックだけが無効化された場合の保険として、
+          // 明示的に除外しておく。
+          capabilities: AGENT_CAPABILITIES.filter((c) => c !== 'raw-completion' && c !== 'plan-gate-hook' && c !== 'thread-handover' && c !== 'thread-handover-make' && c !== 'cross-ask-shared-investigation'),
         },
       });
 

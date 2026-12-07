@@ -22,8 +22,11 @@
  * `InFlightTurnRegistry` 側に持たせない設計（`getStartedAt()` は読み出し専用）と対になる。
  */
 
-/** 表示用「実行中」とみなす最大経過時間（ms、`inFlightTurns` 側）。台帳本体の6時間 TTL より大幅に短い（30分）。 */
-export const RUNNING_DISPLAY_TTL_MS = 30 * 60 * 1000;
+/** 表示用「実行中」とみなす最大経過時間（ms、`inFlightTurns` 側）の既定値。台帳本体の6時間 TTL より短い（既定2時間）。 */
+export const RUNNING_DISPLAY_TTL_MS = 2 * 60 * 60 * 1000;
+/** `DEVRELAY_RAIL_RUNNING_TTL_MS` の下限・上限（ms）。台帳本体の6時間 TTL は超えさせない。 */
+const RUNNING_DISPLAY_TTL_MIN_MS = 5 * 60 * 1000;
+const RUNNING_DISPLAY_TTL_MAX_MS = 6 * 60 * 60 * 1000;
 
 /**
  * 進捗トラッカー（`progressTrackers`）側の鮮度 TTL（ms）。
@@ -39,6 +42,18 @@ export const RUNNING_FRESHNESS_MS = 10 * 60 * 1000;
  */
 export function isConversationRailEnabled(raw: string | undefined): boolean {
   return raw !== '0';
+}
+
+/**
+ * `DEVRELAY_RAIL_RUNNING_TTL_MS` 環境変数を解釈する（既定 `RUNNING_DISPLAY_TTL_MS`=2時間、
+ * clamp 5分〜6時間）。Sandbox 実行等、出力無しで長時間走るターンでスピナーが早期に消える
+ * 問題（Pulse 実行中可視性サイクル、2026-12-07）への対応。台帳本体（`inFlightTurns`）の
+ * 6時間 TTL は超えさせない（それ以上は台帳自体から消えるため意味が無い）。
+ */
+export function resolveRunningDisplayTtlMs(raw: string | undefined): number {
+  const parsed = Number.parseInt(raw ?? '', 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return RUNNING_DISPLAY_TTL_MS;
+  return Math.min(RUNNING_DISPLAY_TTL_MAX_MS, Math.max(RUNNING_DISPLAY_TTL_MIN_MS, parsed));
 }
 
 /**

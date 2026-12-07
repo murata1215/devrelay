@@ -26,6 +26,7 @@ const INTERACTIVE_POLICY = {
   refuseUnsafeAiTool: false,
   reportAiToolSubstitution: true,
   crossAskScope: false,
+  crossAskBashAllow: [],
 };
 
 const LEGACY_EPHEMERAL_POLICY = {
@@ -44,6 +45,7 @@ const LEGACY_EPHEMERAL_POLICY = {
   refuseUnsafeAiTool: false,
   reportAiToolSubstitution: true,
   crossAskScope: false,
+  crossAskBashAllow: [],
 };
 
 const RESUMABLE_SCOPED_POLICY = {
@@ -63,6 +65,7 @@ const RESUMABLE_SCOPED_POLICY = {
   refuseUnsafeAiTool: true,
   reportAiToolSubstitution: false,
   crossAskScope: true,
+  crossAskBashAllow: [],
 };
 
 const ISOLATED_POLICY = {
@@ -83,6 +86,7 @@ const ISOLATED_POLICY = {
   refuseUnsafeAiTool: true,
   reportAiToolSubstitution: false,
   crossAskScope: true,
+  crossAskBashAllow: [],
 };
 
 const VALID_SCOPE_ID = 'crossask-abc123_XYZ-789';
@@ -310,4 +314,49 @@ test('【不変条件】crossAskScope が true なのは isolated/resumable-scop
   assert.equal(LEGACY_EPHEMERAL_POLICY.crossAskScope, false);
   assert.equal(RESUMABLE_SCOPED_POLICY.crossAskScope, true);
   assert.equal(ISOLATED_POLICY.crossAskScope, true);
+});
+
+// --- 共用調査モードサイクル（2026-12-05）: crossAskBashAllow フィールドの固定 ---
+
+test('resolveSessionStatePolicy: crossAskBashAllow 未指定は常に空配列（4区分すべて）', () => {
+  assert.deepEqual(resolveSessionStatePolicy('normal-session-id', {}).crossAskBashAllow, []);
+  assert.deepEqual(resolveSessionStatePolicy('crossquery_abc123', {}).crossAskBashAllow, []);
+  assert.deepEqual(
+    resolveSessionStatePolicy('crossquery_abc123', { statePolicy: 'isolated' }).crossAskBashAllow,
+    [],
+  );
+  assert.deepEqual(
+    resolveSessionStatePolicy('crossquery_abc123', {
+      statePolicy: 'resumable-scoped',
+      agentScopeId: VALID_SCOPE_ID,
+    }).crossAskBashAllow,
+    [],
+  );
+});
+
+test('resolveSessionStatePolicy: isolated は opts.crossAskBashAllow をそのまま反映する', () => {
+  const rules = ['Bash(node .tools/dbq/q.js *)'];
+  const policy = resolveSessionStatePolicy('crossquery_abc123', { statePolicy: 'isolated', crossAskBashAllow: rules });
+  assert.deepEqual(policy.crossAskBashAllow, rules);
+  assert.deepEqual({ ...policy, crossAskBashAllow: [] }, ISOLATED_POLICY);
+});
+
+test('resolveSessionStatePolicy: resumable-scoped は opts.crossAskBashAllow をそのまま反映する', () => {
+  const rules = ['Bash(node .tools/dbq/q.js *)'];
+  const policy = resolveSessionStatePolicy('crossquery_abc123', {
+    statePolicy: 'resumable-scoped',
+    agentScopeId: VALID_SCOPE_ID,
+    crossAskBashAllow: rules,
+  });
+  assert.deepEqual(policy.crossAskBashAllow, rules);
+  assert.deepEqual({ ...policy, crossAskBashAllow: [] }, RESUMABLE_SCOPED_POLICY);
+});
+
+test('resolveSessionStatePolicy: interactive/legacy は opts.crossAskBashAllow を渡しても無視する（crossAskScope が false の区分では意味を持たない）', () => {
+  const rules = ['Bash(node .tools/dbq/q.js *)'];
+  assert.deepEqual(resolveSessionStatePolicy('normal-session-id', { crossAskBashAllow: rules }).crossAskBashAllow, []);
+  assert.deepEqual(
+    resolveSessionStatePolicy('crossquery_abc123', { crossAskBashAllow: rules }).crossAskBashAllow,
+    [],
+  );
 });

@@ -124,6 +124,12 @@ export function sessionScopeLabel(scope: SessionScope): string {
  *   新ゲートを発火させるため。`connection.ts` 側で `statePolicy.crossAskScope` が true なのに
  *   `strictReadonly` が立たない経路（permissionPolicy 未配線・Devin 等）を検出し、AI を起動せず
  *   拒否するフェイルクローズを別途実装する）。
+ * - crossAskBashAllow（共用調査モードサイクル, 2026-12-05）: クロスユーザー ask で Bash を
+ *   許可する場合の、所有者が明示列挙したコマンドルール一覧（`UserSettings.allowedTools` と
+ *   同じ `Bash(cmd *)` 形式の文字列配列）。空配列（既定）なら Bash は一切開かない
+ *   （`cross-ask-scope-rules.ts` の `decideCrossAskToolPermission()` が参照する）。
+ *   `crossAskScope` に相乗りさせず意図的に別フィールドにしている（1つのフラグに複数の意味を
+ *   載せない。本ファイル冒頭の `refuseUnsafeAiTool`/`crossAskScope` 分離と同じ理由）。
  */
 export interface SessionStatePolicy {
   scopedConversation: boolean;
@@ -141,6 +147,7 @@ export interface SessionStatePolicy {
   refuseUnsafeAiTool: boolean;
   reportAiToolSubstitution: boolean;
   crossAskScope: boolean;
+  crossAskBashAllow: readonly string[];
 }
 
 /** 対話セッション（既存の `!isEphemeral` 分岐と完全一致。全許可・forcePlanTurn/refuseUnsafeAiTool のみ false） */
@@ -160,6 +167,7 @@ const INTERACTIVE_STATE_POLICY: SessionStatePolicy = {
   refuseUnsafeAiTool: false,
   reportAiToolSubstitution: true,
   crossAskScope: false,
+  crossAskBashAllow: [],
 };
 
 /**
@@ -189,6 +197,7 @@ const LEGACY_EPHEMERAL_STATE_POLICY: SessionStatePolicy = {
   refuseUnsafeAiTool: false,
   reportAiToolSubstitution: true,
   crossAskScope: false,
+  crossAskBashAllow: [],
 };
 
 /**
@@ -223,6 +232,7 @@ const RESUMABLE_SCOPED_STATE_POLICY: SessionStatePolicy = {
   refuseUnsafeAiTool: true,
   reportAiToolSubstitution: false,
   crossAskScope: true,
+  crossAskBashAllow: [],
 };
 
 /**
@@ -255,6 +265,7 @@ const ISOLATED_STATE_POLICY: SessionStatePolicy = {
   refuseUnsafeAiTool: true,
   reportAiToolSubstitution: false,
   crossAskScope: true,
+  crossAskBashAllow: [],
 };
 
 /**
@@ -281,6 +292,10 @@ export interface ResolveSessionStatePolicyOptions {
   /** scope dir の識別子。resumable と判定するには `AGENT_SCOPE_ID_PATTERN` を満たす必要がある
    *  （isolated では使わない。agentScopeId の有無に関わらず isolated 判定は変わらない） */
   agentScopeId?: string;
+  /** 共用調査モードサイクル（2026-12-05）: `server:session:start`/`server:ai:prompt` から渡される
+   *  `crossAskBashAllow`。resumable/isolated 以外（従来の一時セッション・対話セッション）では
+   *  無視される（crossAskScope が false の区分では Bash 許可リストに意味が無いため）。 */
+  crossAskBashAllow?: string[];
 }
 
 /**
@@ -317,11 +332,11 @@ export function resolveSessionStatePolicy(
     opts.agentScopeId !== undefined &&
     AGENT_SCOPE_ID_PATTERN.test(opts.agentScopeId)
   ) {
-    return { ...RESUMABLE_SCOPED_STATE_POLICY };
+    return { ...RESUMABLE_SCOPED_STATE_POLICY, crossAskBashAllow: opts.crossAskBashAllow ?? [] };
   }
 
   if (scope === 'crossQuery' && opts.statePolicy === 'isolated') {
-    return { ...ISOLATED_STATE_POLICY };
+    return { ...ISOLATED_STATE_POLICY, crossAskBashAllow: opts.crossAskBashAllow ?? [] };
   }
 
   return { ...LEGACY_EPHEMERAL_STATE_POLICY };

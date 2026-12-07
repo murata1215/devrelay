@@ -1,9 +1,19 @@
 /**
  * 再起動耐性サイクル（2026-11-25）: 会話が終わるまで待ってからサーバーを再起動する CLI。
  *
- * 実行方法: `pnpm --filter @devrelay/server restart:when-idle`
- * （`package.json` の `restart:when-idle` スクリプトが `node dist/scripts/restart-when-idle.js`
- * を実行。ビルド済み dist から動かすため、事前に `pnpm build` が必要）
+ * 実行方法: リポジトリのルートで `pnpm restart:server`
+ * （ルート `package.json` の `restart:server` スクリプトが `node apps/server/dist/scripts/
+ * restart-when-idle.js` を実行。ビルド済み dist から動かすため、事前に `pnpm build` が必要）。
+ * `--status`/`--force` 相当は `restart:server:status`/`restart:server:force`（別スクリプトに
+ * 分けている。`--force` は pnpm 自身の既知フラグと衝突する危険があり、`pnpm run restart:server
+ * --force` のような引数渡しを避けるため）。
+ *
+ * 追補（2026-12-07）: 旧案内 `pnpm --filter @devrelay/server restart:when-idle` は、
+ * リポジトリ外（例: ホームディレクトリが別の pnpm workspace になっている環境）で打つと
+ * 「No projects matched the filters」と出るだけで **exit 0 のまま何もせず終了し、再起動した
+ * つもりになる**事故を誘発した。ルート直下の専用スクリプトに変えたのは、`--filter` の
+ * マッチ失敗という失敗モード自体を構造的に無くすため（package.json が無い場所で打てば
+ * pnpm 自身が非ゼロ終了でエラーにする）。
  *
  * オプション:
  *   --status  待たずに現在の状況だけ表示して終了する（再起動しない）
@@ -18,13 +28,27 @@
  * 会社サーバー等では `.env` の設定がそのまま使われる＝この CLI 自体は OS 間で変更不要）。
  * 再起動予告の配信・graceful shutdown は実行中のサーバープロセス自身の `SIGTERM` ハンドラ
  * （`index.ts` の `shutdown()`）が担うため、この CLI は「いつ叩くか」だけを決める。
+ *
+ * 追補（2026-12-07）: `.env` の読み込みは `import 'dotenv/config'`（cwd の `.env` を読む）
+ * ではなく `__dirname` 基準で `apps/server/.env` を明示指定する。ルートから `pnpm restart:server`
+ * で起動する設計に変えたため、cwd がリポジトリルートになり `apps/server/.env` を暗黙には
+ * 読めなくなったことへの対応（会社の Windows 機等、ルートに `.env` を置いていない環境で
+ * `DEVRELAY_SERVICE_RESTART_CMD` が無視され既定の `pm2 restart` にフォールバックしてしまう
+ * 事故を防ぐ）。
  */
 
-import 'dotenv/config';
+import { config as loadDotenv } from 'dotenv';
 import { exec } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { INFLIGHT_STATE_PATH } from '../services/inflight-state-file.js';
 import { formatInflightEntryLine, type InflightSessionEntry } from '../services/inflight-detail-rules.js';
+
+// このファイルは apps/server/dist/scripts/restart-when-idle.js にビルドされる。
+// 実行時 cwd（リポジトリルート想定）に関わらず、ここから2階層上＝apps/server/.env を読む。
+const SERVER_ENV_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.env');
+loadDotenv({ path: SERVER_ENV_PATH });
 
 const DEFAULT_SERVICE_RESTART_CMD = 'pm2 restart devrelay-server';
 const SERVICE_RESTART_CMD = process.env.DEVRELAY_SERVICE_RESTART_CMD || DEFAULT_SERVICE_RESTART_CMD;

@@ -18,6 +18,14 @@
  * パスの実体解決（realpath）は fs を要するため本ファイルでは行わない。`isPathAllowed` という
  * 呼び出し元注入のコールバック経由で受け取る（`scope-dir.ts` が `session-scope.ts` から
  * path 処理を分離しているのと同じ理由。fs 依存の実装は `cross-ask-path-guard.ts` を参照）。
+ *
+ * 共用調査モードサイクル（2026-12-05）: DB/NFS を読み取り専用に固めた専用調査端末等、上記の
+ * 実被害の前提（所有者の会話記録・他プロジェクト名の漏洩、書き込みによる破壊）が成立しない
+ * プロジェクトに限り、所有者が明示列挙したコマンドだけ Bash を許可できるようにする
+ * （`bashAllowed`/`isBashCommandAllowed` パラメータ、既定は従来どおり false＝Bash 不可）。
+ * Bash の可否判定自体は `plan-permission.ts` の関数群（`decideBashCommand()` 等）を組み合わせて
+ * `ai-runner.ts` が実装する（本ファイルは外部 import ゼロの規約のため `plan-permission.ts` を
+ * import しない。`isPathAllowed` と同じコールバック注入の流儀）。
  */
 
 /** decideCrossAskToolPermission の判定結果。plan-permission.ts の PlanPermissionDecision と
@@ -32,6 +40,15 @@ export type CrossAskPermissionDecision =
  * （未知の新ツール名に対しても fail-closed = 列挙されていないツールは生えない）。
  */
 export const CROSS_ASK_TOOLS: readonly string[] = ['Read', 'Grep', 'Glob'];
+
+/**
+ * 共用調査モードサイクル（2026-12-05）: `bashAllowed` に応じた利用可能ツール名の集合を組み立てる。
+ * `CROSS_ASK_TOOLS` 自体は変更しない（既存テスト・呼び出し元との後方互換のため、Bash を含まない
+ * 基底集合のまま維持する）。
+ */
+export function buildCrossAskTools(bashAllowed: boolean): readonly string[] {
+  return bashAllowed ? [...CROSS_ASK_TOOLS, 'Bash'] : CROSS_ASK_TOOLS;
+}
 
 /**
  * クロス ask 専用の自動メモリ退避先（auto-memory 遮断・第3層。`raw-completion-mode.ts` の
@@ -62,6 +79,9 @@ const ALLOWED_INPUT_KEYS: Readonly<Record<string, readonly string[]>> = {
   Read: ['file_path', 'offset', 'limit'],
   Grep: ['pattern', 'path', 'glob', 'type', 'output_mode', '-A', '-B', '-C', '-n', '-i', 'multiline', 'head_limit'],
   Glob: ['pattern', 'path'],
+  // 共用調査モードサイクル: `run_in_background` は意図的に含めない（非同期/バックグラウンド実行は
+  // 本モジュールの判定・監査の対象外になるため、常に unknownArgument で deny する）。
+  Bash: ['command', 'description', 'timeout'],
 };
 
 /** パスとして realpath 判定すべき引数キー（ツールごと）。 */
@@ -159,6 +179,19 @@ export interface DecideCrossAskToolPermissionParams {
    * true を返した場合のみ allow する。
    */
   isPathAllowed: (rawValue: string) => boolean;
+  /**
+   * 共用調査モードサイクル（2026-12-05）: Bash を許可リストの対象にするか（既定 false）。
+   * false のときは `toolName === 'Bash'` が③で deny され、`isBashCommandAllowed` は呼ばれない。
+   */
+  bashAllowed?: boolean;
+  /**
+   * `toolName === 'Bash'` のときに呼ばれる、コマンド文字列そのものの可否判定コールバック。
+   * `ai-runner.ts` が `plan-permission.ts` の `decideBashCommand()`（所有者が明示列挙した
+   * ルールのみを対象に、`readonlyBashCommands` のフォールバックを使わず判定）と、トークン単位の
+   * 越境チェック（`isDeniedProjectRelativePath()`・絶対パス/`..`/`~`/変数展開の拒否）を
+   * 組み合わせて実装する。`bashAllowed` が false の場合は呼ばれない。
+   */
+  isBashCommandAllowed?: (command: string) => boolean;
 }
 
 function deny(reason: string, detail: string): CrossAskPermissionDecision {
@@ -167,12 +200,15 @@ function deny(reason: string, detail: string): CrossAskPermissionDecision {
 
 /**
  * クロス ask スコープの PreToolUse 判定本体。判定順:
- * ① MCP 経由 → deny ② サブエージェント発 → deny ③ ツール名が許可集合（Read/Grep/Glob）に無い → deny
- * ④ 未知の引数キーがある → deny（新発見⑥） ⑤ パス引数がプロジェクト外または deny 一覧に当たる → deny
+ * ① MCP 経由 → deny ② サブエージェント発 → deny
+ * ③ ツール名が許可集合（Read/Grep/Glob、`bashAllowed` なら + Bash）に無い → deny
+ * ④ 未知の引数キーがある → deny（新発見⑥）
+ * ⑤-Bash: `isBashCommandAllowed(command)` が false → deny（共用調査モード専用の経路）
+ * ⑤-その他: パス引数がプロジェクト外または deny 一覧に当たる → deny
  * ⑥ グロブ系引数が相対以外 → deny ⑦ すべて通過 → allow
  */
 export function decideCrossAskToolPermission(params: DecideCrossAskToolPermissionParams): CrossAskPermissionDecision {
-  const { toolName, input, hasMcpServer, hasAgentId, isPathAllowed } = params;
+  const { toolName, input, hasMcpServer, hasAgentId, isPathAllowed, bashAllowed = false, isBashCommandAllowed } = params;
 
   if (hasMcpServer) {
     return deny('crossAskPolicy:mcpServer', 'MCP 経由のツールはこの質問では使用できません。');
@@ -180,7 +216,7 @@ export function decideCrossAskToolPermission(params: DecideCrossAskToolPermissio
   if (hasAgentId) {
     return deny('crossAskPolicy:subagent', 'サブエージェント経由のツール呼び出しはこの質問では使用できません。');
   }
-  if (!CROSS_ASK_TOOLS.includes(toolName)) {
+  if (!buildCrossAskTools(bashAllowed).includes(toolName)) {
     return deny('crossAskPolicy:notInAllowlist', `この質問では使用できないツールです: ${toolName}`);
   }
 
@@ -189,6 +225,17 @@ export function decideCrossAskToolPermission(params: DecideCrossAskToolPermissio
     if (!allowedKeys.includes(key)) {
       return deny('crossAskPolicy:unknownArgument', `未知の引数キーです: ${toolName}.${key}`);
     }
+  }
+
+  if (toolName === 'Bash') {
+    const command = input.command;
+    if (typeof command !== 'string' || command.trim().length === 0) {
+      return deny('crossAskPolicy:bashCommandNotAllowed', 'command が空または文字列ではありません。');
+    }
+    if (!isBashCommandAllowed || !isBashCommandAllowed(command)) {
+      return deny('crossAskPolicy:bashCommandNotAllowed', `許可されていないコマンドです: ${command}`);
+    }
+    return { behavior: 'allow' };
   }
 
   const pathKeys = PATH_ARGUMENT_KEYS[toolName] ?? [];
@@ -250,11 +297,13 @@ export interface CrossAskSdkOverrides {
  *
  * @param autoMemoryDirectory 自動メモリの注入元をそらす先（最後の砦。実際には `autoMemoryEnabled:false`
  *   で読み書き自体を止めるため到達しない想定だが、raw-completion-mode.ts と同じ3層防御に揃える）
+ * @param bashAllowed 共用調査モードサイクル（2026-12-05）: true のとき `tools`/`disallowedTools` の
+ *   両方に Bash を反映する（`BashOutput`/`KillShell` は非同期実行に使うため常に disallowed のまま）。
  */
-export function buildCrossAskSdkOverrides(autoMemoryDirectory: string): CrossAskSdkOverrides {
+export function buildCrossAskSdkOverrides(autoMemoryDirectory: string, bashAllowed: boolean = false): CrossAskSdkOverrides {
   return {
-    tools: CROSS_ASK_TOOLS,
-    disallowedTools: CROSS_ASK_DISALLOWED_TOOLS,
+    tools: buildCrossAskTools(bashAllowed),
+    disallowedTools: bashAllowed ? CROSS_ASK_DISALLOWED_TOOLS.filter((t) => t !== 'Bash') : CROSS_ASK_DISALLOWED_TOOLS,
     mcpServers: {},
     strictMcpConfig: true,
     skills: [],
@@ -298,12 +347,16 @@ export function buildCrossAskEnv(baseEnv: Record<string, string | undefined>): R
  * @param init SDK から受け取った `system/init` メッセージの一部（`tools`/`mcp_servers`/
  *   `permissionMode`/`cwd`）
  * @param expectedCwdReal realpath 済みのプロジェクトルート（`init.cwd` と一致するはずの値）
+ * @param bashAllowed 共用調査モードサイクル: true のとき `init.tools` に Bash が含まれていても
+ *   想定外として扱わない。
  */
 export function decideCrossAskInitAssertion(
   init: { tools?: string[]; mcp_servers?: Array<{ name: string }>; permissionMode?: string; cwd?: string },
   expectedCwdReal: string,
+  bashAllowed: boolean = false,
 ): { ok: true } | { ok: false; reason: string } {
-  const unexpectedTools = (init.tools ?? []).filter((t) => !CROSS_ASK_TOOLS.includes(t));
+  const allowedToolNames = buildCrossAskTools(bashAllowed);
+  const unexpectedTools = (init.tools ?? []).filter((t) => !allowedToolNames.includes(t));
   if (unexpectedTools.length > 0) {
     return { ok: false, reason: `init.tools に想定外のツールが含まれる: ${unexpectedTools.join(',')}` };
   }
