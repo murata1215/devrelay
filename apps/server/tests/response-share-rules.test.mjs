@@ -139,3 +139,13 @@ test('buildShareUrl: <base>/s/<token> を組み立てる', () => {
   assert.equal(buildShareUrl('TOKEN123', { PUBLIC_URL: 'https://example.com' }), 'https://example.com/s/TOKEN123');
   assert.equal(buildShareUrl('TOKEN123', {}), 'https://app.devrelay.io/s/TOKEN123');
 });
+
+// 機能設定の組織単位化（2026-12-08）: 組織指定 → 個人 → サーバー既定 → 30 日
+test('resolveShareTtlDays: 組織の指定は個人設定より優先する', () => {
+  assert.equal(resolveShareTtlDays('3', '30', 7), 7);
+});
+test('resolveShareTtlDays: 組織未指定なら従来どおり個人 → サーバー既定 → 30', () => {
+  assert.equal(resolveShareTtlDays('3', '10', undefined), 10);
+  assert.equal(resolveShareTtlDays('3', null, undefined), 3);
+  assert.equal(resolveShareTtlDays(undefined, null, undefined), 30);
+});

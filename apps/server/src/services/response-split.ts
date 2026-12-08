@@ -15,8 +15,8 @@
 import { prisma } from '../db/client.js';
 import { isEphemeralSessionId } from './thread-scope.js';
 import { isBriefReplyEnabled } from './brief-reply-rules.js';
-import { isResponseShareEnabled, isShareExpired, buildShareUrl, daysRemaining } from './response-share-rules.js';
-import { ensureShareToken, resolveShareTtlDaysForSession } from './response-share.js';
+import { isShareExpired, buildShareUrl, daysRemaining } from './response-share-rules.js';
+import { ensureShareToken, resolveSharePolicyForSession } from './response-share.js';
 import { cleanAiResponse } from './response-split-rules.js';
 import { isReplySummaryEnabled, resolveSummaryMinChars, shouldSummarize, decideReplySummaryGate } from './reply-summary-rules.js';
 import { generateReplySummary } from './reply-summary.js';
@@ -72,16 +72,17 @@ export async function resolveLiveDeliveryContent(
   ) {
     const summary = await generateReplySummary({ messageId, sessionId, content: original, projectReplySummaryEnabled });
     if (summary) {
-      if (isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE)) {
-        try {
-          const ttlDays = await resolveShareTtlDaysForSession(sessionId);
-          const token = await ensureShareToken(messageId, ttlDays);
+      try {
+        // 発行可否・有効日数は所有者の組織設定 → 個人設定 → 環境変数で決まる
+        const policy = await resolveSharePolicyForSession(sessionId);
+        if (policy.enabled) {
+          const token = await ensureShareToken(messageId, policy.ttlDays);
           if (token) {
-            return { chatText: summary, shareUrl: buildShareUrl(token, process.env), ttlDays };
+            return { chatText: summary, shareUrl: buildShareUrl(token, process.env), ttlDays: policy.ttlDays };
           }
-        } catch (err) {
-          console.error('[ResponseSplit] resolveLiveDeliveryContent: failed to issue share link for AI summary:', (err as Error).message);
         }
+      } catch (err) {
+        console.error('[ResponseSplit] resolveLiveDeliveryContent: failed to issue share link for AI summary:', (err as Error).message);
       }
       // リンクを作れない場合、要約だけを見せると元文が読めなくなるため、元文を使う
     }
@@ -93,18 +94,21 @@ export async function resolveLiveDeliveryContent(
 /**
  * 保存済みメッセージの読み出し用（REST 履歴 API）。新規に要約 AI は呼ばず、既存の
  * `summary`/`shareToken`/`shareExpiresAt`（DB に保存済みなら）だけを見る。
+ *
+ * @param shareEnabled 公開共有リンクが有効か（呼び出し側が組織設定 → 環境変数で解決する。
+ *   公開ルート `response-share-api.ts` と同じ判定にして、開けないリンクを表示しないため）。
  */
 export function resolveStoredDeliveryContent(message: {
   content: string;
   summary: string | null;
   shareToken: string | null;
   shareExpiresAt: Date | null;
-}): DeliveryContent {
+}, shareEnabled: boolean): DeliveryContent {
   if (!isBriefReplyEnabled(process.env.DEVRELAY_BRIEF_REPLY)) {
     return { chatText: message.content, shareUrl: null, ttlDays: null };
   }
 
-  const shareable = isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE) && !!message.shareToken && !isShareExpired(message.shareExpiresAt);
+  const shareable = shareEnabled && !!message.shareToken && !isShareExpired(message.shareExpiresAt);
   // 保存済みの AI 要約があり、元文を開ける場合だけ本文を短くする。
   if (message.summary && shareable) {
     const ttlDays = daysRemaining(message.shareExpiresAt);

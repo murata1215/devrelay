@@ -192,7 +192,7 @@ describe('routes/api.ts: 新 2 ルートが独自の認可クエリを持たな�
   });
 
   test('両ルートが isCrossTeamEnabled と isCrossTeamChatEnabled の AND でガードされている', () => {
-    assert.match(body, /crossTeamChatFeatureEnabled\(\)/);
+    assert.match(body, /crossTeamChatFeatureEnabled\(userId\)/);
   });
 
   test('履歴ルートの where に requestedByUserId がある', () => {

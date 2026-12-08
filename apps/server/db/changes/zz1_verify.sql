@@ -81,6 +81,7 @@ WITH expected(table_name, column_name) AS (
   ('Organization', 'allowedIpRanges'),
   ('Organization', 'aiModelDefaults'),
   ('Organization', 'usageCaseMode'),
+  ('Organization', 'featureDefaults'),
   ('OrganizationMember', 'id'),
   ('OrganizationMember', 'organizationId'),
   ('OrganizationMember', 'userId'),

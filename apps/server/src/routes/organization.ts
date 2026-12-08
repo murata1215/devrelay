@@ -21,6 +21,14 @@ import {
   isOrgProviderControlEnabled,
 } from '../services/org-ai-defaults.js';
 import { decideUsageCaseMode, type UsageCaseMode } from '../services/usage-rules.js';
+import {
+  parseOrgFeatureDefaults,
+  serializeOrgFeatureDefaults,
+  computeEffectiveOrgFeatures,
+  applyOrgFeaturePatch,
+  isOrgFeatureControlEnabled,
+  type OrgFeatureDefaults,
+} from '../services/org-feature-defaults.js';
 
 /**
  * エンタープライズモード（組織）API。
@@ -498,6 +506,62 @@ export async function organizationRoutes(app: FastifyInstance) {
       legacyRequired: process.env.DEVRELAY_USAGE_CASE_REQUIRED,
     });
     return { ok: true, orgMode: next, mode };
+  });
+
+  // ========================================
+  // GET/PUT /api/org/features — 機能設定の組織単位化（2026-12-08）
+  // クロスユーザー系・公開共有リンク系の組織既定。閲覧はメンバー全員（自分の画面の挙動に直結するため）、
+  // 変更は admin のみ。`DEVRELAY_ORG_FEATURE_DEFAULTS=0` のときは保存値を適用値に反映しない。
+  // ========================================
+  const buildOrgFeaturesResponse = (orgValues: OrgFeatureDefaults) => {
+    const controlEnabled = isOrgFeatureControlEnabled(process.env.DEVRELAY_ORG_FEATURE_DEFAULTS);
+    return {
+      orgValues,
+      effective: computeEffectiveOrgFeatures(controlEnabled ? orgValues : {}, process.env),
+      controlEnabled,
+    };
+  };
+
+  app.get('/api/org/features', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id as string;
+    const membership = await getMembership(userId);
+    if (!membership) {
+      return reply.status(404).send({ error: '組織に所属していません' });
+    }
+    return {
+      ...buildOrgFeaturesResponse(parseOrgFeatureDefaults(membership.organization.featureDefaults)),
+      role: membership.role,
+    };
+  });
+
+  // body: { values: { <key>: boolean | number | null } }（null で未設定に戻す＝環境変数に従う。指定キーのみ更新）
+  app.put('/api/org/features', async (request, reply) => {
+    // @ts-ignore
+    const userId = request.user.id as string;
+    const membership = await requireOrgAdmin(userId, reply);
+    if (!membership) return;
+
+    const body = request.body as { values?: unknown } | undefined;
+    const values = body?.values;
+    if (!values || typeof values !== 'object' || Array.isArray(values)) {
+      return reply.status(400).send({ error: 'values はオブジェクトで指定してください' });
+    }
+    const patched = applyOrgFeaturePatch(
+      parseOrgFeatureDefaults(membership.organization.featureDefaults),
+      values as Record<string, unknown>,
+    );
+    if (!patched.ok) {
+      return reply.status(400).send({ error: `設定値が不正です: ${patched.key}` });
+    }
+
+    console.log(`🔧 機能設定の組織設定更新: org=${membership.organizationId} by user=${userId} patch=${JSON.stringify(values)}`);
+    await prisma.organization.update({
+      where: { id: membership.organizationId },
+      data: { featureDefaults: serializeOrgFeatureDefaults(patched.next as Record<string, unknown>) },
+    });
+
+    return { ok: true, ...buildOrgFeaturesResponse(patched.next), role: membership.role };
   });
 
   // ========================================

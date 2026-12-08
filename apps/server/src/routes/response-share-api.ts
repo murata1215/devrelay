@@ -8,13 +8,15 @@
  *   （公開面の最小化）。token 不一致・期限切れ・キルスイッチ OFF は一律 404
  *   （Usage サイネージと同じ作法）。結果は 1 分キャッシュ。
  *
- * キルスイッチ: `DEVRELAY_RESPONSE_SHARE=0`（既定）で全ルート 404。
+ * 有効かどうかは **セッション所有者の組織設定 → `DEVRELAY_RESPONSE_SHARE`** で判定する
+ * （組織で OFF にすると発行済みリンクもキャッシュの 1 分後には閉じる）。
  */
 
 import { FastifyInstance } from 'fastify';
 import { prisma } from '../db/client.js';
 import { isResponseShareEnabled, isPlausibleShareToken, isShareExpired } from '../services/response-share-rules.js';
 import { cleanAiResponse } from '../services/response-split-rules.js';
+import { resolveOrgFlag } from '../services/org-feature-defaults.js';
 
 interface SharedResponseBody {
   content: string;
@@ -29,9 +31,6 @@ const SHARE_CACHE_MS = 60_000;
 
 export async function responseShareRoutes(app: FastifyInstance) {
   app.get('/api/public/response/:token', async (request, reply) => {
-    if (!isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE)) {
-      return reply.status(404).send({ error: 'Not found' });
-    }
     const { token } = request.params as { token: string };
     if (!isPlausibleShareToken(token)) {
       return reply.status(404).send({ error: 'Not found' });
@@ -46,10 +45,14 @@ export async function responseShareRoutes(app: FastifyInstance) {
         content: true,
         createdAt: true,
         shareExpiresAt: true,
-        session: { select: { project: { select: { name: true, displayName: true } } } },
+        session: { select: { userId: true, project: { select: { name: true, displayName: true } } } },
       },
     });
     if (!message || isShareExpired(message.shareExpiresAt)) {
+      return reply.status(404).send({ error: 'Not found' });
+    }
+    const envEnabled = isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE);
+    if (!(await resolveOrgFlag(message.session.userId, 'responseShare', envEnabled))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 

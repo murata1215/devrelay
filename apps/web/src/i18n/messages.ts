@@ -134,6 +134,7 @@ export const messages = {
   'settings.shareTtl.placeholder': { en: '30 (default)', ja: '30（既定）' },
   'settings.shareTtl.unit': { en: 'days', ja: '日間' },
   'settings.shareTtl.saved': { en: 'Saved', ja: '保存しました' },
+  'settings.shareTtl.orgLocked': { en: 'Fixed to {days} days by your organization', ja: '組織で {days} 日間に固定されています' },
   'settings.shareTtl.saveFailed': { en: 'Failed to save this setting', ja: 'この設定の保存に失敗しました' },
   'settings.title': { en: 'Settings', ja: '設定' },
   'settings.tabs.general': { en: 'General', ja: '一般' },

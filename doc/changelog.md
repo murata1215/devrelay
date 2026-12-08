@@ -6,6 +6,19 @@
 
 ## 実装済み機能
 
+### 機能設定の組織単位化 (2026-12-08)
+
+- ユーザー要望（`.env` に書いていたクロスユーザー系・共有リンク系の設定を組織設定に入れたい）に対応。
+  設定画面の組織タブに「機能設定」カードを追加（admin のみ。各項目「サーバー既定に従う／有効／無効」と
+  数値 3 項目、実際の適用値を併記）
+- `Organization.featureDefaults`（JSON、DB 0044）、`services/org-feature-defaults.ts`、
+  `GET/PUT /api/org/features`。キルスイッチ `DEVRELAY_ORG_FEATURE_DEFAULTS`
+- 優先順位は 組織 → 環境変数 → 既定。共有リンクの保存期間のみ 組織 → 個人 → 環境変数 → 30 日
+  （組織指定中は個人の入力欄を無効化して理由を表示）
+- 公開共有リンクの閲覧ルートも所有者の組織設定で判定する（組織で ON・env OFF のとき発行リンクが
+  404 になるのを防ぐ。組織で OFF にすると発行済みリンクも閉じる）
+- 詳細 `doc/devlog/2026-12-08_org_feature_defaults.md`
+
 ### opencode のエラー表示修正 (2026-12-08)
 
 - 返事が届いているのに「モデルの起動に失敗しました」と出る不具合を直した。詳細 `doc/devlog/2026-12-08_opencode_error_after_reply.md`

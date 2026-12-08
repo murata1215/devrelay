@@ -21,7 +21,7 @@ import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
 import { buildEmptyEndedThreadExclusion, isHideEmptyEndedEnabled } from '../services/thread-list-filter.js';
 import { stripAiNoise, pickFirstLabelUserMessage } from '../services/thread-label-source.js';
 import { resolveStoredDeliveryContent } from '../services/response-split.js';
-import { buildShareSuffix } from '../services/response-share-rules.js';
+import { isResponseShareEnabled, buildShareSuffix } from '../services/response-share-rules.js';
 import { isThreadAutoTitleEnabled } from '../services/thread-auto-title-rules.js';
 import { isConversationRailEnabled, resolveRunning, resolveRunningDisplayTtlMs } from '../services/thread-activity.js';
 import { mergeRunningFirst, isRailRunningFirstEnabled } from '../services/rail-running-first.js';
@@ -84,6 +84,7 @@ import {
   getUnreadCount,
 } from '../services/notification-service.js';
 import { contentDisposition } from '../services/content-disposition.js';
+import { resolveOrgFeatureDefaults, resolveOrgFlag, decideOrgFlag, pickOrgNumberRaw } from '../services/org-feature-defaults.js';
 
 const execAsync = promisify(exec);
 
@@ -123,9 +124,9 @@ type SessionWithRelations = Session & {
  * 知らないクライアント（モバイルアプリ等）でリンクが消えてしまう事故が実機で発覚したため）。
  * `shareUrl` フィールド自体も互換のため引き続き返す。
  */
-function applyResponseSplitForHistoryRow(m: { role: string; content: string; summary: string | null; shareToken: string | null; shareExpiresAt: Date | null }): { content: string; shareUrl: string | null } {
+function applyResponseSplitForHistoryRow(m: { role: string; content: string; summary: string | null; shareToken: string | null; shareExpiresAt: Date | null }, shareEnabled: boolean): { content: string; shareUrl: string | null } {
   if (m.role !== 'ai') return { content: m.content, shareUrl: null };
-  const delivery = resolveStoredDeliveryContent({ content: m.content, summary: m.summary, shareToken: m.shareToken, shareExpiresAt: m.shareExpiresAt });
+  const delivery = resolveStoredDeliveryContent({ content: m.content, summary: m.summary, shareToken: m.shareToken, shareExpiresAt: m.shareExpiresAt }, shareEnabled);
   const content = delivery.shareUrl ? delivery.chatText + buildShareSuffix('markdown', delivery.shareUrl, delivery.ttlDays ?? 0) : delivery.chatText;
   return { content, shareUrl: delivery.shareUrl };
 }
@@ -1289,11 +1290,12 @@ export async function apiRoutes(app: FastifyInstance) {
 
     // 時系列順（古い→新しい）に並び替えて返す
     result.reverse();
+    const shareEnabled = await resolveOrgFlag(userId, 'responseShare', isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE));
 
     reply.header('Cache-Control', 'no-store');
     return reply.send({
       messages: result.map(m => {
-        const split = applyResponseSplitForHistoryRow(m);
+        const split = applyResponseSplitForHistoryRow(m, shareEnabled);
         return {
           id: m.id,
           role: m.role,
@@ -2142,10 +2144,11 @@ export async function apiRoutes(app: FastifyInstance) {
 
     // 時系列順（古い→新しい）に並び替えて返す
     result.reverse();
+    const shareEnabled = await resolveOrgFlag(userId, 'responseShare', isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE));
 
     return reply.send({
       messages: result.map(m => {
-        const split = applyResponseSplitForHistoryRow(m);
+        const split = applyResponseSplitForHistoryRow(m, shareEnabled);
         return {
           id: m.id,
           role: m.role,
@@ -3443,7 +3446,7 @@ export async function apiRoutes(app: FastifyInstance) {
     // （既定状態での負荷ゼロを維持。publishFeatureEnabled() は DEVRELAY_CROSS_TEAM と
     // DEVRELAY_CROSS_TEAM_PUBLISH の AND）。ON のときだけ visibility/subscriberCount を
     // レスポンスに足す（OFF 時はキーごと省略し旧レスポンスと構造的に同一を保つ）。
-    const publishEnabled = publishFeatureEnabled();
+    const publishEnabled = await publishFeatureEnabled(userId);
     const subscriberCountByTeamId = new Map<string, number>();
     if (publishEnabled && teams.length > 0) {
       const counts = await prisma.teamSubscription.groupBy({
@@ -3678,7 +3681,7 @@ export async function apiRoutes(app: FastifyInstance) {
   /** 同一組織内の招待候補ユーザー一覧（プロジェクト名は一切返さない。情報漏えい対策） */
   app.get('/api/teams/org-candidates', async (request, reply) => {
     const userId = (request as any).user.id as string;
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -3708,7 +3711,7 @@ export async function apiRoutes(app: FastifyInstance) {
   /** 自分宛・自分発のクロスユーザー Team 招待一覧 */
   app.get('/api/teams/invites', async (request, reply) => {
     const userId = (request as any).user.id as string;
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.send({ inbox: [], outbox: [] });
     }
 
@@ -3755,7 +3758,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const { teamId } = request.params as { teamId: string };
     const { inviteeUserId } = (request.body || {}) as { inviteeUserId?: string };
 
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.status(404).send({ error: 'Not found' });
     }
     if (!inviteeUserId) {
@@ -3823,7 +3826,7 @@ export async function apiRoutes(app: FastifyInstance) {
       ? [...new Set(body.projectIds.filter((p): p is string => typeof p === 'string' && p.length > 0))]
       : (typeof body.projectId === 'string' && body.projectId ? [body.projectId] : []);
 
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.status(404).send({ error: 'Not found' });
     }
     if (projectIds.length === 0) {
@@ -3911,7 +3914,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.post('/api/teams/invites/:id/decline', async (request, reply) => {
     const userId = (request as any).user.id as string;
     const { id } = request.params as { id: string };
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -3936,7 +3939,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.delete('/api/teams/invites/:id', async (request, reply) => {
     const userId = (request as any).user.id as string;
     const { id } = request.params as { id: string };
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -3960,7 +3963,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.delete('/api/teams/members/:memberId/grant', async (request, reply) => {
     const userId = (request as any).user.id as string;
     const { memberId } = request.params as { memberId: string };
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4018,7 +4021,7 @@ export async function apiRoutes(app: FastifyInstance) {
    */
   app.get('/api/teams/shared-by-me', async (request, reply) => {
     const userId = (request as any).user.id as string;
-    if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+    if (!(await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))) {
       return reply.send({ shares: [] });
     }
 
@@ -4067,8 +4070,8 @@ export async function apiRoutes(app: FastifyInstance) {
   // 認可本体は listCrossTeamAskCandidateProjects() に一本化（新しい認可クエリを書かない）。
   // ==========================================================================
 
-  const crossTeamChatFeatureEnabled = () =>
-    isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM) &&
+  const crossTeamChatFeatureEnabled = async (userId: string) =>
+    (await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM))) &&
     isCrossTeamChatEnabled(process.env.DEVRELAY_CROSS_TEAM_CHAT);
 
   /**
@@ -4083,7 +4086,7 @@ export async function apiRoutes(app: FastifyInstance) {
    */
   app.get('/api/cross-team/ask-targets', async (request, reply) => {
     const userId = (request as any).user.id as string;
-    if (!crossTeamChatFeatureEnabled()) {
+    if (!(await crossTeamChatFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4110,8 +4113,10 @@ export async function apiRoutes(app: FastifyInstance) {
     const memoryByProjectId = new Map<string, CrossAskTargetRow['memory']>();
     if (resetEnabled) {
       const isolationEnabled = isCrossAskIsolationEnabled(process.env.DEVRELAY_CROSS_ASK_ISOLATION);
-      const resumeEnabled = isCrossAskResumeEnabled(process.env.DEVRELAY_CROSS_ASK_RESUME);
-      const maxTurns = resolveCrossAskResumeMaxTurns(process.env.DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS);
+      // 組織設定（クロス ask は同一組織限定のため閲覧者本人の組織を見る。runner と同じ判定）
+      const features = await resolveOrgFeatureDefaults(userId);
+      const resumeEnabled = decideOrgFlag(features.crossAskResume, isCrossAskResumeEnabled(process.env.DEVRELAY_CROSS_ASK_RESUME));
+      const maxTurns = resolveCrossAskResumeMaxTurns(pickOrgNumberRaw(features.crossAskResumeMaxTurns, process.env.DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS));
 
       // 候補数ぶんのクエリを出さず 1 クエリで全候補分の crossask- scope 行を取得し、
       // JS 側で projectId → scopeIdBase の突合を行う（cross-ask-target-state.ts の docstring参照）。
@@ -4183,7 +4188,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const userId = (request as any).user.id as string;
     const { projectId } = request.params;
 
-    if (!crossTeamChatFeatureEnabled() || !isCrossAskResetEnabled(process.env.DEVRELAY_CROSS_ASK_RESET)) {
+    if (!(await crossTeamChatFeatureEnabled(userId)) || !isCrossAskResetEnabled(process.env.DEVRELAY_CROSS_ASK_RESET)) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4221,7 +4226,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const limit = Math.min(100, Math.max(1, parseInt(request.query.limit || '30', 10) || 30));
     const before = request.query.before || undefined;
 
-    if (!crossTeamChatFeatureEnabled()) {
+    if (!(await crossTeamChatFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4261,6 +4266,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const hasMore = messages.length > limit;
     const result = hasMore ? messages.slice(0, limit) : messages;
     result.reverse();
+    const shareEnabled = await resolveOrgFlag(userId, 'responseShare', isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE));
 
     const scopeIdBase = buildCrossAskScopeIdBase(createHash('sha256').update(`${userId}\0${projectId}`).digest('hex'));
 
@@ -4268,7 +4274,7 @@ export async function apiRoutes(app: FastifyInstance) {
     return reply.send({
       messages: result.map(m => {
         const generation = parseCrossAskScopeGeneration(m.session.agentScopeId ?? '', scopeIdBase);
-        const split = applyResponseSplitForHistoryRow(m);
+        const split = applyResponseSplitForHistoryRow(m, shareEnabled);
         return {
           id: m.id,
           role: m.role,
@@ -4292,9 +4298,11 @@ export async function apiRoutes(app: FastifyInstance) {
   // ==========================================================================
 
   /** このブロック共通のキルスイッチ判定（2 つの ON が AND 条件）。 */
-  const publishFeatureEnabled = () =>
-    isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM) &&
-    isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH);
+  const publishFeatureEnabled = async (userId: string) => {
+    const features = await resolveOrgFeatureDefaults(userId);
+    return decideOrgFlag(features.crossTeam, isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) &&
+      decideOrgFlag(features.crossTeamPublish, isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH));
+  };
 
   /**
    * 公開型 Team（Phase A）: チームの公開設定を変更する（Team オーナーのみ）。
@@ -4307,7 +4315,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const { teamId } = request.params as { teamId: string };
     const { visibility } = (request.body || {}) as { visibility?: string };
 
-    if (!publishFeatureEnabled()) {
+    if (!(await publishFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
     if (visibility !== 'private' && visibility !== 'organization') {
@@ -4365,7 +4373,7 @@ export async function apiRoutes(app: FastifyInstance) {
    */
   app.get('/api/teams/published', async (request, reply) => {
     const userId = (request as any).user.id as string;
-    if (!publishFeatureEnabled()) {
+    if (!(await publishFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4416,7 +4424,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.post('/api/teams/:teamId/subscribe', async (request, reply) => {
     const userId = (request as any).user.id as string;
     const { teamId } = request.params as { teamId: string };
-    if (!publishFeatureEnabled()) {
+    if (!(await publishFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4491,7 +4499,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.delete('/api/teams/:teamId/subscribe', async (request, reply) => {
     const userId = (request as any).user.id as string;
     const { teamId } = request.params as { teamId: string };
-    if (!publishFeatureEnabled()) {
+    if (!(await publishFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4527,7 +4535,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/teams/:teamId/subscribers', async (request, reply) => {
     const userId = (request as any).user.id as string;
     const { teamId } = request.params as { teamId: string };
-    if (!publishFeatureEnabled()) {
+    if (!(await publishFeatureEnabled(userId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 
@@ -4560,7 +4568,7 @@ export async function apiRoutes(app: FastifyInstance) {
   app.delete('/api/teams/:teamId/subscribers/:userId', async (request, reply) => {
     const ownerUserId = (request as any).user.id as string;
     const { teamId, userId: subscriberUserId } = request.params as { teamId: string; userId: string };
-    if (!publishFeatureEnabled()) {
+    if (!(await publishFeatureEnabled(ownerUserId))) {
       return reply.status(404).send({ error: 'Not found' });
     }
 

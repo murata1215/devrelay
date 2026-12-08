@@ -30,6 +30,7 @@ import { buildCrossTeamDenyLog, isCrossAskIsolationEnabled, isPlanGateCapability
 import { decideAskReadOnlyEnforcement } from '../services/ask-guard.js';
 import { decideCrossAskIsolation, buildCrossAskIsolationDenialMessage, buildCrossAskIsolationDenyLog } from '../services/cross-ask-isolation-rules.js';
 import { decideSharedInvestigation, isSharedInvestigationEnabled } from '../services/shared-investigation-rules.js';
+import { resolveOrgFlag } from '../services/org-feature-defaults.js';
 import { recordCrossTeamAudit } from '../services/cross-team-audit.js';
 import { countRecentCrossSessions } from '../services/cross-session-stats.js';
 
@@ -734,7 +735,7 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
     let askCrossBashAllow: string[] | undefined;
     if (askAllowed.crossUser) {
       const sharedInvestigation = decideSharedInvestigation({
-        envEnabled: isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION),
+        envEnabled: await resolveOrgFlag(executorUserId, 'sharedInvestigation', isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION)),
         projectEnabled: targetProject.sharedInvestigation,
         toolsRaw: targetProject.sharedInvestigationTools,
         capabilityDeclared: agentHasCapability(targetProject.machine.id, 'cross-ask-shared-investigation'),

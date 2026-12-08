@@ -50,7 +50,7 @@ describe('routes/api.ts: POST /api/cross-team/projects/:projectId/reset の配�
 
   test('crossTeamChatFeatureEnabled()（CROSS_TEAM × CROSS_TEAM_CHAT）との AND になっている', () => {
     const body = routeBody();
-    assert.match(body, /crossTeamChatFeatureEnabled\(\)\s*\|\|\s*!isCrossAskResetEnabled/);
+    assert.match(body, /crossTeamChatFeatureEnabled\(userId\)\)\s*\|\|\s*!isCrossAskResetEnabled/);
   });
 
   test('認可は findCrossTeamAskProjectById( を再利用している（新しい認可クエリを書いていない）', () => {

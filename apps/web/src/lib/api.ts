@@ -690,6 +690,20 @@ export const conversations = {
 /** 案件タグ組織設定サイクル（2026-12-05）: 案件タグの扱い（表示の有無・必須の有無）。 */
 export type UsageCaseMode = 'hidden' | 'optional' | 'required';
 
+/** 機能設定の組織単位化（2026-12-08）: サーバーの `org-feature-defaults.ts` と同じキー */
+export type OrgFeatureKey =
+  | 'crossTeam' | 'crossTeamPublish' | 'crossAskResume' | 'sharedInvestigation' | 'responseShare'
+  | 'crossAskResumeTtlDays' | 'crossAskResumeMaxTurns' | 'shareTtlDays';
+
+export interface OrgFeaturesResponse {
+  /** 組織の明示設定（キーが無ければ「サーバー既定に従う」） */
+  orgValues: Partial<Record<OrgFeatureKey, boolean | number>>;
+  /** 実際の適用値 */
+  effective: Record<OrgFeatureKey, boolean | number>;
+  /** 組織単位の指定がサーバーで有効か（`DEVRELAY_ORG_FEATURE_DEFAULTS`） */
+  controlEnabled: boolean;
+}
+
 export interface UsageMember {
   userId: string;
   userName: string;
@@ -1589,6 +1603,16 @@ export const org = {
   /** 案件タグ組織設定変更（admin のみ、2026-12-05）。mode に null を渡すと未設定（サーバー既定）に戻す */
   async setUsageCase(mode: UsageCaseMode | null): Promise<{ ok: boolean; orgMode: UsageCaseMode | null; mode: UsageCaseMode }> {
     return request('PUT', '/org/usage-case', { mode });
+  },
+
+  /** 機能設定の組織単位化: 取得（メンバー全員。未所属は 404） */
+  async getFeatures(): Promise<OrgFeaturesResponse> {
+    return request('GET', '/org/features');
+  },
+
+  /** 機能設定の組織単位化: 指定キーのみ更新（admin のみ。null で未設定に戻す） */
+  async setFeatures(values: Partial<Record<OrgFeatureKey, boolean | number | null>>): Promise<OrgFeaturesResponse> {
+    return request('PUT', '/org/features', { values });
   },
 };
 

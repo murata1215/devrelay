@@ -1,5 +1,6 @@
 # Devlog INDEX
 
+- 2026-12-08_org_feature_defaults | 機能設定の組織単位化: `.env` のクロスユーザー系6項目と共有リンク系2項目を組織タブから切り替えられるようにする | `Organization.featureDefaults`（DB 0044）+`org-feature-defaults.ts`+`GET/PUT /api/org/features`。優先順位は組織→env→既定、共有保存期間のみ組織→個人→env→30日。公開リンクは閲覧時も所有者の組織設定で判定。キルスイッチ`DEVRELAY_ORG_FEATURE_DEFAULTS`。server 2696/web 1296 green、Agent変更なし | [詳細](2026-12-08_org_feature_defaults.md)
 - 2026-12-08_opencode_error_after_reply | opencode: 返事が届いたのに「起動に失敗」と出る不具合の修正 | errorイベントがあると本文の有無を見ず失敗扱いしていた。本文ありは警告1行に変更し、理由の取り出し先とログを追加。3 Agent要`u` | [詳細](2026-12-08_opencode_error_after_reply.md)
 - 2026-12-07_opencode_catalog_v3 | opencode モデルカタログ拡張（14→28件、追補でリージョン制限3件を追加） | Go プランの未登録18件を `opencode` メンバー（FMVD52001）で実機確認し、成功11件を追加。失敗7件は opencode.ai のプライバシー設定起因（リージョン3件・学習データ許可4件）で未登録。DB・Agent 変更なし | [詳細](2026-12-07_opencode_catalog_v3.md)
 - 2026-12-07_project_model | プロジェクトモデル固定サイクル | `l`=プロジェクト・`l!`=スレッドのモデル固定（`a`/`a!`と同じ形）、個人設定は`l me:`へ。DB 0043、project-model-rules.ts新設、Agent変更なし、`DEVRELAY_PROJECT_MODEL`既定ON | [詳細](2026-12-07_project_model.md)

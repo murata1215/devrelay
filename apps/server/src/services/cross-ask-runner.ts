@@ -32,6 +32,7 @@ import { buildCrossAskContextPrefix, CROSS_ASK_CONTEXT_PREFIX_TURNS, type CrossA
 import { isCrossTeamChatContextEnabled, isCrossAskIsolationEnabled, isCrossAskResumeEnabled, isCrossAskResetEnabled, isPlanGateCapabilityCheckEnabled } from './cross-team-guard.js';
 import { decideCrossAskIsolation, buildCrossAskIsolationDenialMessage, buildCrossAskIsolationDenyLog } from './cross-ask-isolation-rules.js';
 import { decideSharedInvestigation, isSharedInvestigationEnabled } from './shared-investigation-rules.js';
+import { resolveOrgFeatureDefaults, decideOrgFlag, pickOrgNumberRaw } from './org-feature-defaults.js';
 import {
   buildCrossAskScopeIdBase,
   buildCrossAskScopeId,
@@ -214,6 +215,12 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
     crossAskStatePolicy = isolation.statePolicy ?? undefined;
   }
 
+  // 機能設定の組織単位化（2026-12-08）: クロス ask は同一組織限定のため、所有者（executor）の
+  // 組織設定を 1 回だけ解決して以降の判定で使い回す（組織の指定があれば環境変数より優先）。
+  const orgFeatures = isCrossUser ? await resolveOrgFeatureDefaults(executorUserId) : {};
+  const resumeTtlRaw = pickOrgNumberRaw(orgFeatures.crossAskResumeTtlDays, process.env.DEVRELAY_CROSS_ASK_RESUME_TTL_DAYS);
+  const resumeMaxTurnsRaw = pickOrgNumberRaw(orgFeatures.crossAskResumeMaxTurns, process.env.DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS);
+
   // 共用調査モードサイクル（2026-12-05）: クロスユーザー ask に限り、所有者が明示列挙した
   // Bash コマンドの許可リストを決定する。isolation が denied の場合はここに到達しないため、
   // 必ず isolation.allowed（= ask 自体が通る）の後でのみ評価する。1つでも条件を欠けば
@@ -221,7 +228,7 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
   let crossAskBashAllow: string[] | undefined;
   if (isCrossUser) {
     const sharedInvestigation = decideSharedInvestigation({
-      envEnabled: isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION),
+      envEnabled: decideOrgFlag(orgFeatures.sharedInvestigation, isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION)),
       projectEnabled: targetProject.sharedInvestigation,
       toolsRaw: targetProject.sharedInvestigationTools,
       capabilityDeclared: agentHasCapability(targetProject.machine.id, 'cross-ask-shared-investigation'),
@@ -256,7 +263,7 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
   let resumeAgentScopeId: string | undefined;
   let includeResumeContextPrefix = true;
   {
-    const resumeEnabled = isCrossAskResumeEnabled(process.env.DEVRELAY_CROSS_ASK_RESUME);
+    const resumeEnabled = decideOrgFlag(orgFeatures.crossAskResume, isCrossAskResumeEnabled(process.env.DEVRELAY_CROSS_ASK_RESUME));
     const isolationEnabled = isCrossAskIsolationEnabled(process.env.DEVRELAY_CROSS_ASK_ISOLATION);
     const agentSupportsResume = isCrossUser && agentHasCapability(targetProject.machine.id, 'cross-ask-resume-strict');
 
@@ -308,8 +315,8 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
       latestGeneration,
       currentGenerationTurns,
       lastTurnAgeMs: lastTurnAtMs !== null ? Date.now() - lastTurnAtMs : null,
-      ttlMs: resolveCrossAskResumeTtlMs(process.env.DEVRELAY_CROSS_ASK_RESUME_TTL_DAYS),
-      maxTurns: resolveCrossAskResumeMaxTurns(process.env.DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS),
+      ttlMs: resolveCrossAskResumeTtlMs(resumeTtlRaw),
+      maxTurns: resolveCrossAskResumeMaxTurns(resumeMaxTurnsRaw),
       resetRequested,
     });
     console.log(buildCrossAskResumeLog(plan, targetProject.name));
@@ -321,10 +328,10 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
     // 旧世代 1 件を対象に後片付けを fire-and-forget で送る（ask 本体は待たせない）。
     if (plan.mode === 'resumableFresh' && latestGeneration !== null) {
       const oldScopeId = buildCrossAskScopeId(scopeIdBase, latestGeneration);
-      const ttlExceeded = resolveCrossAskResumeTtlMs(process.env.DEVRELAY_CROSS_ASK_RESUME_TTL_DAYS) > 0
-        && lastTurnAtMs !== null && (Date.now() - lastTurnAtMs) > resolveCrossAskResumeTtlMs(process.env.DEVRELAY_CROSS_ASK_RESUME_TTL_DAYS);
-      const turnsExceeded = resolveCrossAskResumeMaxTurns(process.env.DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS) > 0
-        && currentGenerationTurns >= resolveCrossAskResumeMaxTurns(process.env.DEVRELAY_CROSS_ASK_RESUME_MAX_TURNS);
+      const ttlExceeded = resolveCrossAskResumeTtlMs(resumeTtlRaw) > 0
+        && lastTurnAtMs !== null && (Date.now() - lastTurnAtMs) > resolveCrossAskResumeTtlMs(resumeTtlRaw);
+      const turnsExceeded = resolveCrossAskResumeMaxTurns(resumeMaxTurnsRaw) > 0
+        && currentGenerationTurns >= resolveCrossAskResumeMaxTurns(resumeMaxTurnsRaw);
       purgeCrossAskScopes({
         machineId: targetProject.machine.id,
         projectPath: targetProject.path,

@@ -6,7 +6,8 @@
 import crypto from 'crypto';
 import { prisma } from '../db/client.js';
 import { getUserSetting, SettingKeys } from './user-settings.js';
-import { resolveShareTtlDays } from './response-share-rules.js';
+import { resolveShareTtlDays, isResponseShareEnabled } from './response-share-rules.js';
+import { resolveOrgFeatureDefaults, decideOrgFlag } from './org-feature-defaults.js';
 
 /** 新規トークン文字列を発行する（Usage サイネージの `crypto.randomBytes(24).toString('base64url')` と同じ形式）。 */
 function generateShareToken(): string {
@@ -33,19 +34,35 @@ export async function ensureShareToken(messageId: string, ttlDays: number): Prom
   }
 }
 
+/** 公開共有リンクの方針（発行してよいか・有効日数） */
+export interface SharePolicy {
+  enabled: boolean;
+  ttlDays: number;
+}
+
 /**
- * セッションの持ち主の個人設定（上書き）を考慮した有効 TTL（日数）を解決する。
- * 個人設定が無い/不正なら `DEVRELAY_SHARE_TTL_DAYS` → 既定 30 日の順にフォールバックする。
- * 失敗時も安全側（env/既定値）にフォールバックする。
+ * セッションの持ち主（= 宛先プロジェクトの所有者）の組織設定・個人設定から共有リンクの方針を決める。
+ * - 発行可否: 組織設定 → `DEVRELAY_RESPONSE_SHARE`
+ * - 有効日数: 組織設定 → 個人設定 → `DEVRELAY_SHARE_TTL_DAYS` → 30 日
+ * 失敗時は安全側（環境変数のみ）にフォールバックする。
  */
-export async function resolveShareTtlDaysForSession(sessionId: string): Promise<number> {
+export async function resolveSharePolicyForSession(sessionId: string): Promise<SharePolicy> {
+  const envEnabled = isResponseShareEnabled(process.env.DEVRELAY_RESPONSE_SHARE);
   try {
     const session = await prisma.session.findUnique({ where: { id: sessionId }, select: { userId: true } });
-    const userRaw = session ? await getUserSetting(session.userId, SettingKeys.RESPONSE_SHARE_TTL_DAYS) : null;
-    return resolveShareTtlDays(process.env.DEVRELAY_SHARE_TTL_DAYS, userRaw);
+    const [userRaw, features] = session
+      ? await Promise.all([
+          getUserSetting(session.userId, SettingKeys.RESPONSE_SHARE_TTL_DAYS),
+          resolveOrgFeatureDefaults(session.userId),
+        ])
+      : [null, {} as Awaited<ReturnType<typeof resolveOrgFeatureDefaults>>];
+    return {
+      enabled: decideOrgFlag(features.responseShare, envEnabled),
+      ttlDays: resolveShareTtlDays(process.env.DEVRELAY_SHARE_TTL_DAYS, userRaw, features.shareTtlDays),
+    };
   } catch (err) {
-    console.error('[ResponseShare] resolveShareTtlDaysForSession failed:', (err as Error).message);
-    return resolveShareTtlDays(process.env.DEVRELAY_SHARE_TTL_DAYS, null);
+    console.error('[ResponseShare] resolveSharePolicyForSession failed:', (err as Error).message);
+    return { enabled: envEnabled, ttlDays: resolveShareTtlDays(process.env.DEVRELAY_SHARE_TTL_DAYS, null) };
   }
 }
 

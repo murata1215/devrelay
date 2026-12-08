@@ -33,6 +33,7 @@ import { isCrossTeamEnabled, isCrossTeamChatEnabled } from '../services/cross-te
 import { findCrossTeamAskProjectById } from '../services/cross-team-authz.js';
 import { runCrossProjectAsk } from '../services/cross-ask-runner.js';
 import { decideCrossAskInput } from '../services/cross-ask-rules.js';
+import { resolveOrgFlag } from '../services/org-feature-defaults.js';
 
 /** 接続中の Web クライアント: chatId -> WebSocket */
 const webClients = new Map<string, WebSocket>();
@@ -436,7 +437,7 @@ export async function setupWebClientWebSocket(
           const { projectId: crossProjectId, text: crossText } = msg.payload;
           if (!crossProjectId || !crossText) break;
 
-          const crossChatEnabled = isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)
+          const crossChatEnabled = (await resolveOrgFlag(userId, 'crossTeam', isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)))
             && isCrossTeamChatEnabled(process.env.DEVRELAY_CROSS_TEAM_CHAT);
           if (!crossChatEnabled) {
             sendJson(ws, { type: 'web:error', payload: { error: 'クロスユーザー Team のチャット機能は現在無効です。' } });

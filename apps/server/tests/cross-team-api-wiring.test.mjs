@@ -39,7 +39,8 @@ describe('routes/api.ts: クロスユーザー Team 招待 API 一式がキル�
     test(`${route} のハンドラ内に isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM) がある`, () => {
       const idx = source.indexOf(route);
       assert.ok(idx > 0, `route ${route} not found`);
-      const body = source.slice(idx, idx + 600);
+      // 機能設定の組織単位化（2026-12-08）で 1 行が長くなったため 600→900
+      const body = source.slice(idx, idx + 900);
       assert.match(body, /isCrossTeamEnabled\(process\.env\.DEVRELAY_CROSS_TEAM\)/);
     });
   }
@@ -133,7 +134,7 @@ describe('routes/api.ts: 公開型 Team（Phase A）の新ルート一式が両�
   test('publishFeatureEnabled() が DEVRELAY_CROSS_TEAM と DEVRELAY_CROSS_TEAM_PUBLISH の両方を AND で見ている', () => {
     const idx = source.indexOf('const publishFeatureEnabled');
     assert.ok(idx > 0);
-    const body = source.slice(idx, idx + 300);
+    const body = source.slice(idx, idx + 500);
     assert.match(body, /isCrossTeamEnabled\(process\.env\.DEVRELAY_CROSS_TEAM\)/);
     assert.match(body, /isCrossTeamPublishEnabled\(process\.env\.DEVRELAY_CROSS_TEAM_PUBLISH\)/);
     assert.match(body, /&&/);
@@ -144,7 +145,7 @@ describe('routes/api.ts: 公開型 Team（Phase A）の新ルート一式が両�
       const idx = source.indexOf(anchor);
       assert.ok(idx > 0, `route anchor ${anchor} not found`);
       const body = source.slice(idx, idx + 400);
-      assert.match(body, /publishFeatureEnabled\(\)/);
+      assert.match(body, /await publishFeatureEnabled\((userId|ownerUserId)\)/);
     });
   }
 
@@ -210,7 +211,7 @@ describe('routes/api.ts: 公開型 Team（Phase A）の新ルート一式が両�
     const idx = source.indexOf(`app.get('/api/teams'`);
     assert.ok(idx > 0);
     const body = source.slice(idx, idx + 2300);
-    assert.match(body, /const publishEnabled = publishFeatureEnabled\(\)/);
+    assert.match(body, /const publishEnabled = await publishFeatureEnabled\(userId\)/);
     // visibility/subscriberCount が `...(publishEnabled ? { ... } : {})` の中にあること
     const spreadIdx = body.indexOf('...(publishEnabled ?');
     assert.ok(spreadIdx > 0, 'publishEnabled の条件スプレッドが見つからない');

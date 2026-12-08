@@ -26,6 +26,7 @@ import {
   selectPublishableMembers,
   buildSubscriptionCandidates,
 } from './cross-team-publish.js';
+import { resolveOrgFeatureDefaults, decideOrgFlag } from './org-feature-defaults.js';
 
 /**
  * 宛先プロジェクトに紐づく `CrossTeamGrant` 候補をすべて取得し、各候補について
@@ -84,7 +85,7 @@ async function loadInviteGrantCandidates(input: {
 
 /**
  * 公開型 Team（Phase A）: 宛先プロジェクトを公開可能メンバーとして持つチームの購読から
- * 候補を合成する。キルスイッチ（`DEVRELAY_CROSS_TEAM_PUBLISH`）OFF 時は DB を一切読まない。
+ * 候補を合成する。公開型が無効（呼び出し元が組織設定 → `DEVRELAY_CROSS_TEAM_PUBLISH` で解決）なら DB を読まない。
  *
  * 又貸し防止: `selectPublishableMembers()` で「チームオーナー自身が所有するプロジェクト」に
  * 限定した上で、`buildSubscriptionCandidates()` でもオーナー不一致を二重にチェックする。
@@ -93,8 +94,9 @@ async function loadSubscriptionCandidates(input: {
   callerUserId: string;
   targetProjectId: string;
   targetOwnerUserId: string;
+  publishEnabled: boolean;
 }): Promise<CrossTeamCandidateGrant[]> {
-  if (!isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH)) return [];
+  if (!input.publishEnabled) return [];
 
   const members = await prisma.teamMember.findMany({
     where: { projectId: input.targetProjectId, team: { visibility: 'organization' } },
@@ -140,6 +142,8 @@ export async function loadCrossTeamCandidates(input: {
   callerUserId: string;
   targetProjectId: string;
   targetOwnerUserId: string;
+  /** 公開型 Team が有効か（組織設定 → 環境変数で解決済み。呼び出し元が決める） */
+  publishEnabled: boolean;
 }): Promise<CrossTeamCandidateGrant[]> {
   const [inviteCandidates, subscriptionCandidates] = await Promise.all([
     loadInviteGrantCandidates(input),
@@ -159,10 +163,14 @@ export interface ResolveCrossTeamAccessInput {
 
 /**
  * クロスユーザーの ask/exec を許可するかを判定する（DB 読み取り + 純関数判定）。
- * キルスイッチが OFF の場合は DB を一切読まずに即座に拒否する（本番の既定状態での負荷ゼロ）。
+ * 無効（組織設定 → 環境変数）の場合は、組織設定の 1 クエリだけで拒否し、grant 等は読まない。
  */
 export async function resolveCrossTeamAccess(input: ResolveCrossTeamAccessInput): Promise<CrossTeamDecision> {
-  const crossTeamEnabled = isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM);
+  // 機能設定の組織単位化（2026-12-08）: 組織の指定があれば環境変数より優先する。
+  // クロスユーザーは同一組織しか成立しないため、発信者の組織を見ればよい。
+  const features = await resolveOrgFeatureDefaults(input.callerUserId);
+  const crossTeamEnabled = decideOrgFlag(features.crossTeam, isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM));
+  const publishEnabled = decideOrgFlag(features.crossTeamPublish, isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH));
   const crossTeamExecEnabled = isCrossTeamExecEnabled(process.env.DEVRELAY_CROSS_TEAM_EXEC);
 
   if (!crossTeamEnabled) {
@@ -178,6 +186,7 @@ export async function resolveCrossTeamAccess(input: ResolveCrossTeamAccessInput)
       callerUserId: input.callerUserId,
       targetProjectId: input.targetProjectId,
       targetOwnerUserId: input.targetOwnerUserId,
+      publishEnabled,
     }),
     prisma.organizationMember.findUnique({
       where: { userId: input.callerUserId },
@@ -210,14 +219,15 @@ export type CrossTeamAskCandidateProject = Project & {
  * 公開型 Team（Phase A）: チャット経路向けに、自分の有効な購読から公開可能なプロジェクトを
  * `projectId → { id, teamId, projectId, granteeUserId }` の Map で返す（招待型の
  * `grantByProjectId` と同じ形に揃え、呼び出し側で同じ dedup ロジックに合流させる）。
- * キルスイッチ OFF 時は DB を一切読まない。
+ * 公開型が無効なら DB を読まない。
  */
 async function loadSubscriptionAskCandidateEntries(
   callerUserId: string,
   callerOrganizationId: string,
+  publishEnabled: boolean,
 ): Promise<Map<string, { id: string; teamId: string; projectId: string; granteeUserId: string }>> {
   const empty = new Map<string, { id: string; teamId: string; projectId: string; granteeUserId: string }>();
-  if (!isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH)) return empty;
+  if (!publishEnabled) return empty;
 
   const subscriptions = await prisma.teamSubscription.findMany({
     where: { subscriberUserId: callerUserId, askAllowed: true, revokedAt: null },
@@ -280,7 +290,8 @@ async function loadSubscriptionAskCandidateEntries(
  * teamexec（exec）はここでは扱わない。Phase 2 で別途解禁する。
  */
 export async function listCrossTeamAskCandidateProjects(callerUserId: string): Promise<CrossTeamAskCandidateProject[]> {
-  if (!isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM)) {
+  const features = await resolveOrgFeatureDefaults(callerUserId);
+  if (!decideOrgFlag(features.crossTeam, isCrossTeamEnabled(process.env.DEVRELAY_CROSS_TEAM))) {
     return [];
   }
 
@@ -291,7 +302,7 @@ export async function listCrossTeamAskCandidateProjects(callerUserId: string): P
   // 持たない「純粋な購読者」の候補が常に空配列になっていた（loadSubscriptionAskCandidateEntries
   // が呼ばれる手前で return していた）。招待型の Team オーナーで試すと grant が 4 件あり
   // 早期 return されないため再現しなかった。
-  const publishEnabled = isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH);
+  const publishEnabled = decideOrgFlag(features.crossTeamPublish, isCrossTeamPublishEnabled(process.env.DEVRELAY_CROSS_TEAM_PUBLISH));
 
   // requesterUserId は grant 作成時点の Team オーナーのスナップショット（= この関数の呼び出し元の
   // 文脈では「自分がオーナーとして発行した grant」を絞り込む条件として十分。Team に直接の
@@ -332,6 +343,7 @@ export async function listCrossTeamAskCandidateProjects(callerUserId: string): P
   const subscriptionCandidates = await loadSubscriptionAskCandidateEntries(
     callerUserId,
     callerMembership.organizationId,
+    publishEnabled,
   );
   for (const [projectId, cand] of subscriptionCandidates) {
     if (!grantByProjectId.has(projectId)) grantByProjectId.set(projectId, cand);

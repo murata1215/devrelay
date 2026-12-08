@@ -31,11 +31,13 @@ export function clampShareTtlDays(raw: number): number {
 }
 
 /**
- * 有効な TTL（日数）を決定する。優先順位: 本人の個人設定 → 組織既定（`DEVRELAY_SHARE_TTL_DAYS`、
- * devrelay.io は `3` を設定）→ 既定値 30。どちらも未設定・不正値（数値でない・0以下）なら
- * 次の優先順位にフォールバックする。
+ * 有効な TTL（日数）を決定する。優先順位: **組織設定**（`Organization.featureDefaults.shareTtlDays`）
+ * → 本人の個人設定 → サーバー既定（`DEVRELAY_SHARE_TTL_DAYS`、devrelay.io は `3` を設定）→ 既定値 30。
+ * 組織が指定している場合は個人設定を無視する（統制項目のため。2026-12-08 ユーザー決定）。
+ * 未設定・不正値（数値でない・0以下）なら次の優先順位にフォールバックする。
  */
-export function resolveShareTtlDays(envRaw: string | undefined, userRaw: string | null | undefined): number {
+export function resolveShareTtlDays(envRaw: string | undefined, userRaw: string | null | undefined, orgDays?: number): number {
+  if (orgDays !== undefined && Number.isFinite(orgDays) && orgDays > 0) return clampShareTtlDays(orgDays);
   const userNum = userRaw ? Number.parseInt(userRaw, 10) : NaN;
   if (Number.isFinite(userNum) && userNum > 0) return clampShareTtlDays(userNum);
   const envNum = envRaw ? Number.parseInt(envRaw, 10) : NaN;

@@ -13,6 +13,7 @@ import { useLanguage } from '../contexts/LanguageContext';
 import { ClearanceAdminSection } from '../components/knowledge/ClearanceAdminSection';
 import { PushDevicesSection } from '../components/settings/PushDevicesSection';
 import { BacklogSettingsSection } from '../components/BacklogSettingsSection';
+import OrgFeatureSettings from '../components/OrgFeatureSettings';
 
 type SettingsTab = 'general' | 'ai' | 'agent' | 'integrations' | 'organization' | 'system';
 
@@ -594,6 +595,9 @@ function EnterpriseSection({ userEmail }: { userEmail: string | null }) {
             </div>
           </div>
 
+          {/* 機能設定の組織単位化（2026-12-08） */}
+          <OrgFeatureSettings />
+
           {/* ロゴ */}
           <div>
             <label className="block text-sm font-medium text-[var(--text-secondary)] mb-2">会社ロゴ（左上に表示）</label>
@@ -841,6 +845,16 @@ export function SettingsPage() {
     isSettingsTab(requestedTab) && visibleTabs.some((tab) => tab.id === requestedTab)
       ? requestedTab
       : 'general';
+
+  // 組織が共有リンクの保存期間を指定しているか（指定中は個人欄を無効化する）。
+  // 組織タブで変更した直後にも反映されるよう、一般タブを開くたびに読み直す。
+  const [orgShareTtlDays, setOrgShareTtlDays] = useState<number | null>(null);
+  useEffect(() => {
+    if (activeTab !== 'general') return;
+    orgApi.getFeatures()
+      .then((r) => setOrgShareTtlDays(r.controlEnabled && typeof r.orgValues.shareTtlDays === 'number' ? r.orgValues.shareTtlDays : null))
+      .catch(() => setOrgShareTtlDays(null));
+  }, [activeTab]);
 
   const selectTab = (tab: SettingsTab) => {
     const next = new URLSearchParams(searchParams);
@@ -1517,7 +1531,7 @@ export function SettingsPage() {
             placeholder={t('settings.shareTtl.placeholder')}
             aria-label={t('settings.shareTtl.title')}
             defaultValue={data.response_share_ttl_days ?? ''}
-            disabled={saving === 'response_share_ttl_days'}
+            disabled={saving === 'response_share_ttl_days' || orgShareTtlDays !== null}
             onBlur={async (event) => {
               const raw = event.target.value.trim();
               setError('');
@@ -1542,6 +1556,10 @@ export function SettingsPage() {
           />
           <span className="text-sm text-[var(--text-muted)]">{t('settings.shareTtl.unit')}</span>
         </div>
+        {orgShareTtlDays !== null && (
+          // 組織が指定している間は個人の値が使われないため、黙って効かない欄にしない
+          <p className="text-xs text-[var(--text-faint)] mt-2">{t('settings.shareTtl.orgLocked').replace('{days}', String(orgShareTtlDays))}</p>
+        )}
       </div>
       </div>
 
