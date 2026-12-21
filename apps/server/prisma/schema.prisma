@@ -453,12 +453,18 @@ model Session {
   // planReadyAt: AI 応答にプラン提示マーカー行（PLAN_MARKER_LINE）があった時刻。
   // null = まだプランが提示されていない（または exec 済みで意味を持たない）。
   planReadyAt     DateTime?
+  // MCP 承認待ちプランサイクル（2026-12-21、0045）: 今「承認待ち」になっているプランの AI Message の id。
+  // プランの印付きで完了した最新のターンで毎回上書きし、次の発言送信・exec 開始・承認・却下で null に戻す。
+  // null = 承認待ちなし。backfill しない・FK なし。
+  pendingPlanMessageId String?
+  pendingPlanAt        DateTime?
 
   messages       Message[]
   buildLogs      BuildLog[]
   toolApprovals  ToolApproval[]
 
   @@index([projectId, status, lastActiveAt])
+  @@index([userId, pendingPlanAt])
 }
 
 // 監視監査ログ（統制 v3 #270）

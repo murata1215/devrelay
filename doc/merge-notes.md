@@ -174,3 +174,8 @@ SELECT name FROM "DbChange" WHERE name LIKE '0040%';
 | Pulse の絞り込み変更が不要 | ブラウザで `localStorage.setItem('devrelay-server-filter-keep','0')` |
 | ゴースト進捗根治のロールバック | `DEVRELAY_REARM_REQUIRE_INFLIGHT=0` |
 | 入力下書き・使用モデル表示の変更 | 専用キルスイッチなし。戻す場合は `git revert` |
+
+## MCP 承認待ちプラン（2026-12-21、DB 0045）
+- 取り込み時: `apps/server/db/changes/0045_session_pending_plan.sql` を人が psql で適用（アプリと同じロール）→ サーバー再起動。Agent 変更なし（`u` 不要）。
+- 挙動変化: MCP に `list_pending_plans`/`approve_plan`/`reject_plan` が増える。既存ツールは不変。
+- 戻し方: `DEVRELAY_MCP_PENDING_PLANS=0`（3ツール未登録＋記録/消去停止）。TISA 側の DB 変更連番とは衝突しない（本家連番 0045）。

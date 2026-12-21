@@ -28,6 +28,7 @@ cancel_submission で取り消せます（ask_project の質問も取り消せ�
 3b) ユーザーが「実行/送って」と言ったら submit_instruction。返る submissionId を保持。
 4) get_plan でプランを取得し、要約して読み上げ、実装の可否を聞く。
 5) ユーザーが「実装して」と言ったら approve_implementation。
+5b) WebUI/Discord/Telegram など別の経路で出た承認待ちプランは list_pending_plans で一覧し、approve_plan（承認）/ reject_plan（却下）に planId か sessionId を渡す（自分のプランだけ。承認は必ずユーザーに確認）。
 6) get_build_status で進捗・完了を確認。
 「今どのユーザーとして繋がっているか」は whoami で確認できる（ユーザー ID・表示名・メール・認証方式のみ。トークン値は返さない）。
 調べ物は search_project_context を使う。会話履歴の閲覧は get_conversation_history で期間指定して取得できる。添付ファイル（画像等）は get_conversation_history で attachments を確認し、get_attachment で取得できる。submit/approve は破壊的操作なので必ず確認を取る。

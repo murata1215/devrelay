@@ -55,6 +55,7 @@ import type { ModelSelectableAiTool } from '@devrelay/shared';
 import { buildBacklogPromptLine } from './backlog.js';
 import { isBriefReplyEnabled, shouldPrependBriefReplyLine, BRIEF_REPLY_PROMPT_LINE } from './brief-reply-rules.js';
 import { isThreadStateBadgeEnabled, hasPlanMarkerLine, stripPlanMarkerLine, PLAN_MARKER_PROMPT_LINE } from './thread-state-rules.js';
+import { isPendingPlansEnabled, shouldRecordPendingPlan } from './pending-plan-rules.js';
 import { decideSandboxDispatch } from './sandbox-dispatch-rules.js';
 import { pickAvailableAiTool } from './ai-tool-availability.js';
 import { isModelSelectableAiTool, isLanguage, DEFAULT_CHAT_LANGUAGE, tChat, type Language, UTILITY_MODEL_ANTHROPIC, resolveDisplayModel } from '@devrelay/shared';
@@ -879,6 +880,24 @@ async function handleProjectsUpdate(machineId: string, projects: Project[]) {
   await reconcileProjects(machineId, projects);
 }
 
+/**
+ * MCP 承認待ちプランサイクル（2026-12-21）: 承認待ちプランの記録を消す。
+ * 次の発言送信（sendPromptToAgent）・exec 開始（execConversation）の入口で呼ぶ。
+ * 入口（WebUI/Discord/MCP）に関係なく効くため、`e` 実行後の MCP 承認（二重承認）が notPending で弾かれる。
+ * キルスイッチ OFF・失敗時は何もしない（fail-open。送信自体は妨げない）。
+ */
+async function clearPendingPlan(sessionId: string): Promise<void> {
+  if (!isPendingPlansEnabled(process.env.DEVRELAY_MCP_PENDING_PLANS)) return;
+  try {
+    await prisma.session.updateMany({
+      where: { id: sessionId, pendingPlanMessageId: { not: null } },
+      data: { pendingPlanMessageId: null, pendingPlanAt: null },
+    });
+  } catch (err) {
+    console.error('❌ Could not clear pendingPlanMessageId:', (err as Error).message);
+  }
+}
+
 async function handleAiOutput(payload: { machineId: string; sessionId: string; output: string; isComplete: boolean; files?: FileAttachment[]; usageData?: any; isExec?: boolean; execPrompt?: string; aiSessionId?: string; aiTool?: string; turnId?: string; stopReason?: string }) {
   const { sessionId, output, isComplete, files, usageData, isExec, execPrompt, aiSessionId, aiTool, turnId, stopReason } = payload;
 
@@ -983,6 +1002,27 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
         } catch (err) {
           console.error('❌ Could not save planReadyAt:', (err as Error).message);
         }
+      }
+    }
+
+    // MCP 承認待ちプランサイクル（2026-12-21）: プランの印付きで完了した最新ターンの AI Message を
+    // 「承認待ち」として記録する（planReadyAt と違い毎回上書き＝最新のプランが承認待ち）。
+    // 質問ターン（kind='question'）・一時セッション・実行ターンは対象外。
+    // 消すのは次の発言送信・exec 開始（clearPendingPlan）、および approve_plan / reject_plan。
+    if (shouldRecordPendingPlan({
+      enabled: isPendingPlansEnabled(process.env.DEVRELAY_MCP_PENDING_PLANS),
+      isComplete,
+      isExec: !!isExec,
+      planMarkerPresent,
+      sessionId,
+    })) {
+      try {
+        await prisma.session.updateMany({
+          where: { id: sessionId, kind: null, cancelledAt: null },
+          data: { pendingPlanMessageId: aiMessage.id, pendingPlanAt: new Date() },
+        });
+      } catch (err) {
+        console.error('❌ Could not save pendingPlanMessageId:', (err as Error).message);
       }
     }
 
@@ -1649,6 +1689,9 @@ export async function sendPromptToAgent(
   if (outdatedAgents.has(machineId)) {
     throw new Error(tChat(resolvedLanguage, 'update.required'));
   }
+
+  // 次の発言が送られたので、承認待ちプランは無効（MCP 承認待ちプランサイクル）
+  await clearPendingPlan(sessionId);
 
   // セッションに紐づくプロジェクトの terminalMode / aiTool を取得（Project/Session 単位の設定）
   // 端末インタフェースモードが ON なら Agent 側で PTY 経由 claude --continue が起動する
@@ -2538,6 +2581,9 @@ export async function execConversation(
   if (!decideSandboxDispatch({ sandboxEnabled, capabilityDeclared: agentHasCapability(machineId, 'sandbox-host') }).allowed) {
     throw new Error(tChat(resolvedLanguage, 'sandbox.capabilityMissing'));
   }
+
+  // exec が始まるので承認待ちプランは無効（e / exec / MCP 承認のどの入口でも消える）
+  await clearPendingPlan(sessionId);
 
   // 2026-10-02 実機事故の対策: sendPromptToAgent と同じく、Agent が resolveEffectiveAiTool() で
   // 未インストールの要求ツールを別ツールへ差し替える場合に備え、サーバー側も申告された

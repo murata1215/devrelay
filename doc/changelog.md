@@ -6,6 +6,12 @@
 
 ## 実装済み機能
 
+### MCP 承認待ちプラン: list_pending_plans / approve_plan / reject_plan (2026-12-21)
+
+- WebUI/Discord/Telegram 発を含む自分の承認待ちプランを MCP から一覧・承認・却下できる3ツールを追加（`approve_implementation` 等の既存ツールは不変）
+- `Session.pendingPlanMessageId`/`pendingPlanAt` を追加（DB 0045、要 psql 適用）。次の発言・exec 開始・承認・却下で消えるため二重承認は `notPending` で弾かれる
+- キルスイッチ `DEVRELAY_MCP_PENDING_PLANS`。Agent 変更なし。詳細 `doc/devlog/2026-12-21_mcp_pending_plans.md`
+
 ### whoami: トークンの持ち主の確認口 (2026-12-21)
 
 - `GET /api/auth/whoami` と MCP ツール `whoami` を追加。PAT でもログイントークンでも持ち主（id/name/email）と認証方式（`pat`/`session`）を返す

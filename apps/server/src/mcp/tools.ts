@@ -75,6 +75,14 @@ import {
 } from '../services/project-recency.js';
 import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
 import { isWhoamiEnabled, buildWhoamiPayload, type WhoamiIdentity } from '../services/whoami-rules.js';
+import {
+  isPendingPlansEnabled,
+  decidePendingPlanTarget,
+  resolvePlanSource,
+  summarizeForList,
+  clampPendingPlansLimit,
+} from '../services/pending-plan-rules.js';
+import { approveInteractivePlan, rejectInteractivePlan } from '../services/interactive-plan-approval.js';
 import crypto from 'crypto';
 
 /**
@@ -92,6 +100,11 @@ const APPROVAL_NOTE_MAX_LENGTH = 2000;
  * @param authInfo 認証方式（whoami ツール用。省略時は 'session' 扱い）
  */
 export function registerMcpTools(server: McpServer, userId: string, authInfo?: WhoamiIdentity) {
+
+  // ============================================================
+  // 参照系ツール（readOnlyHint: true）
+  // ============================================================
+
   /**
    * whoami — このトークンの持ち主と認証方式を返す（2026-12-21）
    *
@@ -119,11 +132,6 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
       },
     );
   }
-
-
-  // ============================================================
-  // 参照系ツール（readOnlyHint: true）
-  // ============================================================
 
   /**
    * list_projects — ユーザーのプロジェクト一覧を取得
@@ -695,6 +703,115 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
   );
 
   // ============================================================
+  // MCP 承認待ちプランサイクル（2026-12-21）: list_pending_plans（参照系）。
+  // approve_plan / reject_plan は承認系セクション（approve_implementation の直後）にある。
+  // キルスイッチ DEVRELAY_MCP_PENDING_PLANS（既定 ON、'0' で3ツールとも未登録＋承認待ちの記録も停止）。
+  // ============================================================
+  if (isPendingPlansEnabled(process.env.DEVRELAY_MCP_PENDING_PLANS)) {
+    /**
+     * list_pending_plans — PAT の持ち主が持つ全プロジェクト・全スレッド（WebUI 発を含む）の承認待ちプラン一覧
+     */
+    server.tool(
+      'list_pending_plans',
+      'List plans that are waiting for approval across ALL of the user\'s projects and threads, including threads started in the WebUI/Discord/Telegram (not only ones created by submit_instruction). ' +
+      'Each item has planId and sessionId (pass either one to approve_plan / reject_plan; sessionId is also the submissionId for get_plan / get_build_status), ' +
+      'projectName, instructionSummary, planSummary, createdAt, and source ("web" | "discord" | "telegram" | "line" | "mcp"). ' +
+      'approvable=false items carry blockedReason (e.g. agent offline). Only the caller\'s own plans are listed. ' +
+      'Use get_plan(sessionId) to read a full plan before approving.',
+      {
+        projectId: z.string().optional().describe('Only list plans of this project'),
+        limit: z.number().optional().describe('Max items (default 20, max 100)'),
+      },
+      { readOnlyHint: true },
+      async ({ projectId, limit: rawLimit }) => {
+        const limit = clampPendingPlansLimit(rawLimit);
+        const sessions = await prisma.session.findMany({
+          where: {
+            userId,
+            kind: null,
+            cancelledAt: null,
+            ...buildEphemeralSessionIdExclusion(),
+            ...(projectId ? { projectId } : {}),
+            project: { deletedAt: null },
+            machine: { deletedAt: null },
+            OR: [
+              { origin: { not: 'mcp' }, pendingPlanMessageId: { not: null } },
+              { origin: 'mcp', approvedAt: null, messages: { some: { role: 'ai' } } },
+            ],
+          },
+          include: {
+            project: { select: { name: true, displayName: true } },
+            machine: { select: { name: true, displayName: true } },
+          },
+          orderBy: [
+            { pendingPlanAt: { sort: 'desc', nulls: 'last' } },
+            { lastActiveAt: { sort: 'desc', nulls: 'last' } },
+          ],
+          take: limit,
+        });
+
+        const connected = getConnectedAgents();
+        const plans = (await Promise.all(sessions.map(async (sess) => {
+          // 承認対象のプラン（AI Message）: 通常スレッドは記録済みの id、MCP 発は最新の AI Message
+          const planMessage = sess.origin === 'mcp'
+            ? await prisma.message.findFirst({
+                where: { sessionId: sess.id, role: 'ai' },
+                orderBy: { createdAt: 'desc' },
+                select: { id: true, content: true, createdAt: true },
+              })
+            : await prisma.message.findUnique({
+                where: { id: sess.pendingPlanMessageId! },
+                select: { id: true, content: true, createdAt: true },
+              });
+          if (!planMessage) return null;
+          // 指示: プランより前の最後の人間発言（exec/reject の記録行は除く）
+          const instruction = await prisma.message.findFirst({
+            where: {
+              sessionId: sess.id,
+              role: 'user',
+              createdAt: { lt: planMessage.createdAt },
+              NOT: [{ content: 'exec' }, { content: { startsWith: '[reject]' } }, { content: { startsWith: '[exec]' } }],
+            },
+            orderBy: { createdAt: 'desc' },
+            select: { content: true, platform: true },
+          });
+
+          const decision = decidePendingPlanTarget({
+            session: sess,
+            requestedUserId: userId,
+            sessionId: sess.id,
+            latestAiMessageId: planMessage.id,
+            needsResumeId: true,
+          });
+          let blockedReason: string | null = null;
+          if (!decision.ok) blockedReason = decision.message;
+          else if (!connected.has(sess.machineId)) blockedReason = 'Agent is offline';
+          else if (isAgentOutdated(sess.machineId)) blockedReason = 'Agent needs update. Send "u" command first.';
+
+          const planText = isMcpAnswerRawMode(process.env) ? planMessage.content : sanitizeAiAnswer(planMessage.content);
+          return {
+            planId: planMessage.id,
+            sessionId: sess.id,
+            submissionId: sess.id,
+            projectId: sess.projectId,
+            projectName: sess.project.displayName || sess.project.name,
+            machine: sess.machine.displayName || sess.machine.name,
+            threadTitle: sess.title || sess.autoTitle || null,
+            instructionSummary: summarizeForList(instruction?.content, 200),
+            planSummary: summarizeForList(planText, 300),
+            createdAt: planMessage.createdAt.toISOString(),
+            source: resolvePlanSource({ origin: sess.origin, instructionPlatform: instruction?.platform }),
+            approvable: blockedReason === null,
+            blockedReason,
+          };
+        }))).filter((x): x is NonNullable<typeof x> => x !== null);
+
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ plans, count: plans.length }, null, 2) }] };
+      }
+    );
+  }
+
+  // ============================================================
   // 高辻ナレッジ サイクル1/2: search_knowledge（会話ターンのハイブリッド検索）/
   // get_knowledge_thread（他人のスレッドを可視判定つきで読む）
   // ============================================================
@@ -1140,16 +1257,11 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
 
   /**
    * approve_implementation — プランを承認して Exec フェーズを開始
+   *
+   * 本体は approveMcpSubmission() に切り出してある（MCP 承認待ちプランサイクル 2026-12-21: approve_plan の
+   * MCP 発経路から同じ処理を呼ぶため。挙動・文言は切り出し前と1バイトも変えていない）
    */
-  server.tool(
-    'approve_implementation',
-    'Approve the implementation plan and start execution. IMPORTANT: Always confirm with the user before calling this. The AI agent will begin making code changes.',
-    {
-      projectId: z.string().describe('The project ID'),
-      submissionId: z.string().describe('The submission ID from submit_instruction'),
-      note: z.string().optional().describe(`Optional note from the human at approval time (e.g. "go with plan B", max ${APPROVAL_NOTE_MAX_LENGTH} characters). Appended to the exec prompt sent to the AI, and recorded for audit.`),
-    },
-    async ({ projectId, submissionId, note }) => {
+  const approveMcpSubmission = async (projectId: string, submissionId: string, note: string | undefined) => {
       // エンタープライズ統制ゲート（#268）: マネージャー未割当の member はコマンド発行不可
       const permission = await checkCommandPermission(userId);
       if (!permission.allowed) {
@@ -1318,8 +1430,162 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
           noteApplied: !!trimmedNote,
         }) }],
       };
-    }
+  };
+
+  server.tool(
+    'approve_implementation',
+    'Approve the implementation plan and start execution. IMPORTANT: Always confirm with the user before calling this. The AI agent will begin making code changes.',
+    {
+      projectId: z.string().describe('The project ID'),
+      submissionId: z.string().describe('The submission ID from submit_instruction'),
+      note: z.string().optional().describe(`Optional note from the human at approval time (e.g. "go with plan B", max ${APPROVAL_NOTE_MAX_LENGTH} characters). Appended to the exec prompt sent to the AI, and recorded for audit.`),
+    },
+    async ({ projectId, submissionId, note }) => approveMcpSubmission(projectId, submissionId, note)
   );
+
+  // ============================================================
+  // MCP 承認待ちプランサイクル（2026-12-21）: approve_plan / reject_plan（書き込み系）
+  // WebUI 等で出た承認待ちプランを planId か sessionId で指定して承認（実装開始）・却下する。
+  // approve_implementation（submit_instruction 専用）の挙動は変えていない。
+  // ============================================================
+  if (isPendingPlansEnabled(process.env.DEVRELAY_MCP_PENDING_PLANS)) {
+    const pendingPlanError = (message: string, code: string) => ({
+      content: [{ type: 'text' as const, text: JSON.stringify({ error: message, code }) }],
+      isError: true as const,
+    });
+
+    /**
+     * planId / sessionId から対象 Session と最新 AI Message id を引き、判定（decidePendingPlanTarget）に渡す。
+     * planId 指定時は Message → sessionId を逆引きする（AI Message 以外の id は notFound 扱い）。
+     */
+    const resolvePendingPlanTarget = async (planId: string | undefined, sessionId: string | undefined, needsResumeId: boolean) => {
+      let targetSessionId = sessionId;
+      if (!targetSessionId && planId) {
+        const msg = await prisma.message.findUnique({ where: { id: planId }, select: { sessionId: true, role: true } });
+        targetSessionId = msg && msg.role === 'ai' ? msg.sessionId : undefined;
+      }
+      const session = targetSessionId ? await prisma.session.findUnique({ where: { id: targetSessionId } }) : null;
+      const latestAi = session
+        ? await prisma.message.findFirst({ where: { sessionId: session.id, role: 'ai' }, orderBy: { createdAt: 'desc' }, select: { id: true } })
+        : null;
+      const decision = decidePendingPlanTarget({
+        session,
+        requestedUserId: userId,
+        planId,
+        sessionId,
+        latestAiMessageId: latestAi?.id ?? null,
+        needsResumeId,
+      });
+      return { session, decision };
+    };
+
+    server.tool(
+      'approve_plan',
+      'Approve a plan that is waiting for approval and start execution. Works for plans from list_pending_plans, including threads started in the WebUI/Discord/Telegram. ' +
+      'IMPORTANT: Always confirm with the user before calling this. The AI agent will begin making code changes. ' +
+      'Specify exactly one of planId or sessionId. Only your own plans can be approved; plans already approved/executed/rejected/cancelled, or replaced by a newer plan, are rejected with a code ' +
+      '(notFound, ambiguousId, question, cancelled, alreadyApproved, notPending, superseded, planNotReady, agentOffline, planAiSessionMissing). ' +
+      'Double approval is prevented atomically. Afterwards use get_build_status(sessionId) to monitor progress.',
+      {
+        planId: z.string().optional().describe('The planId from list_pending_plans'),
+        sessionId: z.string().optional().describe('The sessionId from list_pending_plans (approves that thread\'s current waiting plan)'),
+        note: z.string().optional().describe(`Optional note at approval time (max ${APPROVAL_NOTE_MAX_LENGTH} characters). Appended to the exec prompt and recorded for audit.`),
+      },
+      async ({ planId, sessionId, note }) => {
+        const permission = await checkCommandPermission(userId);
+        if (!permission.allowed) {
+          return { content: [{ type: 'text' as const, text: JSON.stringify({ error: permission.reason }) }], isError: true };
+        }
+        const trimmedNote = note?.trim();
+        if (trimmedNote) {
+          const lengthCheck = validateHumanTextLength(trimmedNote, APPROVAL_NOTE_MAX_LENGTH);
+          if (!lengthCheck.ok) {
+            return { content: [{ type: 'text' as const, text: JSON.stringify({
+              error: 'note is too long', code: 'noteTooLong', kind: 'approvalNote', rawLength: lengthCheck.rawLength, limit: lengthCheck.limit,
+            }) }], isError: true };
+          }
+        }
+
+        const { session, decision } = await resolvePendingPlanTarget(planId, sessionId, true);
+        if (!decision.ok) {
+          console.warn(`⚠️ [MCP] approve_plan rejected: ${decision.code} (planId=${planId ?? '-'}, sessionId=${sessionId ?? '-'}, userId=${userId})`);
+          return pendingPlanError(decision.message, decision.code);
+        }
+
+        // MCP 発（submit_instruction）は approve_implementation と同じ本体を呼ぶ
+        if (decision.route === 'mcp') {
+          return approveMcpSubmission(session!.projectId, session!.id, note);
+        }
+
+        const result = await approveInteractivePlan(userId, session!.id, decision.planId, note);
+        if (!result.ok) {
+          console.warn(`⚠️ [MCP] approve_plan rejected: ${result.code} (sessionId=${session!.id}, userId=${userId})`);
+          return pendingPlanError(result.message, result.code);
+        }
+        return { content: [{ type: 'text' as const, text: JSON.stringify({
+          phase: 'queued',
+          sessionId: session!.id,
+          submissionId: session!.id,
+          planId: decision.planId,
+          route: decision.route,
+          message: 'Implementation approved and started. Use get_build_status(sessionId) to monitor progress.',
+          noteApplied: !!trimmedNote,
+        }) }] };
+      }
+    );
+
+    server.tool(
+      'reject_plan',
+      'Reject a plan that is waiting for approval (from list_pending_plans). The plan is dropped and nothing is executed. ' +
+      'For a thread started in the WebUI/Discord/Telegram the thread itself stays open and can continue; for a submit_instruction submission it is cancelled (like cancel_submission). ' +
+      'Specify exactly one of planId or sessionId. Only your own plans can be rejected; the same error codes as approve_plan apply.',
+      {
+        planId: z.string().optional().describe('The planId from list_pending_plans'),
+        sessionId: z.string().optional().describe('The sessionId from list_pending_plans'),
+        reason: z.string().optional().describe('Optional reason (max 2000 characters), recorded in the thread for audit'),
+      },
+      async ({ planId, sessionId, reason }) => {
+        const permission = await checkCommandPermission(userId);
+        if (!permission.allowed) {
+          return { content: [{ type: 'text' as const, text: JSON.stringify({ error: permission.reason }) }], isError: true };
+        }
+        const trimmedReason = reason?.trim().slice(0, APPROVAL_NOTE_MAX_LENGTH);
+
+        const { session, decision } = await resolvePendingPlanTarget(planId, sessionId, false);
+        if (!decision.ok) {
+          console.warn(`⚠️ [MCP] reject_plan rejected: ${decision.code} (planId=${planId ?? '-'}, sessionId=${sessionId ?? '-'}, userId=${userId})`);
+          return pendingPlanError(decision.message, decision.code);
+        }
+
+        if (decision.route === 'mcp') {
+          // cancel_submission と同じ atomic claim（承認と同じ行・同じ条件を争う）
+          const cancelledAt = new Date();
+          const claim = await prisma.session.updateMany({
+            where: buildCancelClaimWhere(session!.id),
+            data: { cancelledAt, status: 'ended', endedAt: cancelledAt },
+          });
+          if (claim.count !== 1) {
+            return pendingPlanError('This plan is no longer waiting for approval (already approved or cancelled).', 'alreadyApproved');
+          }
+          await cancelAiProcess(session!.machineId, session!.id);
+          console.log(`📋 [MCP] AUDIT reject_plan(mcp): userId=${userId}, submissionId=${session!.id}, reason=${trimmedReason ? trimmedReason.slice(0, 100) : '(none)'}`);
+        } else {
+          const result = await rejectInteractivePlan(userId, session!.id, decision.planId, trimmedReason);
+          if (!result.ok) {
+            return pendingPlanError(result.message, result.code);
+          }
+        }
+        return { content: [{ type: 'text' as const, text: JSON.stringify({
+          state: 'rejected',
+          sessionId: session!.id,
+          planId: decision.planId,
+          route: decision.route,
+          message: decision.route === 'mcp' ? 'Plan rejected and the submission was cancelled.' : 'Plan rejected. The thread is still open and can continue.',
+        }) }] };
+      }
+    );
+  }
+
 
   /**
    * set_thread_classification — 高辻ナレッジ サイクル2: スレッド（会話）の機密度を付与・変更する。
