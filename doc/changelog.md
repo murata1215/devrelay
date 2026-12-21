@@ -6,6 +6,12 @@
 
 ## 実装済み機能
 
+### whoami: トークンの持ち主の確認口 (2026-12-21)
+
+- `GET /api/auth/whoami` と MCP ツール `whoami` を追加。PAT でもログイントークンでも持ち主（id/name/email）と認証方式（`pat`/`session`）を返す
+- 判定を `resolveBearerIdentity()` に一本化（`authenticateMcp()` は薄いラッパー、挙動不変）。`/api/auth/me` は無変更
+- キルスイッチ `DEVRELAY_WHOAMI`。DB・Agent 変更なし。詳細 `doc/devlog/2026-12-21_whoami.md`
+
 ### devrelay.io 脆弱性診断対応 (2026-12-08)
 
 - 設定の暗号化: 鍵を後から設定できるようにした（`v2:` 形式 + 旧形式の鍵フォールバック + `pnpm settings:rekey`）

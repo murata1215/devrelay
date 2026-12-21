@@ -6,6 +6,8 @@ import { checkIpAllowed } from '../services/org-control.js';
 import { isSystemAdminEmail, getSystemAdminAllowlist } from '../services/system-admin.js';
 import { AttemptLimiter, isLoginRateLimitEnabled } from '../services/login-rate-limit-rules.js';
 import { resolveClientIp } from '../services/client-ip-rules.js';
+import { resolveBearerIdentity } from '../mcp/auth.js';
+import { isWhoamiEnabled, buildWhoamiPayload } from '../services/whoami-rules.js';
 
 /** PAT プレフィクス */
 const PAT_PREFIX = 'devrelay_pat_';
@@ -236,6 +238,34 @@ export async function authRoutes(app: FastifyInstance) {
     // @ts-ignore
     const user = request.user;
     return { user: formatUser(user) };
+  });
+
+  /**
+   * トークンの持ち主の確認口（2026-12-21 whoami）。
+   * PAT（devrelay_pat_…）でもログイントークンでも、そのトークンの持ち主と認証方式を返す。
+   * - Authorization ヘッダーのみ受け付ける（`?token=` は読まない＝PAT を URL・ログに残さない）
+   * - 無効・失効 → 401、組織 IP 制限 → 403、キルスイッチ DEVRELAY_WHOAMI=0 → 404
+   * - トークン値・ハッシュ・パスワードハッシュ等は返さない（buildWhoamiPayload が項目を固定）
+   * `/api/auth/me` は無変更。
+   */
+  app.get('/api/auth/whoami', async (request, reply) => {
+    if (!isWhoamiEnabled(process.env.DEVRELAY_WHOAMI)) {
+      return reply.status(404).send({ error: 'Not Found' });
+    }
+    const identity = await resolveBearerIdentity(request);
+    if (!identity.ok) {
+      return identity.reason === 'ip_denied'
+        ? reply.status(403).send({ error: 'Forbidden' })
+        : reply.status(401).send({ error: 'Unauthorized' });
+    }
+    const user = await prisma.user.findUnique({
+      where: { id: identity.userId },
+      select: { id: true, name: true, email: true },
+    });
+    if (!user) {
+      return reply.status(401).send({ error: 'Unauthorized' });
+    }
+    return buildWhoamiPayload(user, { method: identity.method, pat: identity.pat });
   });
 
   // ========================================

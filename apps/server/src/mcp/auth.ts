@@ -41,26 +41,42 @@ function maybeExtendSession(sessionId: string, currentExpiresAt: Date): void {
 }
 
 /**
- * MCP リクエストの Bearer トークンを検証し、userId を返す。
- * - devrelay_pat_ プレフィクス → PersonalAccessToken テーブルで SHA-256 検証（#271）
- * - それ以外 → AuthSession テーブルで検証（OAuth トークンも通常 Bearer も同一テーブル）
+ * Bearer トークンの判定結果（whoami と MCP 認証の共通結果）。
+ * - ok:true  … userId と認証方式（PAT のときは行 ID と名前も）
+ * - ok:false … invalid（無効・失効・期限切れ・ヘッダー無し）/ ip_denied（組織 IP 制限）
  */
-export async function authenticateMcp(request: FastifyRequest): Promise<string | null> {
+export type BearerIdentityResult =
+  | { ok: true; userId: string; method: 'pat' | 'session'; pat: { id: string; name: string } | null }
+  | { ok: false; reason: 'invalid' | 'ip_denied' };
+
+/**
+ * Authorization: Bearer ヘッダーのトークンを検証し、持ち主と認証方式を返す（2026-12-21 whoami 対応）。
+ * - devrelay_pat_ プレフィクス → PersonalAccessToken テーブルで SHA-256 検証（#271）
+ * - それ以外 → AuthSession テーブルで検証（OAuth トークンも通常 Bearer も同一テーブル。method は 'session'）
+ * 判定順・IP 制限・lastUsedAt 更新・セッション延長は従来の authenticateMcp と同一。
+ */
+export async function resolveBearerIdentity(request: FastifyRequest): Promise<BearerIdentityResult> {
   const authHeader = request.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
 
   const token = authHeader.substring(7);
-  if (!token) return null;
+  if (!token) return { ok: false, reason: 'invalid' };
 
   try {
     let userId: string | null;
+    let method: 'pat' | 'session';
+    let pat: { id: string; name: string } | null = null;
 
     // PAT（Personal Access Token）の場合
     if (token.startsWith(PAT_PREFIX)) {
-      userId = await authenticateWithPat(token);
+      method = 'pat';
+      const found = await authenticateWithPat(token);
+      userId = found?.userId ?? null;
+      pat = found ? { id: found.id, name: found.name } : null;
     } else {
+      method = 'session';
       // 既存の AuthSession 検証
       const session = await prisma.authSession.findUnique({
         where: { token },
@@ -68,7 +84,7 @@ export async function authenticateMcp(request: FastifyRequest): Promise<string |
       });
 
       if (!session || session.expiresAt < new Date()) {
-        return null;
+        return { ok: false, reason: 'invalid' };
       }
 
       // 利用中のセッションはスライド延長する
@@ -76,30 +92,39 @@ export async function authenticateMcp(request: FastifyRequest): Promise<string |
       userId = session.user.id;
     }
 
-    if (!userId) return null;
+    if (!userId) return { ok: false, reason: 'invalid' };
 
     // 組織 IP アクセス制限（#285）: 許可レンジ外なら認証失敗として扱う
     const ipCheck = await checkIpAllowed(userId, request.ip);
     if (!ipCheck.allowed) {
-      return null;
+      return { ok: false, reason: 'ip_denied' };
     }
 
-    return userId;
+    return { ok: true, userId, method, pat };
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid' };
   }
+}
+
+/**
+ * MCP リクエストの Bearer トークンを検証し、userId を返す（従来の戻り値のまま）。
+ * 実体は resolveBearerIdentity()。IP 制限による拒否も従来どおり null。
+ */
+export async function authenticateMcp(request: FastifyRequest): Promise<string | null> {
+  const result = await resolveBearerIdentity(request);
+  return result.ok ? result.userId : null;
 }
 
 /**
  * Personal Access Token を SHA-256 ハッシュで検証し、userId を返す。
  * lastUsedAt は前回更新から 5 分以上経過時のみ fire-and-forget で更新。
  */
-async function authenticateWithPat(token: string): Promise<string | null> {
+async function authenticateWithPat(token: string): Promise<{ id: string; userId: string; name: string } | null> {
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
 
   const pat = await prisma.personalAccessToken.findUnique({
     where: { tokenHash },
-    select: { id: true, userId: true, revokedAt: true, lastUsedAt: true },
+    select: { id: true, userId: true, name: true, revokedAt: true, lastUsedAt: true },
   });
 
   if (!pat || pat.revokedAt) {
@@ -115,5 +140,5 @@ async function authenticateWithPat(token: string): Promise<string | null> {
       .catch(() => { /* 更新失敗は致命的でない */ });
   }
 
-  return pat.userId;
+  return { id: pat.id, userId: pat.userId, name: pat.name };
 }

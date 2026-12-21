@@ -13,7 +13,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { registerMcpTools } from './tools.js';
-import { authenticateMcp } from './auth.js';
+import { resolveBearerIdentity } from './auth.js';
 import { oauthRoutes } from './oauth.js';
 
 /** MCP サーバーの instructions（ツールの正しい使い方をホスト LLM に伝える） */
@@ -29,6 +29,7 @@ cancel_submission で取り消せます（ask_project の質問も取り消せ�
 4) get_plan でプランを取得し、要約して読み上げ、実装の可否を聞く。
 5) ユーザーが「実装して」と言ったら approve_implementation。
 6) get_build_status で進捗・完了を確認。
+「今どのユーザーとして繋がっているか」は whoami で確認できる（ユーザー ID・表示名・メール・認証方式のみ。トークン値は返さない）。
 調べ物は search_project_context を使う。会話履歴の閲覧は get_conversation_history で期間指定して取得できる。添付ファイル（画像等）は get_conversation_history で attachments を確認し、get_attachment で取得できる。submit/approve は破壊的操作なので必ず確認を取る。
 submit_instruction には画像等の添付ファイル（attachments）を渡せるが、上限を超えるリクエストは submit_instruction 自体が呼ばれる前に HTTP エラーで拒否されるため、ツールの isError ではなく HTTP レベルのエラーとして現れる点に注意。
 過去の経緯・調査結果・判断を探すときは search_knowledge（全プロジェクト横断・ハイブリッド）。既定の scope='all' では同じ組織の他メンバーの会話も可視判定を通れば結果に含まれる（scope='mine' で自分のみに絞れる）。1 プロジェクトの直近ビルド要約は従来どおり search_project_context。
@@ -54,10 +55,11 @@ export async function mcpRoutes(app: FastifyInstance) {
   // bodyLimit: 添付ファイル（画像等）を含むリクエストのため Fastify 既定の 1 MiB から引き上げる。
   app.post('/mcp', { bodyLimit: MCP_BODY_LIMIT_BYTES }, async (request: FastifyRequest, reply: FastifyReply) => {
     // 認証
-    const userId = await authenticateMcp(request);
-    if (!userId) {
+    const identity = await resolveBearerIdentity(request);
+    if (!identity.ok) {
       return reply.status(401).send({ error: 'Unauthorized' });
     }
+    const userId = identity.userId;
 
     // MCP サーバーインスタンスを作成（リクエストごと。ステートレス設計）
     const mcpServer = new McpServer({
@@ -68,7 +70,7 @@ export async function mcpRoutes(app: FastifyInstance) {
     });
 
     // ツールを登録（userId をクロージャで渡す）
-    registerMcpTools(mcpServer, userId);
+    registerMcpTools(mcpServer, userId, { method: identity.method, pat: identity.pat });
 
     // Streamable HTTP トランスポート
     const transport = new StreamableHTTPServerTransport({

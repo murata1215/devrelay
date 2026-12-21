@@ -1,5 +1,6 @@
 # Devlog INDEX
 
+- 2026-12-21_whoami | whoami: PAT・ログイントークンで持ち主を確認できる口（REST `GET /api/auth/whoami` + MCP `whoami`） | devrelay-manager のマルチユーザー化で「この PAT は本人のものか」を確かめるため。`resolveBearerIdentity()`に判定を一本化し`authenticateMcp()`は薄いラッパーに。返却項目は`whoami-rules.ts`で固定（トークン値・ハッシュ非返却）。キルスイッチ`DEVRELAY_WHOAMI`、DB・Agent変更なし | [詳細](2026-12-21_whoami.md)
 - 2026-12-08_security_scan_fixes | devrelay.io 脆弱性診断対応: 暗号化鍵の後付け対応・ログイン試行制限・/health と 404 の情報削減 | 本番は`SETTINGS_ENCRYPTION_KEY`未設定で公開既定鍵を使っていた。v2形式(GCM)+旧形式の鍵フォールバック+`pnpm settings:rekey`を追加。DB・Agent変更なし。鍵設定・Caddyヘッダ・DNSは人の作業 | [詳細](2026-12-08_security_scan_fixes.md)
 - 2026-12-08_org_feature_defaults | 機能設定の組織単位化: `.env` のクロスユーザー系6項目と共有リンク系2項目を組織タブから切り替えられるようにする | `Organization.featureDefaults`（DB 0044）+`org-feature-defaults.ts`+`GET/PUT /api/org/features`。優先順位は組織→env→既定、共有保存期間のみ組織→個人→env→30日。公開リンクは閲覧時も所有者の組織設定で判定。キルスイッチ`DEVRELAY_ORG_FEATURE_DEFAULTS`。server 2696/web 1296 green、Agent変更なし | [詳細](2026-12-08_org_feature_defaults.md)
 - 2026-12-08_opencode_error_after_reply | opencode: 返事が届いたのに「起動に失敗」と出る不具合の修正 | errorイベントがあると本文の有無を見ず失敗扱いしていた。本文ありは警告1行に変更し、理由の取り出し先とログを追加。3 Agent要`u` | [詳細](2026-12-08_opencode_error_after_reply.md)

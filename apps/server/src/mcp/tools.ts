@@ -74,6 +74,7 @@ import {
   ACTIVITY_SUMMARY_MAX_LENGTH,
 } from '../services/project-recency.js';
 import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
+import { isWhoamiEnabled, buildWhoamiPayload, type WhoamiIdentity } from '../services/whoami-rules.js';
 import crypto from 'crypto';
 
 /**
@@ -88,8 +89,37 @@ const APPROVAL_NOTE_MAX_LENGTH = 2000;
  *
  * @param server McpServer インスタンス
  * @param userId 認証済みユーザー ID
+ * @param authInfo 認証方式（whoami ツール用。省略時は 'session' 扱い）
  */
-export function registerMcpTools(server: McpServer, userId: string) {
+export function registerMcpTools(server: McpServer, userId: string, authInfo?: WhoamiIdentity) {
+  /**
+   * whoami — このトークンの持ち主と認証方式を返す（2026-12-21）
+   *
+   * PAT でもログイントークンでも同じ形で返す。返す項目は buildWhoamiPayload が固定
+   * （id/name/email と auth.method/tokenName/tokenId のみ。トークン値・ハッシュは返さない）。
+   * キルスイッチ `DEVRELAY_WHOAMI`（既定 ON、'0' で未登録）。REST `GET /api/auth/whoami` と同一ロジック。
+   */
+  if (isWhoamiEnabled(process.env.DEVRELAY_WHOAMI)) {
+    server.tool(
+      'whoami',
+      'Return who this connection is authenticated as: the owner of the token (user id, display name, email) and the auth method ("pat" or "session"). ' +
+      'Use this to confirm which user a token belongs to. It never returns the token itself.',
+      {},
+      { readOnlyHint: true },
+      async () => {
+        const user = await prisma.user.findUnique({
+          where: { id: userId },
+          select: { id: true, name: true, email: true },
+        });
+        if (!user) {
+          return { content: [{ type: 'text' as const, text: 'User not found' }], isError: true };
+        }
+        const payload = buildWhoamiPayload(user, authInfo ?? { method: 'session' });
+        return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] };
+      },
+    );
+  }
+
 
   // ============================================================
   // 参照系ツール（readOnlyHint: true）
