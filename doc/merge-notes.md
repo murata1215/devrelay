@@ -37,6 +37,20 @@ DB 変更台帳そのものの規約は `doc/db-changes.md`。
 
 ---
 
+## 2026-12-08 取り込み（脆弱性診断対応）
+
+- **DB 変更なし・Agent `u` 不要**
+- **暗号化形式が変わる**: `SETTINGS_ENCRYPTION_KEY` を設定済みの環境（会社サーバー）は、取り込み後に保存した
+  設定から新形式 `v2:` になる。旧データはそのまま読める。**コードを前の版に戻すと `v2:` の値は読めない**
+  （戻す前に UserSettings をバックアップから復元するか、該当の API キーを入れ直す）。
+  `pnpm settings:rekey` で旧データも書き直せる（任意）
+- ログイン失敗が 15 分に 10 回で 429（戻し方 `DEVRELAY_LOGIN_RATE_LIMIT=0`）。IIS 経由で接続元 IP が
+  正しく渡らないと全員が同じ IP と数えられるので、取り込み後に誤った 429 が出ないか確認する
+- `/health` の詳細は社内 IP にだけ返す（戻し方 `DEVRELAY_HEALTH_DETAIL=all`）
+- 未定義ルートの 404 本文は `{"error":"Not found"}`
+
+---
+
 ## 2026-12-08 取り込み（機能設定の組織単位化）
 
 - **DB 0044**（`Organization.featureDefaults`）を psql で適用してから再起動する

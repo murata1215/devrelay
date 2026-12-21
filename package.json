@@ -12,6 +12,7 @@
     "restart:server": "node apps/server/dist/scripts/restart-when-idle.js",
     "restart:server:status": "node apps/server/dist/scripts/restart-when-idle.js --status",
     "restart:server:force": "node apps/server/dist/scripts/restart-when-idle.js --force",
+    "settings:rekey": "node apps/server/dist/scripts/settings-rekey.js",
     "version:update": "node scripts/update-version.js",
     "deploy-agent": "pnpm build && cp -r agents/linux/dist/* ~/.devrelay/agent/agents/linux/dist/ && echo '✅ Agent deployed to ~/.devrelay/agent/'"
   },

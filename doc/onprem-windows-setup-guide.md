@@ -158,7 +158,7 @@ CREATE EXTENSION vector;  -- superuser 権限が必要
 |---|---|
 | `DATABASE_URL` | `postgresql://devrelay_user:<パスワード>@<DBホスト>:5432/devrelay?connection_limit=5`（既存インスタンス相乗り時は接続数を絞る） |
 | `PORT` / `HOST` | 事前に決めた空きポート（例 `3000`） / `127.0.0.1`（リバースプロキシの背後に隠す場合。外部に直接晒す場合は `0.0.0.0`） |
-| `SETTINGS_ENCRYPTION_KEY` | `openssl rand -hex 32` 等で新規生成（**後から変更しないこと**。変更すると既存の暗号化済み設定が復号不能になる） |
+| `SETTINGS_ENCRYPTION_KEY` | `openssl rand -hex 32` 等で新規生成（**一度設定したら変更しないこと**。変更すると既存の暗号化済み設定が復号不能になる。未設定で稼働中の環境に追加する手順は `doc/settings-encryption-key.md`） |
 | `PUBLIC_URL` | `https://<社内ドメイン>`（**未設定だと `https://app.devrelay.io` にフォールバックする**。MCP の OAuth issuer/metadata に使われるため必ず設定） |
 | `DEVRELAY_SYSTEM_ADMIN_EMAILS` | 管理者メールアドレス（カンマ区切り。**未設定だと全員が非管理者**になり、サービス再起動ボタン等の管理者限定機能が全て 403 になる） |
 | `DEVRELAY_TESTFLIGHT` | `0`（無効化。sudo/Caddy 前提のため。既存稼働ホストでは特に重要。後述） |

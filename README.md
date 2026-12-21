@@ -552,7 +552,7 @@ agents/windows/
 ## 🔐 Security
 
 - Token-based machine authentication
-- API keys encrypted with AES-256-CBC (OpenAI, Anthropic, Gemini), key configured via `SETTINGS_ENCRYPTION_KEY` in `apps/server/.env`. Falls back to a public default key with a startup warning if unset — always set a unique key on a fresh deployment (changing it later on a running instance makes existing encrypted settings undecryptable, so decide it once at setup time)
+- API keys encrypted with AES-256-GCM (AES-256-CBC while no key is set) (OpenAI, Anthropic, Gemini), key configured via `SETTINGS_ENCRYPTION_KEY` in `apps/server/.env`. Falls back to a public default key with a startup warning if unset — always set a unique key on a fresh deployment (a key can be added to a running instance: restart, then run `pnpm settings:rekey --apply`, see `doc/settings-encryption-key.md`; once set, never change or remove it)
 - All communication over TLS
 - Prompts sent via stdin (invisible to `ps aux`)
 - **System Admin Allowlist (#367)**: Server-restart (`POST /api/services/restart/server`) and the Settings → System tab are gated behind a fail-closed `DEVRELAY_SYSTEM_ADMIN_EMAILS` env-var allowlist (comma-separated), deliberately kept independent of `OrganizationMember.role` (tenant-scoped org admin ≠ the person actually operating this DevRelay instance). Unset/empty → nobody is a system admin. The stale `POST /api/services/restart/agent` endpoint (which always failed silently on machines that intentionally don't register the Agent with pm2) was removed; the correct, owner-scoped Agent restart remains `POST /api/machines/:id/restart`.

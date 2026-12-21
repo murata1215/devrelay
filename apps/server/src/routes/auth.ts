@@ -4,6 +4,8 @@ import crypto from 'crypto';
 import { prisma } from '../db/client.js';
 import { checkIpAllowed } from '../services/org-control.js';
 import { isSystemAdminEmail, getSystemAdminAllowlist } from '../services/system-admin.js';
+import { AttemptLimiter, isLoginRateLimitEnabled } from '../services/login-rate-limit-rules.js';
+import { resolveClientIp } from '../services/client-ip-rules.js';
 
 /** PAT プレフィクス */
 const PAT_PREFIX = 'devrelay_pat_';
@@ -95,6 +97,22 @@ function formatUser(user: { id: string; email: string | null; name: string | nul
   };
 }
 
+const loginLimiter = new AttemptLimiter();
+const registerLimiter = new AttemptLimiter();
+
+/** 試行回数の判定に使う接続元 IP */
+function clientIp(request: FastifyRequest): string {
+  return resolveClientIp(request.socket.remoteAddress, request.headers['x-forwarded-for']);
+}
+
+/** 上限超過の応答 */
+function tooManyAttempts(reply: FastifyReply, retryAfterSec: number) {
+  return reply
+    .header('Retry-After', String(retryAfterSec))
+    .status(429)
+    .send({ error: `Too many attempts. Try again in ${Math.ceil(retryAfterSec / 60)} minutes.` });
+}
+
 export async function authRoutes(app: FastifyInstance) {
   // 登録
   app.post('/api/auth/register', async (request, reply) => {
@@ -106,6 +124,11 @@ export async function authRoutes(app: FastifyInstance) {
 
     if (!email || !password) {
       return reply.status(400).send({ error: 'Email and password are required' });
+    }
+
+    if (isLoginRateLimitEnabled()) {
+      const retryAfter = registerLimiter.tryAcquire([`ip:${clientIp(request)}`]);
+      if (retryAfter > 0) return tooManyAttempts(reply, retryAfter);
     }
 
     // 既存ユーザーチェック
@@ -156,6 +179,14 @@ export async function authRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: 'Email and password are required' });
     }
 
+    // 試行回数制限（IP 単位とメール単位）。検証の前に数え、成功したら取り消す
+    const ipKey = `ip:${clientIp(request)}`;
+    const emailKey = `email:${String(email).trim().toLowerCase()}`;
+    if (isLoginRateLimitEnabled()) {
+      const retryAfter = loginLimiter.tryAcquire([ipKey, emailKey]);
+      if (retryAfter > 0) return tooManyAttempts(reply, retryAfter);
+    }
+
     // ユーザー検索
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user || !user.passwordHash) {
@@ -167,6 +198,9 @@ export async function authRoutes(app: FastifyInstance) {
     if (!valid) {
       return reply.status(401).send({ error: 'Invalid credentials' });
     }
+
+    loginLimiter.release(ipKey);
+    loginLimiter.reset(emailKey);
 
     // セッション作成
     const token = generateToken();

@@ -39,6 +39,7 @@ import { writeShutdownMarker, clearShutdownMarker, checkPreviousShutdown } from 
 import { startInflightStateFile, stopInflightStateFile } from './services/inflight-state-file.js';
 import { broadcastRestartingNotice } from './services/restart-notice.js';
 import type { FastifyInstance } from 'fastify';
+import { isPrivateIp, resolveClientIp } from './services/client-ip-rules.js';
 
 const PORT = parseInt(process.env.PORT || '3000');
 const HOST = process.env.HOST || '0.0.0.0';
@@ -143,11 +144,10 @@ async function main() {
   initProxyDispatcher();
 
   // SETTINGS_ENCRYPTION_KEY 未設定時はリポジトリに書かれた公開デフォルト鍵にフォールバックする
-  // （services/user-settings.ts）。社内など新規環境では必ず独自の鍵を設定すること。
-  // 既存 VPS 環境（既にデフォルト鍵で暗号化済み）でこの警告を見て鍵を追加設定すると、
-  // 既存の暗号化済み設定（API キー等）が復号不能になるため絶対に行わないこと。
+  // （services/settings-crypto.ts）。稼働中の環境に後から設定しても旧データは読める
+  // （旧形式は既定鍵でも復号を試す）。一度設定した鍵は変更・削除しないこと。
   if (!process.env.SETTINGS_ENCRYPTION_KEY) {
-    console.warn('⚠️  SETTINGS_ENCRYPTION_KEY が未設定です。デフォルトの公開鍵で暗号化されます（新規環境では必ず設定してください。稼働中の環境に後から追加設定すると既存データが復号不能になるため行わないでください）');
+    console.warn('⚠️  SETTINGS_ENCRYPTION_KEY が未設定です。デフォルトの公開鍵で暗号化されます。.env に鍵を設定して再起動し、`pnpm settings:rekey` で書き直してください（doc/settings-encryption-key.md）');
   }
 
   // trustProxy: Caddy 経由の X-Forwarded-For を信頼し request.ip を実クライアント IP にする（#285 IP 制限用）
@@ -283,7 +283,13 @@ async function main() {
   // Health check
   // bot（discord/telegram）の状態を追加（常に 200 を返す。scripts/install-agent.sh が
   // curl -fsS で疎通判定に使っているため、bot 不調で 500 にしてはならない）。
-  app.get('/health', async () => {
+  // 内部状態（bots / dbChanges）はサーバー自身・社内ネットワークからの要求にだけ返す
+  // （DEVRELAY_HEALTH_DETAIL=all で従来どおり全員に返す）。
+  app.get('/health', async (request) => {
+    const showDetail =
+      process.env.DEVRELAY_HEALTH_DETAIL === 'all' ||
+      isPrivateIp(resolveClientIp(request.socket.remoteAddress, request.headers['x-forwarded-for']));
+    if (!showDetail) return { status: 'ok', timestamp: new Date().toISOString() };
     // サイクルM1: 未適用の DB 変更件数（会社サーバー等、pm2 logs を誰も見ない環境向けの HTTP 経由の出口）。
     // /health は常に 200 を返す契約（install-agent.sh の疎通判定）があるため、
     // computeDbChangeStatus() が想定外に例外を投げても握りつぶして 'unknown-error' にフォールバックする。
@@ -296,6 +302,9 @@ async function main() {
     }
     return { status: 'ok', timestamp: new Date().toISOString(), bots: getBotsHealth(), dbChanges };
   });
+
+  // 未定義ルートはフレームワーク既定の文言（Route GET:... not found）を返さない
+  app.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: 'Not found' }));
 
   // API routes
   await app.register(publicApiRoutes);  // 認証不要のパブリック API（インストーラー用トークン検証など）

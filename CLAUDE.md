@@ -104,7 +104,9 @@ cd /opt/devrelay && pnpm restart:server
 | DATABASE_URL | PostgreSQL 接続 |
 | DISCORD_BOT_TOKEN | Discord Bot |
 | TELEGRAM_BOT_TOKEN | Telegram Bot |
-| SETTINGS_ENCRYPTION_KEY | UserSettings（API キー・Bot トークン）暗号化用の鍵（旧記載の `ENCRYPTION_KEY` は誤記）。未設定時はリポジトリ内の公開デフォルト値にフォールバックし起動時に警告。⚠️ 稼働中の環境に後から設定/変更すると既存の暗号化済み設定が復号不能になるため、新規構築時に一度だけ設定すること |
+| SETTINGS_ENCRYPTION_KEY | UserSettings（API キー・Bot トークン）暗号化用の鍵。未設定時はリポジトリ内の公開デフォルト値にフォールバックし起動時に警告。稼働中の環境に後から設定しても旧データは読める（設定 → 再起動 → `pnpm settings:rekey --apply`。手順 `doc/settings-encryption-key.md`）。⚠️ 一度設定した鍵は変更・削除しないこと |
+| DEVRELAY_LOGIN_RATE_LIMIT | 脆弱性診断対応（2026-12-08）: `/api/auth/login` を IP 単位・メール単位で 15 分 10 回まで（成功は数えない）、`/api/auth/register` を IP 単位で 15 分 10 回までに制限し超過は 429（既定 `1`。`0` で無効。カウンタはメモリ内＝再起動で消える） |
+| DEVRELAY_HEALTH_DETAIL | 脆弱性診断対応: `/health` の `bots`/`dbChanges` はサーバー自身・社内ネットワーク（プライベート IP）からの要求にだけ返し、外部には `status`/`timestamp` のみ返す。`all` で全員に返す従来挙動 |
 | FIREBASE_SERVICE_ACCOUNT_PATH | FCM プッシュ通知用サービスアカウント JSON |
 | HTTPS_PROXY / HTTP_PROXY / NO_PROXY | 社内プロキシ経由でのみ外部 HTTPS（AI API 等）に出られる環境向け。設定すると undici の globalDispatcher に ProxyAgent を登録する（`services/proxy-dispatcher.ts`）。未設定なら何もしない（既定 VPS 環境は無変更） |
 | DEVRELAY_SERVICE_RESTART_CMD / DEVRELAY_SERVICE_STATUS_CMD | `POST /api/services/restart/server` / `GET /api/services/status` が実行するコマンド（既定は `pm2 restart devrelay-server` / `pm2 pid devrelay-server`）。Windows 等 pm2 を使わない環境で上書きする |

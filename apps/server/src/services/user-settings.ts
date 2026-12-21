@@ -10,6 +10,7 @@ import crypto from 'crypto';
 import type { AiProvider, ModelSelectableAiTool, Language } from '@devrelay/shared';
 import { isLanguage, DEFAULT_CHAT_LANGUAGE } from '@devrelay/shared';
 import { resolveOrgAiContext, decideEffectiveModel, isOrgProviderControlEnabled } from './org-ai-defaults.js';
+import { encryptValue, decryptValue } from './settings-crypto.js';
 
 // 設定キーの定義
 export const SettingKeys = {
@@ -119,32 +120,18 @@ const ENCRYPTED_KEYS: SettingKey[] = [
   SettingKeys.BACKLOG_CONNECTIONS,
 ];
 
-// 暗号化キー（環境変数から取得、なければデフォルト）
-const ENCRYPTION_KEY = process.env.SETTINGS_ENCRYPTION_KEY || 'devrelay-default-key-change-me!';
-
 /**
- * 値を暗号化
+ * 値を暗号化（形式の詳細は settings-crypto.ts）
  */
 export function encrypt(text: string): string {
-  const key = crypto.scryptSync(ENCRYPTION_KEY, 'salt', 32);
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
-  let encrypted = cipher.update(text, 'utf8', 'hex');
-  encrypted += cipher.final('hex');
-  return iv.toString('hex') + ':' + encrypted;
+  return encryptValue(text, process.env.SETTINGS_ENCRYPTION_KEY);
 }
 
 /**
  * 値を復号化
  */
 export function decrypt(encryptedText: string): string {
-  const key = crypto.scryptSync(ENCRYPTION_KEY, 'salt', 32);
-  const [ivHex, encrypted] = encryptedText.split(':');
-  const iv = Buffer.from(ivHex, 'hex');
-  const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
-  let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-  decrypted += decipher.final('utf8');
-  return decrypted;
+  return decryptValue(encryptedText, process.env.SETTINGS_ENCRYPTION_KEY);
 }
 
 /**
