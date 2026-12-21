@@ -17,6 +17,7 @@ import {
   clearAgentRestarted,
   cancelAiProcess,
   agentHasCapability,
+  isAgentRestarted,
 } from '../services/agent-manager.js';
 import {
   createSession,
@@ -24,6 +25,9 @@ import {
   addParticipant,
   getActiveProgressForChatId,
   touchSessionActivity,
+  stopProgressTracking,
+  resolveScopeOptionsForSession,
+  getProgressTrackerAgeMs,
 } from '../services/session-manager.js';
 import { deriveThreadTitle } from '../services/thread-title.js';
 import { checkCommandPermission } from '../services/org-control.js';
@@ -73,7 +77,8 @@ import {
   normalizeSummaryText,
   ACTIVITY_SUMMARY_MAX_LENGTH,
 } from '../services/project-recency.js';
-import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
+import { buildEphemeralSessionIdExclusion, isEphemeralSessionId } from '../services/thread-scope.js';
+import { buildEmptyEndedThreadExclusion, isHideEmptyEndedEnabled } from '../services/thread-list-filter.js';
 import { isWhoamiEnabled, buildWhoamiPayload, type WhoamiIdentity } from '../services/whoami-rules.js';
 import {
   isPendingPlansEnabled,
@@ -81,7 +86,21 @@ import {
   resolvePlanSource,
   summarizeForList,
   clampPendingPlansLimit,
+  usesInteractiveRoute,
 } from '../services/pending-plan-rules.js';
+import {
+  isThreadContinueEnabled,
+  decideThreadWrite,
+  deriveThreadTurnState,
+  clampThreadListLimit,
+  acquireThreadWriteLock,
+  releaseThreadWriteLock,
+  QUESTION_NO_PLAN_MARKER_LINE,
+} from '../services/thread-continue-rules.js';
+import { decideSessionReactivation } from '../services/thread-reestablish.js';
+import { inFlightTurns } from '../services/in-flight-turns.js';
+import { resolveRunning, resolveRunningDisplayTtlMs } from '../services/thread-activity.js';
+import { getReviewRunPhase } from '../services/review-run-state.js';
 import { approveInteractivePlan, rejectInteractivePlan } from '../services/interactive-plan-approval.js';
 import crypto from 'crypto';
 
@@ -737,6 +756,8 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
             OR: [
               { origin: { not: 'mcp' }, pendingPlanMessageId: { not: null } },
               { origin: 'mcp', approvedAt: null, messages: { some: { role: 'ai' } } },
+              // MCP スレッド続き書き込みサイクル: 承認・実行済みの MCP 発スレッドに追記して出た新しいプラン
+              { origin: 'mcp', approvedAt: { not: null }, pendingPlanMessageId: { not: null } },
             ],
           },
           include: {
@@ -753,7 +774,7 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
         const connected = getConnectedAgents();
         const plans = (await Promise.all(sessions.map(async (sess) => {
           // 承認対象のプラン（AI Message）: 通常スレッドは記録済みの id、MCP 発は最新の AI Message
-          const planMessage = sess.origin === 'mcp'
+          const planMessage = !usesInteractiveRoute(sess)
             ? await prisma.message.findFirst({
                 where: { sessionId: sess.id, role: 'ai' },
                 orderBy: { createdAt: 'desc' },
@@ -1586,6 +1607,384 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
     );
   }
 
+  // ============================================================
+  // MCP スレッド続き書き込みサイクル（2026-12-21）: list_threads / post_to_thread / get_thread_turn
+  // 既存スレッド（WebUI/Discord/Telegram 発を含む）の続きに MCP から指示・質問を書く。
+  // 既存ツール（submit_instruction / ask_project 等）の引数・挙動は変えない（新ツール 3 本で足す）。
+  // キルスイッチ DEVRELAY_MCP_THREAD_CONTINUE（既定 ON、'0' で 3 ツールとも未登録）。DB 変更なし。
+  // ============================================================
+  if (isThreadContinueEnabled(process.env.DEVRELAY_MCP_THREAD_CONTINUE)) {
+    const threadError = (message: string, code: string, extra?: Record<string, unknown>) => ({
+      content: [{ type: 'text' as const, text: JSON.stringify({ error: message, code, ...(extra ?? {}) }) }],
+      isError: true as const,
+    });
+
+    /** スレッドが処理中か（WebUI 一覧の「実行中」と同じ判定 + レビュー中） */
+    const isThreadRunning = (sess: { id: string; machineId: string }): boolean => {
+      if (getReviewRunPhase(sess.id)) return true;
+      const nowMs = Date.now();
+      return resolveRunning({
+        enabled: true,
+        progressTrackerAgeMs: getProgressTrackerAgeMs(sess.id, nowMs),
+        inFlightStartedAtMs: inFlightTurns.getStartedAt(sess.machineId, sess.id),
+        nowMs,
+        displayTtlMs: resolveRunningDisplayTtlMs(process.env.DEVRELAY_RAIL_RUNNING_TTL_MS),
+      }) === true;
+    };
+
+    /**
+     * list_threads — 自分のスレッド一覧（post_to_thread / get_thread_turn に渡す sessionId を見つける）
+     */
+    server.tool(
+      'list_threads',
+      'List the user\'s recent threads (conversations), including threads started in the WebUI/Discord/Telegram, so you can pick a sessionId to continue with post_to_thread. ' +
+      'Newest activity first. Each item has sessionId, projectId, projectName, machine, title, origin ("interactive" | "mcp"), lastActiveAt, messageCount, lastMessageSummary, ' +
+      'running (still processing a turn), pendingPlanId (a plan waiting for approval, if any — approve it with approve_plan), writableModes (subset of ["instruction","question"]) ' +
+      'and blockedReason (set when writableModes is empty, e.g. cancelled or agent offline). Only the caller\'s own threads are listed.',
+      {
+        projectId: z.string().optional().describe('Only list threads of this project'),
+        limit: z.number().optional().describe('Max items (default 20, max 50)'),
+      },
+      { readOnlyHint: true },
+      async ({ projectId, limit: rawLimit }) => {
+        const limit = clampThreadListLimit(rawLimit);
+        const sessions = await prisma.session.findMany({
+          where: {
+            userId,
+            status: { in: ['active', 'ended'] },
+            ...(projectId ? { projectId } : {}),
+            project: { deletedAt: null },
+            machine: { deletedAt: null },
+            ...buildEphemeralSessionIdExclusion(),
+            ...buildEmptyEndedThreadExclusion(isHideEmptyEndedEnabled(process.env.DEVRELAY_THREADS_HIDE_EMPTY_ENDED)),
+          },
+          include: {
+            project: { select: { name: true, displayName: true } },
+            machine: { select: { name: true, displayName: true } },
+            _count: { select: { messages: true } },
+          },
+          orderBy: { lastActiveAt: { sort: 'desc', nulls: 'last' } },
+          take: limit,
+        });
+
+        const connected = getConnectedAgents();
+        const threads = await Promise.all(sessions.map(async (sess) => {
+          const last = await prisma.message.findFirst({
+            where: { sessionId: sess.id },
+            orderBy: { createdAt: 'desc' },
+            select: { content: true },
+          });
+          const running = isThreadRunning(sess);
+          const writableModes: Array<'instruction' | 'question'> = [];
+          let blockedReason: string | null = null;
+          for (const mode of ['instruction', 'question'] as const) {
+            const d = decideThreadWrite({
+              session: sess,
+              requestedUserId: userId,
+              mode,
+              running: false, // 一覧では「今は処理中」を blocked 扱いにしない（running は別項目で返す）
+              agentConnected: connected.has(sess.machineId),
+              agentOutdated: isAgentOutdated(sess.machineId),
+            });
+            if (d.ok) writableModes.push(mode);
+            else blockedReason = d.message;
+          }
+          return {
+            sessionId: sess.id,
+            projectId: sess.projectId,
+            projectName: sess.project.displayName || sess.project.name,
+            machine: sess.machine.displayName || sess.machine.name,
+            title: sess.title || sess.autoTitle || null,
+            origin: sess.origin,
+            lastActiveAt: (sess.lastActiveAt ?? sess.startedAt).toISOString(),
+            messageCount: sess._count.messages,
+            lastMessageSummary: summarizeForList(isMcpAnswerRawMode(process.env) ? last?.content : sanitizeAiAnswer(last?.content ?? ''), 200),
+            running,
+            pendingPlanId: usesInteractiveRoute(sess) ? (sess.pendingPlanMessageId ?? null) : null,
+            writableModes,
+            blockedReason: writableModes.length === 0 ? blockedReason : null,
+          };
+        }));
+
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ threads, count: threads.length }, null, 2) }] };
+      }
+    );
+
+    /**
+     * post_to_thread — 既存スレッドの続きに指示（plan ターン）または質問（読み取り専用）を書く
+     */
+    server.tool(
+      'post_to_thread',
+      'Post a message to an EXISTING thread (from list_threads), continuing its conversation context — unlike submit_instruction / ask_project, which always start a new thread. ' +
+      'IMPORTANT: Always confirm with the user before calling this tool. ' +
+      'mode "instruction" (default): same as typing in the WebUI chat — the AI answers in plan mode; if it proposes a plan, the plan appears in list_pending_plans (approve with approve_plan, then watch with get_build_status). ' +
+      'mode "question": read-only question inside the thread\'s context (same restrictions as ask_project; no attachments). ' +
+      'Only your own threads can be written to. Rejected with a code: notFound, cancelled, questionThread, awaitingApproval, busy (previous turn still processing), agentOffline, tooLong, attachmentInvalid. ' +
+      'Returns a turnId — poll get_thread_turn(sessionId, turnId) for the reply.',
+      {
+        sessionId: z.string().describe('The thread to continue (sessionId from list_threads)'),
+        message: z.string().describe(`The message in natural language (max ${SUBMIT_INSTRUCTION_MAX_LENGTH} characters for instruction, ${ASK_QUESTION_MAX_LENGTH} for question)`),
+        mode: z.enum(['instruction', 'question']).optional().describe('"instruction" (default) or "question" (read-only)'),
+        attachments: z.array(z.object({
+          filename: z.string().describe('File name (basename only; path separators are stripped)'),
+          mimeType: z.string().describe(`MIME type. Allowed: ${ALLOWED_ATTACHMENT_MIME_TYPES.join(', ')}`),
+          content: z.string().describe('Base64-encoded file content'),
+        })).optional().describe(`Optional attachments for mode "instruction" (max ${ATTACHMENT_MAX_COUNT} files, ${ATTACHMENT_MAX_FILE_SIZE / 1024 / 1024}MB each, ${ATTACHMENT_MAX_TOTAL_SIZE / 1024 / 1024}MB total).`),
+      },
+      async ({ sessionId, message, mode: rawMode, attachments }) => {
+        const permission = await checkCommandPermission(userId);
+        if (!permission.allowed) {
+          return { content: [{ type: 'text' as const, text: JSON.stringify({ error: permission.reason }) }], isError: true };
+        }
+        const mode = rawMode ?? 'instruction';
+
+        // 状態を変える前に、長さ・添付の検証を終える（#334 と同じ規約）
+        const trimmed = message.trim();
+        if (!trimmed) return threadError('message is empty', 'tooLong', { rawLength: 0 });
+        const maxLen = mode === 'question' ? ASK_QUESTION_MAX_LENGTH : SUBMIT_INSTRUCTION_MAX_LENGTH;
+        const lengthCheck = validateHumanTextLength(trimmed, maxLen);
+        if (!lengthCheck.ok) {
+          return threadError('message is too long', 'tooLong', { kind: 'postToThread', rawLength: lengthCheck.rawLength, limit: lengthCheck.limit });
+        }
+        if (mode === 'question' && attachments && attachments.length > 0) {
+          return threadError('Attachments are only supported in mode "instruction".', 'attachmentInvalid');
+        }
+        const validatedAttachments = validateAttachments(attachments ?? []);
+        if (!validatedAttachments.ok) {
+          return threadError('attachment validation failed', 'attachmentInvalid', {
+            reason: validatedAttachments.reason,
+            ...(validatedAttachments.detail ? { detail: validatedAttachments.detail } : {}),
+            ...(validatedAttachments.failures.length > 0 ? { failures: validatedAttachments.failures } : {}),
+          });
+        }
+
+        // 同一スレッドへの同時投稿を直列化する（チェックを同時に通過する 2 件の防止）
+        if (!acquireThreadWriteLock(sessionId)) {
+          return threadError('This thread is still processing a previous turn. Wait until it finishes (get_thread_turn / get_build_status), then try again.', 'busy');
+        }
+        let savedMessageId: string | null = null;
+        let trackingStarted = false;
+        try {
+          const session = await prisma.session.findUnique({
+            where: { id: sessionId },
+            include: { project: true, machine: { select: { deletedAt: true } } },
+          });
+          const decision = decideThreadWrite({
+            session,
+            deleted: !!session && (!!session.project.deletedAt || !!session.machine.deletedAt),
+            requestedUserId: userId,
+            mode,
+            running: session ? isThreadRunning(session) : false,
+            agentConnected: session ? getConnectedAgents().has(session.machineId) : false,
+            agentOutdated: session ? isAgentOutdated(session.machineId) : false,
+          });
+          if (!decision.ok) {
+            console.warn(`⚠️ [MCP] post_to_thread rejected: ${decision.code} (sessionId=${sessionId.substring(0, 12)}, userId=${userId})`);
+            return threadError(decision.message, decision.code);
+          }
+          const sess = session!;
+          const machineId = sess.machineId;
+
+          // Agent 再起動後 / ended スレッドは、同一 sessionId のまま再確立する（handleAiPrompt・approveInteractivePlan と同じ手順）
+          if (isAgentRestarted(machineId) || sess.status === 'ended') {
+            const reactivation = decideSessionReactivation({ status: sess.status });
+            if (reactivation.shouldReactivate) {
+              await prisma.session.update({ where: { id: sessionId }, data: reactivation.data });
+            }
+            stopProgressTracking(sessionId);
+            const { agentScopeId } = await resolveScopeOptionsForSession(sessionId);
+            await startAgentSession(machineId, sessionId, sess.project.name, sess.project.path, sess.aiTool as any, agentScopeId);
+            clearAgentRestarted(machineId);
+          }
+
+          // question は ask_project と同じ読み取り専用の強制可否判定
+          const { readOnlyEnforced } = decideEffectiveAskReadOnlyEnforcement({
+            aiTool: sess.aiTool,
+            terminalMode: !!sess.project.terminalMode,
+            agentHasPlanGateCapability: !isPlanGateCapabilityCheckEnabled(process.env.DEVRELAY_PLAN_GATE_CAPABILITY)
+              || agentHasCapability(machineId, 'plan-gate-hook'),
+          });
+
+          const { count: neutralizedCount } = neutralizeHumanInputTag(trimmed);
+          const userMessage = await prisma.message.create({
+            data: {
+              sessionId,
+              role: 'user',
+              content: trimmed,
+              platform: 'web',
+              humanTextMeta: JSON.stringify({
+                kind: 'postToThread',
+                origin: 'human',
+                mode,
+                rawLength: lengthCheck.rawLength,
+                limit: maxLen,
+                fenced: true,
+                neutralized: neutralizedCount,
+                rawRef: 'message.content',
+                ...(mode === 'question' ? { readOnlyEnforced } : {}),
+                ...(validatedAttachments.files.length > 0 ? {
+                  attachments: {
+                    count: validatedAttachments.files.length,
+                    totalBytes: validatedAttachments.totalBytes,
+                    mimeTypes: validatedAttachments.files.map(f => f.mimeType),
+                    sanitizedFilenames: validatedAttachments.sanitizedFilenameCount,
+                  },
+                } : {}),
+              }),
+              files: validatedAttachments.files.length > 0 ? {
+                create: validatedAttachments.files.map(f => ({
+                  filename: f.filename,
+                  mimeType: f.mimeType,
+                  size: f.size,
+                  content: Buffer.from(f.content, 'base64'),
+                  direction: 'input',
+                })),
+              } : undefined,
+            },
+          });
+          savedMessageId = userMessage.id;
+          if (validatedAttachments.files.length > 0) {
+            processMessageFilesEmbedding(userMessage.id).catch(err =>
+              console.error('[Embedding] fire-and-forget error:', err.message));
+          }
+
+          // 進捗は approve_plan / get_build_status と同じ mcp: chatId で引ける（WebUI のタブはそのまま残す）
+          addParticipant(sessionId, 'web', `mcp:${userId}:${sessionId}`);
+          await startProgressTracking(sessionId);
+          trackingStarted = true;
+
+          const fenced = fenceHumanText('postToThread', trimmed);
+          const prompt = mode === 'question'
+            ? `${buildAskPromptPrefix(readOnlyEnforced)}\n\n${QUESTION_NO_PLAN_MARKER_LINE}\n\n${fenced}`
+            : fenced;
+          const scopeOptions = await resolveScopeOptionsForSession(sessionId);
+          await sendPromptToAgent(
+            machineId,
+            sessionId,
+            prompt,
+            userId,
+            validatedAttachments.files.length > 0 ? validatedAttachments.files : undefined,
+            undefined,
+            sess.project.path,
+            sess.aiTool as any,
+            false, // forceNewSession: 既存スレッドの文脈を続ける
+            undefined,
+            undefined,
+            mode === 'question'
+              ? resolvePermissionPolicy('ask')
+              : resolvePermissionPolicy('chat', { strictChatPlan: process.env.DEVRELAY_PLAN_STRICT_CHAT !== '0' }),
+            scopeOptions,
+          );
+          touchSessionActivity(sessionId);
+
+          console.log(`📋 [MCP] AUDIT post_to_thread: userId=${userId}, sessionId=${sessionId}, mode=${mode}, rawLength=${lengthCheck.rawLength}, attachments=${validatedAttachments.files.length}, message=${trimmed.slice(0, 100)}...`);
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({
+              sessionId,
+              turnId: userMessage.id,
+              mode,
+              status: 'queued',
+              ...(mode === 'question' ? { readOnlyEnforced } : {}),
+              message: 'Posted. Use get_thread_turn(sessionId, turnId) to poll for the reply.',
+            }) }],
+          };
+        } catch (err) {
+          // 送信前後の失敗: 進捗と保存済みの発言を片付けて、中途半端な状態を残さない
+          if (trackingStarted) stopProgressTracking(sessionId);
+          if (savedMessageId) {
+            try { await prisma.message.delete({ where: { id: savedMessageId } }); } catch { /* 片付け失敗は握り潰す */ }
+          }
+          console.error(`❌ [MCP] post_to_thread failed: sessionId=${sessionId}`, (err as Error).message);
+          return threadError('Failed to post to the thread. Please try again.', 'agentOffline');
+        } finally {
+          releaseThreadWriteLock(sessionId);
+        }
+      }
+    );
+
+    /**
+     * get_thread_turn — post_to_thread で書いた発言への返答の状態・本文を取得する
+     */
+    server.tool(
+      'get_thread_turn',
+      'Get the reply to a message posted with post_to_thread. state: "queued" (not started), "running" (progressTail is partial output, NOT the final reply), ' +
+      '"answered" (reply has the full response; if the reply is a plan waiting for approval, pendingPlanId is set — approve it with approve_plan), ' +
+      '"failed" (no reply within the timeout window) or "superseded" (another message was posted before a reply came, so this turn will not be answered). ' +
+      'Only read `reply` when state is "answered".',
+      {
+        sessionId: z.string().describe('The sessionId passed to post_to_thread'),
+        turnId: z.string().describe('The turnId returned by post_to_thread'),
+      },
+      { readOnlyHint: true },
+      async ({ sessionId, turnId }) => {
+        const session = await prisma.session.findUnique({
+          where: { id: sessionId },
+          select: { id: true, userId: true, machineId: true, pendingPlanMessageId: true, origin: true, approvedAt: true },
+        });
+        if (!session || session.userId !== userId || isEphemeralSessionId(session.id)) {
+          return threadError('Thread not found', 'notFound');
+        }
+        const turn = await prisma.message.findUnique({
+          where: { id: turnId },
+          select: { sessionId: true, role: true, createdAt: true },
+        });
+        if (!turn || turn.sessionId !== sessionId || turn.role !== 'user') {
+          return threadError('Turn not found', 'notFound');
+        }
+
+        const aiReply = await prisma.message.findFirst({
+          where: { sessionId, role: 'ai', createdAt: { gt: turn.createdAt } },
+          orderBy: { createdAt: 'asc' },
+        });
+        const laterUser = aiReply ? null : await prisma.message.findFirst({
+          where: {
+            sessionId,
+            role: 'user',
+            createdAt: { gt: turn.createdAt },
+            NOT: [{ content: 'exec' }, { content: { startsWith: '[reject]' } }, { content: { startsWith: '[exec]' } }],
+          },
+          select: { id: true },
+        });
+        const running = isThreadRunning(session);
+        const nowMs = Date.now();
+        const state = deriveThreadTurnState({
+          hasAiReplyAfter: !!aiReply,
+          running,
+          hasLaterUserMessage: !!laterUser,
+          elapsedMs: nowMs - turn.createdAt.getTime(),
+          timeoutMs: ASK_ANSWER_TIMEOUT_MS,
+        });
+        const base = { sessionId, turnId, state, elapsedSeconds: Math.floor((nowMs - turn.createdAt.getTime()) / 1000) };
+
+        if (state === 'answered') {
+          const reply = isMcpAnswerRawMode(process.env) ? aiReply!.content : sanitizeAiAnswer(aiReply!.content);
+          const isPendingPlan = usesInteractiveRoute(session) && session.pendingPlanMessageId === aiReply!.id;
+          return { content: [{ type: 'text' as const, text: JSON.stringify({
+            ...base,
+            reply,
+            ...(isPendingPlan ? {
+              pendingPlanId: aiReply!.id,
+              message: 'This reply is a plan waiting for approval. Use approve_plan (or reject_plan) with sessionId.',
+            } : {}),
+          }) }] };
+        }
+        if (state === 'running') {
+          const progress = getActiveProgressForChatId(`mcp:${userId}:${sessionId}`);
+          return { content: [{ type: 'text' as const, text: JSON.stringify({
+            ...base,
+            ...(progress ? { progressTail: truncateOnLineBoundary(progress.output, BUILD_STATUS_TAIL_LENGTH, 'tail').content } : {}),
+            message: 'Still processing. This is partial output, not the final reply — poll again.',
+          }) }] };
+        }
+        const messages: Record<string, string> = {
+          queued: 'The message is queued. Please wait and try again.',
+          superseded: 'Another message was posted to this thread before a reply came, so this turn will not be answered.',
+          failed: `No reply received within ${Math.floor(ASK_ANSWER_TIMEOUT_MS / 60000)} minutes. The agent may have failed silently.`,
+        };
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ ...base, message: messages[state] }) }] };
+      }
+    );
+  }
 
   /**
    * set_thread_classification — 高辻ナレッジ サイクル2: スレッド（会話）の機密度を付与・変更する。

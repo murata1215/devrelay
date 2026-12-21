@@ -12,6 +12,7 @@ import {
   resolvePlanSource,
   summarizeForList,
   clampPendingPlansLimit,
+  usesInteractiveRoute,
 } from '../dist/services/pending-plan-rules.js';
 
 const ME = 'user-me';
@@ -177,5 +178,41 @@ describe('resolvePlanSource / 補助', () => {
     assert.equal(clampPendingPlansLimit(999), 100);
     assert.equal(clampPendingPlansLimit(7.9), 7);
     assert.equal(clampPendingPlansLimit(NaN), 20);
+  });
+});
+
+// MCP スレッド続き書き込みサイクル（2026-12-21）: 承認・実行済みの MCP 発スレッドに追記して出た新プラン
+describe('承認済み MCP スレッドの追記プラン（interactive 経路）', () => {
+  test('usesInteractiveRoute: mcp は承認済み + 承認待ちありのときだけ interactive', () => {
+    assert.equal(usesInteractiveRoute({ origin: 'interactive', approvedAt: null, pendingPlanMessageId: null }), true);
+    assert.equal(usesInteractiveRoute({ origin: 'mcp', approvedAt: null, pendingPlanMessageId: 'x' }), false);
+    assert.equal(usesInteractiveRoute({ origin: 'mcp', approvedAt: new Date(), pendingPlanMessageId: null }), false);
+    assert.equal(usesInteractiveRoute({ origin: 'mcp', approvedAt: new Date(), pendingPlanMessageId: 'x' }), true);
+  });
+
+  test('承認済み mcp + 承認待ちあり → interactive 経路で承認できる', () => {
+    const d = decidePendingPlanTarget({
+      session: mcpSession({ approvedAt: new Date(), pendingPlanMessageId: 'msg-new', planAiSessionId: 'ai-old' }),
+      requestedUserId: ME, sessionId: 's1', latestAiMessageId: 'msg-new', needsResumeId: true,
+    });
+    assert.deepEqual(d, { ok: true, route: 'interactive', planId: 'msg-new' });
+  });
+
+  test('承認済み mcp + 承認待ち無し → 従来どおり alreadyApproved（退行防止）', () => {
+    const d = decidePendingPlanTarget({
+      session: mcpSession({ approvedAt: new Date(), pendingPlanMessageId: null }),
+      requestedUserId: ME, sessionId: 's1', latestAiMessageId: 'msg-1', needsResumeId: true,
+    });
+    assert.equal(d.ok, false);
+    assert.equal(d.code, 'alreadyApproved');
+  });
+
+  test('未承認 mcp は承認待ちの記録があっても mcp 経路のまま（退行防止）', () => {
+    const d = decidePendingPlanTarget({
+      session: mcpSession({ pendingPlanMessageId: 'msg-x', planAiSessionId: 'ai-1' }),
+      requestedUserId: ME, sessionId: 's1', latestAiMessageId: 'msg-1', needsResumeId: true,
+    });
+    assert.equal(d.ok, true);
+    assert.equal(d.route, 'mcp');
   });
 });

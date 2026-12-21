@@ -6,6 +6,12 @@
 
 ## 実装済み機能
 
+### MCP スレッド続き書き込み: list_threads / post_to_thread / get_thread_turn (2026-12-21)
+
+- 既存スレッド（WebUI/Discord/Telegram 発を含む自分のもの）の続きに MCP から指示（plan ターン）・質問（読み取り専用）を書ける新ツール3本を追加。既存ツールの引数・挙動は不変
+- 承認・実行済みの MCP 発スレッドに追記して出た新プランも `approve_plan` で承認可能に（`usesInteractiveRoute()`）
+- キルスイッチ `DEVRELAY_MCP_THREAD_CONTINUE`。DB 変更なし・Agent 変更なし（要サーバー再起動）。詳細 `doc/devlog/2026-12-21_mcp_thread_continue.md`
+
 ### MCP 承認待ちプラン: list_pending_plans / approve_plan / reject_plan (2026-12-21)
 
 - WebUI/Discord/Telegram 発を含む自分の承認待ちプランを MCP から一覧・承認・却下できる3ツールを追加（`approve_implementation` 等の既存ツールは不変）

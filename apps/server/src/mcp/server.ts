@@ -30,6 +30,7 @@ cancel_submission で取り消せます（ask_project の質問も取り消せ�
 5) ユーザーが「実装して」と言ったら approve_implementation。
 5b) WebUI/Discord/Telegram など別の経路で出た承認待ちプランは list_pending_plans で一覧し、approve_plan（承認）/ reject_plan（却下）に planId か sessionId を渡す（自分のプランだけ。承認は必ずユーザーに確認）。
 6) get_build_status で進捗・完了を確認。
+既存スレッド（WebUI 発を含む）の続きに書くときは list_threads で sessionId を探し、post_to_thread（mode は instruction か question。新しいスレッドは作らない）で送り、返る turnId で get_thread_turn をポーリングして返答を取る。送信前に必ずユーザーに確認する。プランが出たら list_pending_plans / approve_plan へ。
 「今どのユーザーとして繋がっているか」は whoami で確認できる（ユーザー ID・表示名・メール・認証方式のみ。トークン値は返さない）。
 調べ物は search_project_context を使う。会話履歴の閲覧は get_conversation_history で期間指定して取得できる。添付ファイル（画像等）は get_conversation_history で attachments を確認し、get_attachment で取得できる。submit/approve は破壊的操作なので必ず確認を取る。
 submit_instruction には画像等の添付ファイル（attachments）を渡せるが、上限を超えるリクエストは submit_instruction 自体が呼ばれる前に HTTP エラーで拒否されるため、ツールの isError ではなく HTTP レベルのエラーとして現れる点に注意。

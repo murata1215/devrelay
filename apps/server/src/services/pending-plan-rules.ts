@@ -52,6 +52,18 @@ export interface PendingPlanSession {
 const NOT_FOUND_MESSAGE = 'Plan not found';
 
 /**
+ * interactive 経路（pendingPlanMessageId を根拠にする経路）で扱うべきスレッドか。
+ * - origin が mcp 以外（WebUI / Discord / Telegram 等）は常に interactive
+ * - origin='mcp' でも、承認・実行済み（approvedAt あり）で、その後 post_to_thread 等で追記された
+ *   新しいプランが承認待ちとして記録されている（pendingPlanMessageId あり）なら interactive
+ *   （MCP スレッド続き書き込みサイクル 2026-12-21。未承認の MCP 投入は従来どおり mcp 経路）
+ */
+export function usesInteractiveRoute(session: Pick<PendingPlanSession, 'origin' | 'approvedAt' | 'pendingPlanMessageId'>): boolean {
+  if (session.origin !== 'mcp') return true;
+  return !!session.approvedAt && !!session.pendingPlanMessageId;
+}
+
+/**
  * approve_plan / reject_plan 共通の対象判定。
  *
  * - planId / sessionId はちょうど 1 つだけ指定（両方・どちらも無し → ambiguousId）
@@ -86,7 +98,7 @@ export function decidePendingPlanTarget(input: {
     return { ok: false, code: 'question', message: 'This is a question (ask_project), not a plan. Questions cannot be approved.' };
   }
 
-  if (session.origin === 'mcp') {
+  if (!usesInteractiveRoute(session)) {
     if (session.approvedAt) {
       return { ok: false, code: 'alreadyApproved', message: 'This plan has already been approved.' };
     }

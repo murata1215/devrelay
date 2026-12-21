@@ -179,3 +179,8 @@ SELECT name FROM "DbChange" WHERE name LIKE '0040%';
 - 取り込み時: `apps/server/db/changes/0045_session_pending_plan.sql` を人が psql で適用（アプリと同じロール）→ サーバー再起動。Agent 変更なし（`u` 不要）。
 - 挙動変化: MCP に `list_pending_plans`/`approve_plan`/`reject_plan` が増える。既存ツールは不変。
 - 戻し方: `DEVRELAY_MCP_PENDING_PLANS=0`（3ツール未登録＋記録/消去停止）。TISA 側の DB 変更連番とは衝突しない（本家連番 0045）。
+
+## MCP スレッド続き書き込み（2026-12-21）
+- 取り込み時: DB 変更なし・Agent 変更なし（`u` 不要）。**MCP 承認待ちプラン（0045）の取り込みが前提**（`pending-plan-rules.ts` / `list_pending_plans` を拡張しているため）。サーバー再起動のみ。
+- 挙動変化: MCP に `list_threads`/`post_to_thread`/`get_thread_turn` が増える。承認済み MCP スレッドに追記して出たプランが `approve_plan` で承認できる。既存ツールは不変。
+- 戻し方: `DEVRELAY_MCP_THREAD_CONTINUE=0`（3ツール未登録）。
