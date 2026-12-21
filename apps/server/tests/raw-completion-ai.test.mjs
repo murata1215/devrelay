@@ -139,9 +139,21 @@ test('validateRawCodexModel: 実カタログ（AI_MODEL_CATALOG.codex）で GPT-
   }
 });
 
-test('validateRawCodexModel: gpt-6.1-sol は未追加なので NG（今回のスコープ外）', () => {
+// 2026-12-21: GPT-6.3 Astra / 6.2 / 6.1 世代5件を追加（旧: gpt-6.1-sol は未追加で NG と固定していたテストを置換）。
+test('validateRawCodexModel: 実カタログで GPT-6.3/6.2/6.1 世代5件が ok', () => {
   const realCatalogIds = AI_MODEL_CATALOG.codex.map((m) => m.id);
-  const result = validateRawCodexModel('gpt-6.1-sol', realCatalogIds);
+  for (const model of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol']) {
+    assert.deepEqual(
+      validateRawCodexModel(model, realCatalogIds),
+      { ok: true },
+      `${model} が実カタログで ok にならない: ${JSON.stringify(realCatalogIds)}`
+    );
+  }
+});
+
+test('validateRawCodexModel: 実カタログに無いモデル名（gpt-6.9-unknown）は NG', () => {
+  const realCatalogIds = AI_MODEL_CATALOG.codex.map((m) => m.id);
+  const result = validateRawCodexModel('gpt-6.9-unknown', realCatalogIds);
   assert.equal(result.ok, false);
   assert.match(result.error, /Unknown Codex model/);
 });

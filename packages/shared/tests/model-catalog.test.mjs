@@ -114,14 +114,21 @@ test('codex カタログに GPT-6 追加後も既存6件（GPT-5.6/5.5/5.4 世�
   }
 });
 
-test('codex カタログは GPT-6 世代が GPT-5.6 世代より前に並んでいる', () => {
+test('codex カタログは GPT-6 世代（6.3/6.2/6.1/6）が GPT-5.6 世代より前に並んでいる', () => {
   const ids = AI_MODEL_CATALOG.codex.map((m) => m.id);
-  assert.deepEqual(ids.slice(0, 3), ['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'], `先頭3件の並びが想定と異なる: ${JSON.stringify(ids)}`);
+  assert.deepEqual(
+    ids.slice(0, 8),
+    ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna'],
+    `先頭8件の並びが想定と異なる: ${JSON.stringify(ids)}`,
+  );
 });
 
-test('codex カタログに gpt-6.1-sol は未追加（今回のスコープ外、意図的に足さない）', () => {
+// 2026-12-12: FMVD52001 の codex（更新後）の models_cache.json で visibility==='list' を確認して追加。
+test('codex カタログに GPT-6.3 Astra / 6.2 / 6.1 世代が存在する', () => {
   const ids = AI_MODEL_CATALOG.codex.map((m) => m.id);
-  assert.ok(!ids.includes('gpt-6.1-sol'), `gpt-6.1-sol が含まれている（スコープ外のはず）: ${JSON.stringify(ids)}`);
+  for (const id of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol']) {
+    assert.ok(ids.includes(id), `${id} が見つからない: ${JSON.stringify(ids)}`);
+  }
 });
 
 test('claude カタログに claude-haiku-4-5 が存在する（raw-completion Phase 2.1 の軽量席用）', () => {

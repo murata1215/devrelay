@@ -6,6 +6,11 @@
 
 ## 実装済み機能
 
+### codex モデル追加: GPT-6.3 Astra / 6.2 / 6.1 世代 (2026-12-21)
+
+- `AI_MODEL_CATALOG.codex` の先頭に5件追加（計14件）。古い codex-cli では 6.2 以降が `model_not_found`
+- raw-completion-ai のテストを新カタログに合わせて更新。DB・Agent 変更なし（要サーバー再起動）。詳細 `doc/devlog/2026-12-21_codex_gpt6x_catalog.md`
+
 ### MCP スレッド続き書き込み: list_threads / post_to_thread / get_thread_turn (2026-12-21)
 
 - 既存スレッド（WebUI/Discord/Telegram 発を含む自分のもの）の続きに MCP から指示（plan ターン）・質問（読み取り専用）を書ける新ツール3本を追加。既存ツールの引数・挙動は不変

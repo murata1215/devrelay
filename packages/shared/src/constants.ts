@@ -136,7 +136,17 @@ export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
   // （次に世代を追うならここが候補）。`gpt-5.5`/`gpt-5.4`/`gpt-5.4-mini` は新バージョンの
   // キャッシュには存在しないが、旧 CLI を使う機のために残置する（削除しない）。
   // CLI 既定モデルの扱いは今回変更しない（`gpt-5.6-sol` の「（CLI 既定）」表記は据え置き）。
+  // 2026-12-12 追記: GPT-6.3 Astra / 6.2 Sol / 6.2 Astra / 6.1 Terra / 6.1 Sol を追加。
+  // 根拠は FMVD52001 の codex（更新後）の `models_cache.json`（visibility==='list'、priority 昇順で
+  // gpt-6.3-astra が先頭）。ただし codex-cli 0.163.0 の機体（ubuntu 母艦）では 6.2 以降が
+  // `model_not_found`（"not supported when using Codex with a ChatGPT account"）になるため、
+  // 古い CLI の機体では codex を更新しないと選んでも動かない。
   codex: [
+    { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', description: 'GPT-6.3 世代の最上位（最新）' },
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', description: 'GPT-6.2 世代のバランス型' },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', description: 'GPT-6.2 世代の上位' },
+    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', description: 'GPT-6.1 世代の普段使い' },
+    { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', description: 'GPT-6.1 世代のバランス型' },
     { id: 'gpt-6-astra', name: 'GPT-6 Astra', description: 'GPT-6 世代の最上位' },
     { id: 'gpt-6-sol', name: 'GPT-6 Sol', description: 'GPT-6 世代のバランス型' },
     { id: 'gpt-6-luna', name: 'GPT-6 Luna', description: 'GPT-6 世代の軽量・高速' },
