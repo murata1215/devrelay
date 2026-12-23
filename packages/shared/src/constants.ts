@@ -101,6 +101,14 @@ export type ModelSelectableAiTool = 'claude' | 'codex' | 'gemini' | 'devin' | 'o
  * 意図的に手を付けていない（`AI_MODEL_CATALOG.devin` の `gpt`/`gemini`/`swe`/`codex`/`gpt-5.3-codex`
  * は 2026-09-28 時点の値のまま残置）。
  *
+ * 【2026-12-23 追記: Opus 5.6 追加サイクル】`claude-opus-5-6`（2026-12-21、$4/$20 per MTok、1M/128K）を追加。
+ * 同梱 SDK 0.3.332 のまま `query({options:{model:'claude-opus-5-6'}})` が警告なしで応答することを実機で
+ * 確認したため SDK は据え置き（npm 最新は 0.3.357）。同日の `claude-sonnet-5-6`（$2/$10、thinking 常時）も
+ * 同じく実機確認して追加。Opus 5.5・Sonnet 5.5 は残置。gemini は `gemini-helium` を
+ * gemini-cli 0.65.0 で実測して追加（推測 ID の `gemini-3.9-flash` は 404）。devin/opencode は
+ * この機体に CLI が無く未検証のため据え置き（Devin の `opus` エイリアスの解決先は未再実測）。
+ * codex は本機のキャッシュが 12/12 時点（codex-cli 0.163.0）で新顔を確認できず据え置き。
+ *
  * 【新モデル追加時の注意】フル ID なら CLI/Node.js を更新せず使えるという設計判断（本ファイル末尾の
  * `isUnsafeModelId` 節参照）は、#353（Fable 5.1 / 同梱 Claude Code ≥2.1.251 必須）と Opus 5.5 追加
  * サイクル（≥2.1.280 必須）で**2度**破れている。カタログに ID を追加するだけでは Agent 側の同梱
@@ -111,8 +119,10 @@ export type ModelSelectableAiTool = 'claude' | 'codex' | 'gemini' | 'devin' | 'o
 export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
   claude: [
     { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', description: '最高性能（最新、2026-11-09、$8/$40 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=high）' },
-    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', description: '高性能（推奨、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=medium）' },
-    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', description: 'バランス型（最新、2026-09-28、$2/$10 per MTok、文脈1M/出力128K、既定 effort=high）' },
+    { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', description: '高性能（推奨・最新、2026-12-21、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時）' },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', description: '高性能（1つ前の世代、$4/$20 per MTok、文脈1M/出力128K、adaptive thinking 常時、既定 effort=medium）' },
+    { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', description: 'バランス型（最新、2026-12-21、$2/$10 per MTok、thinking 常時）' },
+    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', description: 'バランス型（1つ前の世代、2026-09-28、$2/$10 per MTok、文脈1M/出力128K、既定 effort=high）' },
     { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', description: '高速・低コスト（最新、2026-10-07、$0.10/$0.50 per MTok、10万トークン超は$0.50/$2.50、文脈1M/出力128K）' },
     { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', description: '最高性能（旧世代、$10/$50 per MTok、文脈1M/出力128K、adaptive thinking 常時）' },
     { id: 'claude-fable-5', name: 'Claude Fable 5', description: '最高性能（旧世代・Mythos クラス、$10/$50 per MTok）' },
@@ -170,6 +180,7 @@ export const AI_MODEL_CATALOG: Record<ModelSelectableAiTool, ModelOption[]> = {
   // 警告する「実機で試してから追加」の罠の3度目）。
   gemini: [
     { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro', description: '最新フラッグシップ（pro 系で唯一有効、-preview 必須）' },
+    { id: 'gemini-helium', name: 'Gemini Helium', description: '中位モデル・大量処理/エージェント向け（2026-12-18、gemini-cli 0.65.0 で応答確認済み）' },
     { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', description: '高速（現行世代）' },
     { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', description: '高速' },
     { id: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash', description: '高速（旧世代）' },

@@ -12,6 +12,23 @@ test('claude カタログに claude-fable-5-1 が存在する', () => {
   assert.ok(ids.includes('claude-fable-5-1'), `claude-fable-5-1 が見つからない: ${JSON.stringify(ids)}`);
 });
 
+test('claude カタログの先頭が claude-opus-5-6 で、Opus 5.5 も残っている（Opus 5.6 追加サイクル、2026-12-23）', () => {
+  const ids = AI_MODEL_CATALOG.claude.map((m) => m.id);
+  assert.ok(ids.includes('claude-opus-5-6'), `claude-opus-5-6 が見つからない: ${JSON.stringify(ids)}`);
+  assert.ok(ids.includes('claude-opus-5-5'));
+  assert.ok(ids.indexOf('claude-opus-5-6') < ids.indexOf('claude-opus-5-5'));
+});
+
+test('claude カタログに claude-sonnet-5-6 が Sonnet 5.5 より前にある（2026-12-23）', () => {
+  const ids = AI_MODEL_CATALOG.claude.map((m) => m.id);
+  assert.ok(ids.includes('claude-sonnet-5-6'));
+  assert.ok(ids.indexOf('claude-sonnet-5-6') < ids.indexOf('claude-sonnet-5-5'));
+});
+
+test('gemini カタログに gemini-helium が存在する（2026-12-23 実測）', () => {
+  assert.ok(AI_MODEL_CATALOG.gemini.some((m) => m.id === 'gemini-helium'));
+});
+
 test('claude カタログに claude-opus-5-5 が存在する（Opus 5.5 追加サイクル）', () => {
   const ids = AI_MODEL_CATALOG.claude.map((m) => m.id);
   assert.ok(ids.includes('claude-opus-5-5'), `claude-opus-5-5 が見つからない: ${JSON.stringify(ids)}`);

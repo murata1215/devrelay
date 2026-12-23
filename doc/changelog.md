@@ -6,6 +6,11 @@
 
 ## 実装済み機能
 
+### モデル追加: Claude Opus 5.6 / Sonnet 5.6 / Gemini Helium (2026-12-23)
+
+- `AI_MODEL_CATALOG.claude` の先頭に `claude-opus-5-6`・`claude-sonnet-5-6`（各5.5の前）、`gemini` に `gemini-helium` を追加（Opus 5.5 は残置）
+- 同梱 SDK 0.3.332 のまま Opus 5.6 が警告なしで応答することを実機確認（SDK 据え置き）。devin/opencode/codex は本機で確認できず未変更。DB・Agent 変更なし（要サーバー再起動）
+
 ### codex モデル追加: GPT-6.3 Astra / 6.2 / 6.1 世代 (2026-12-21)
 
 - `AI_MODEL_CATALOG.codex` の先頭に5件追加（計14件）。古い codex-cli では 6.2 以降が `model_not_found`
