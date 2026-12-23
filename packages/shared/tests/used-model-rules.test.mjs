@@ -102,3 +102,47 @@ test('resolveDisplayModel: storedModel が modelUsage に存在しないキー�
   };
   assert.equal(resolveDisplayModel(usageData), 'claude-opus-5');
 });
+
+// --- 2026-12-23: modelUsage はセッション累計（モデル切替直後の誤表示） ---
+
+const PREVIOUS = {
+  model: 'claude-sonnet-5-5',
+  modelUsage: { 'claude-sonnet-5-5': { outputTokens: 9583 }, 'claude-haiku-5-5': { outputTokens: 5472 } },
+};
+
+test('resolveDisplayModel: 累計が少なくても記録されたモデルを表示する', () => {
+  const usageData = {
+    model: 'claude-opus-5-6',
+    modelUsage: { ...PREVIOUS.modelUsage, 'claude-opus-5-6': { outputTokens: 216 } },
+  };
+  assert.equal(resolveDisplayModel(usageData, PREVIOUS), 'claude-opus-5-6');
+  assert.equal(resolveDisplayModel(usageData), 'claude-opus-5-6');
+});
+
+test('resolveDisplayModel: 接尾辞付きキー（[1m]）でも記録値を信じる', () => {
+  const usageData = {
+    model: 'claude-opus-5-6',
+    modelUsage: { 'claude-opus-5-6[1m]': { outputTokens: 10 }, 'claude-sonnet-5-5': { outputTokens: 9000 } },
+  };
+  assert.equal(resolveDisplayModel(usageData), 'claude-opus-5-6');
+});
+
+test('resolveDisplayModel: Haiku の記録は前ターンとの差分で補正する', () => {
+  const usageData = {
+    model: 'claude-haiku-5-5',
+    modelUsage: {
+      'claude-sonnet-5-5': { outputTokens: 9583 },
+      'claude-haiku-5-5': { outputTokens: 5492 },
+      'claude-opus-5-6': { outputTokens: 3000 },
+    },
+  };
+  assert.equal(resolveDisplayModel(usageData, PREVIOUS), 'claude-opus-5-6');
+});
+
+test('resolveDisplayModel: 本当に Haiku を使ったターンは Haiku のまま', () => {
+  const usageData = {
+    model: 'claude-haiku-5-5',
+    modelUsage: { 'claude-sonnet-5-5': { outputTokens: 9583 }, 'claude-haiku-5-5': { outputTokens: 6000 } },
+  };
+  assert.equal(resolveDisplayModel(usageData, PREVIOUS), 'claude-haiku-5-5');
+});

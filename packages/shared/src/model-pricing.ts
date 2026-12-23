@@ -25,6 +25,7 @@
  */
 
 import type { AiUsageData } from './types.js';
+import { resolveDisplayModel } from './used-model-rules.js';
 
 /** USD per 1,000,000 トークンの単価。`free: true` は「単価不明」ではなく「確定で無料」を表す */
 export interface ModelPrice {
@@ -265,57 +266,25 @@ export function devinUsageToTokenCounts(usage: {
   };
 }
 
-/** `modelUsage` エントリの outputTokens を安全に数値で取り出す（欠落・非数値は 0） */
-function readModelUsageOutputTokens(entry: unknown): number {
-  if (entry && typeof entry === 'object') {
-    const v = (entry as Record<string, unknown>).outputTokens;
-    if (typeof v === 'number' && Number.isFinite(v)) return v;
-  }
-  return 0;
-}
-
 /**
  * 表示・集計用に「そのターンで実際に応答したモデル」を決める（2026-11-25）。
- *
- * 旧 Agent（2026-11-25 以前）は通常経路で `modelUsage` の**先頭キー**を `usageData.model` に
- * 記録しており、先頭は SDK 内部のタイトル生成（Haiku）であることが多かった（会話履歴の Model 列が
- * 全件 haiku になった件）。新 Agent は応答文を書いた assistant メッセージのモデルを記録する。
- *
- * 判定: `usageData.model` が `modelUsage` の先頭キーと一致し、かつ別のキーの outputTokens の方が
- * 多い場合のみ「旧 Agent の誤記録」とみなし、outputTokens 最大のキーを返す。
- * それ以外（キー 1 つの Devin/Gemini、新 Agent の記録）は `usageData.model` をそのまま返す。
+ * 判定は `resolveDisplayModel()` と共通（`modelUsage` がセッション累計であることと、
+ * 旧 Agent の Haiku 誤記録の両方に対応）。キー 1 つ（Devin/Gemini）は記録値をそのまま返す。
  * @param usageData `Message.usageData`
+ * @param previousUsageData 同一セッションで直前の AI ターンの `usageData`（省略可）
  */
-export function resolveUsageModel(usageData: AiUsageData | null | undefined): string | null {
+export function resolveUsageModel(
+  usageData: AiUsageData | null | undefined,
+  previousUsageData?: AiUsageData | null
+): string | null {
   if (!usageData) return null;
   const recorded = usageData.model ?? null;
   const mu = usageData.modelUsage;
   if (!mu || typeof mu !== 'object') return recorded;
-  const entries = Object.entries(mu as Record<string, unknown>);
-  if (entries.length === 0) return recorded;
-  if (entries.length === 1) return recorded ?? entries[0][0];
-
-  let bestKey = entries[0][0];
-  let bestTokens = -1;
-  for (const [key, entry] of entries) {
-    const t = readModelUsageOutputTokens(entry);
-    if (t > bestTokens) {
-      bestKey = key;
-      bestTokens = t;
-    }
-  }
-  if (!recorded) return bestKey;
-  // 2026-11-26: 旧実装は「recorded が modelUsage の**先頭キー**と一致するときだけ」補正していたが、
-  // PostgreSQL jsonb はオブジェクトキーを「長さ→辞書順」で並べ替えて保存するため、DB から読み戻した
-  // JSON の先頭キーは SDK が実際に返した順序と一致しない（実 DB で確認: `claude-opus-5-5`（15文字）が
-  // `claude-haiku-4-5-20251001`（25文字）より短いため常に先頭に来る。旧 Agent が記録した
-  // `model:'claude-haiku-...'` は一致条件 `recorded === entries[0][0]` を満たせず、補正が一切効いて
-  // いなかった）。先頭キーとの比較はやめ、「recorded が modelUsage に存在しない、または
-  // outputTokens が最大のモデルより明らかに少ない」場合に限って補正する（キーの並び順に依存しない）。
-  const recordedEntry = (mu as Record<string, unknown>)[recorded];
-  const recordedTokens = recordedEntry !== undefined ? readModelUsageOutputTokens(recordedEntry) : -1;
-  if (recordedTokens < bestTokens) return bestKey;
-  return recorded;
+  const keys = Object.keys(mu);
+  if (keys.length === 0) return recorded;
+  if (keys.length === 1) return recorded ?? keys[0];
+  return resolveDisplayModel(usageData, previousUsageData);
 }
 
 /** コストの出所。`enterprise` は Devin Enterprise API 連携（未実装）用に予約済み */
@@ -371,7 +340,7 @@ export function resolveMessageCost(
 ): ResolvedMessageCost {
   if (!usageData) return { usd: null, source: 'unknown', model: null };
 
-  const model = resolveUsageModel(usageData);
+  const model = resolveUsageModel(usageData, previousUsageData);
 
   // 1. SDK 実測値（Claude）。モデルキーごとに「今回の累計 − 前回ターンの累計」を合算する
   if (usageData.modelUsage && typeof usageData.modelUsage === 'object') {

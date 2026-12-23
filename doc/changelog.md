@@ -6,6 +6,12 @@
 
 ## 実装済み機能
 
+### 会話履歴の Model 列がモデル切替後に旧モデルを表示する不具合の修正 (2026-12-23)
+
+- `modelUsage` はセッション累計なのに「出力最大のキー」を表示していたため、切り替え直後のターンが累計の多い旧モデルになっていた
+- 記録値が Haiku 以外ならそのまま表示し、Haiku・欠落のときだけ前ターンとの差分で補正（`resolveDisplayModel()` / `resolveUsageModel()`）
+- 読み出し時の判定なので過去の行も直る。DB・Agent 変更なし（要サーバー再起動）
+
 ### モデル追加: Claude Opus 5.6 / Sonnet 5.6 / Gemini Helium (2026-12-23)
 
 - `AI_MODEL_CATALOG.claude` の先頭に `claude-opus-5-6`・`claude-sonnet-5-6`（各5.5の前）、`gemini` に `gemini-helium` を追加（Opus 5.5 は残置）

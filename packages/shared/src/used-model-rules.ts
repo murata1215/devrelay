@@ -79,19 +79,40 @@ export interface UsedModelDisplayInput {
 }
 
 /**
- * 既存 DB 行（`Message.usageData`）の表示用に「使用モデル」を補正する。DB の値は書き換えず、
- * 読み出し時にその場で正しい値を導出する（何度呼んでも同じ結果になる純関数）。
+ * 累計の `modelUsage` から、前ターンとの差分（= そのターンの出力トークン）を作る。
+ * 累計が減っているキー（トランスクリプトのリセット等）は今回の値をそのまま使う。
+ */
+function diffOutputTokens(
+  modelUsage: Record<string, unknown>,
+  previous: Record<string, unknown>
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(modelUsage)) {
+    const current = readOutputTokensAnyShape(entry);
+    const delta = current - readOutputTokensAnyShape(previous[key]);
+    result[key] = { outputTokens: delta >= 0 ? delta : current };
+  }
+  return result;
+}
+
+/**
+ * 表示用の「使用モデル」を決める。DB の値は書き換えず、読み出し時に導出する純関数。
  *
- * - `modelUsage` が無い/空（Devin・codex・opencode 等、単一キー運用の経路）なら `usageData.model`
- *   をそのまま返す（挙動不変）。
- * - `usageData.model` が既に `modelUsage` の中で出力トークン最大のキーと一致するなら、
- *   そのまま返す（無駄な差し替えをしない）。
- * - 一致しない（＝先頭キー方式で誤判定されている）場合は `pickMainModelFromUsage()` の結果を返す。
+ * `modelUsage` はセッション累計なので「出力が最大のキー」はそのターンのモデルとは限らない
+ * （モデルを切り替えた直後のターンが、累計の多い旧モデルで表示される。2026-12-23）。そのため:
+ * 1. 記録値が `modelUsage` にあり Haiku でなければ、そのまま信じる（Agent は応答を書いた
+ *    モデルを記録している）。`[1m]` のような接尾辞付きキーも同じモデルとみなす。
+ * 2. 記録値が Haiku（2026-12-03 の「先頭キー」誤記録の可能性）・欠落・`modelUsage` に無い名前の
+ *    場合は、前ターンとの差分（無ければ累計）で出力最大のキーを選ぶ。
  *
  * @param usageData `Message.usageData`（JSON、null/undefined も許容）
- * @returns 補正後の使用モデル名。導出できなければ `null`
+ * @param previousUsageData 同一セッションで直前の AI ターンの `usageData`（省略可）
+ * @returns 使用モデル名。導出できなければ `null`
  */
-export function resolveDisplayModel(usageData: UsedModelDisplayInput | null | undefined): string | null {
+export function resolveDisplayModel(
+  usageData: UsedModelDisplayInput | null | undefined,
+  previousUsageData?: UsedModelDisplayInput | null
+): string | null {
   if (!usageData) return null;
   const storedModel = usageData.model ?? null;
   const modelUsage = usageData.modelUsage;
@@ -100,12 +121,17 @@ export function resolveDisplayModel(usageData: UsedModelDisplayInput | null | un
     return storedModel;
   }
 
-  const mainModel = pickMainModelFromUsage(modelUsage);
-  if (mainModel === undefined) return storedModel;
-  if (storedModel !== null && Object.prototype.hasOwnProperty.call(modelUsage, storedModel)) {
-    const storedTokens = readOutputTokensAnyShape(modelUsage[storedModel]);
-    const mainTokens = readOutputTokensAnyShape(modelUsage[mainModel]);
-    if (storedTokens >= mainTokens) return storedModel;
+  if (storedModel !== null && !storedModel.includes('haiku')) {
+    const known = Object.keys(modelUsage).some((k) => k === storedModel || k.startsWith(`${storedModel}[`));
+    if (known) return storedModel;
   }
-  return mainModel;
+
+  const previous = previousUsageData?.modelUsage;
+  let candidates: Record<string, unknown> = modelUsage;
+  if (previous && typeof previous === 'object') {
+    const diff = diffOutputTokens(modelUsage, previous);
+    // 差分が全て 0 なら判定材料が無いので累計で判定する
+    if (Object.values(diff).some((e) => readOutputTokensAnyShape(e) > 0)) candidates = diff;
+  }
+  return pickMainModelFromUsage(candidates) ?? storedModel;
 }

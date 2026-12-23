@@ -1968,6 +1968,15 @@ export async function apiRoutes(app: FastifyInstance) {
     let totalOutputTokens = 0;
     let totalDurationMs = 0;
 
+    // `modelUsage` はセッション累計のため、Model 表示には直前の AI ターンの usageData も使う
+    const previousUsageByMsgId = new Map<string, any>();
+    let lastUsage: any = null;
+    for (const m of messages) {
+      if (m.role !== 'ai') continue;
+      previousUsageByMsgId.set(m.id, lastUsage);
+      if (m.usageData) lastUsage = m.usageData;
+    }
+
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
 
@@ -1991,7 +2000,7 @@ export async function apiRoutes(app: FastifyInstance) {
             // 方式で誤判定されている可能性があるため、`resolveDisplayModel()` で読み出し時に
             // 補正する（DB の `usageData` 自体は書き換えない）。コスト計算（`resolveMessageCost`）
             // には手を入れない方針のため、この補正は Model 表示にのみ影響する。
-            model: resolveDisplayModel(data),
+            model: resolveDisplayModel(data, previousUsageByMsgId.get(aiMsg.id)),
             inputTokens,
             outputTokens,
             cacheReadTokens,
@@ -2895,7 +2904,7 @@ export async function apiRoutes(app: FastifyInstance) {
       const durationMs = data.durationMs ?? 0;
       // 使用モデル誤判定根治サイクル（2026-12-03）: 旧 Agent の「先頭キー」方式で誤判定された
       // 既存 DB 行を読み出し時に補正する（DB の usageData 自体は書き換えない）。
-      const model = resolveDisplayModel(data);
+      const model = resolveDisplayModel(data, previousUsageByMsgId.get(aiMsg.id));
       // 料金可視化サイクル: Claude は SDK 実額（costUSD）、Devin は usageData.tool==='devin' かつ
       // 単価判明時のみ推定値（トークン×公開単価）。それ以外（単価不明・旧データ）は null のまま
       // 返す（$0.00 と誤解させないため。フロント側で「-」表示にする）。
