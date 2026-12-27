@@ -1,12 +1,13 @@
-// タスク（定期実行）の通し試験: 登録 API → 判定 → 送信 → Agent の報告 → 記録。
+// タスク（定期実行）の通し試験: 登録 API → 判定 → 既存の実行への送信 → Agent の完了報告 → 記録。
 // DB はメモリ上の代用品に差し替える（DATABASE_URL は到達不能な値に固定し、実 DB には触れない）。
 // Agent は本物の受け口 `setupAgentWebSocket` に偽の WebSocket で接続する。`pnpm build` 後の dist を使う。
-import { test, describe, before, beforeEach } from 'node:test';
+import { test, describe, before, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 
 process.env.DATABASE_URL = 'postgresql://test:test@127.0.0.1:1/devrelay_test_unreachable';
 process.env.DEVRELAY_TASKS = '1';
+process.env.DEVRELAY_KNOWLEDGE = '0';
 // サーバーの大量のログ出力は node 20 のテストランナーの転送を壊すことがあるため止める
 for (const level of ['log', 'warn', 'error']) console[level] = () => {};
 
@@ -44,7 +45,7 @@ function table(name, { defaults = () => ({}), unique, include } = {}) {
   const rows = () => db[name];
   // リレーション条件（project の machine）は結合してから判定する
   const view = (row) => (include ? { ...row, ...include(row) } : row);
-  const out = (row, args) => (row ? { ...row, ...(args?.include && include ? include(row) : {}) } : null);
+  const out = (row, args) => (row ? { ...row, ...((args?.include || args?.select?.project) && include ? include(row) : {}) } : null);
   const sorted = (list, orderBy) => {
     const [key, dir] = Object.entries([orderBy].flat()[0] ?? {})[0] ?? [];
     return key ? [...list].sort((a, b) => (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0) * (dir === 'desc' ? -1 : 1)) : list;
@@ -83,7 +84,10 @@ function table(name, { defaults = () => ({}), unique, include } = {}) {
 function resetDb() {
   table('machine');
   table('project', { include: (p) => ({ machine: db.machine.find((m) => m.id === p.machineId) }) });
-  table('session');
+  table('session', {
+    defaults: () => ({ status: 'active', title: null, aiModel: null, agentScopeId: null, kind: null, cancelledAt: null, planTurnId: null, execCompletedAt: null, planReadyAt: null, pendingPlanMessageId: null }),
+    include: (row) => ({ project: db.project.find((p) => p.id === row.projectId) }),
+  });
   table('message');
   table('notification');
   table('organizationMember');
@@ -97,7 +101,7 @@ function resetDb() {
   });
   table('scheduledTaskRun', {
     unique: ['taskId', 'scheduledFor'],
-    defaults: () => ({ state: 'pending', outcome: null, reason: null, deadlineAt: null, sentAt: null, sessionId: null, machineId: null }),
+    defaults: () => ({ state: 'pending', outcome: null, reason: null, deadlineAt: null, sentAt: null, sessionId: null, machineId: null, projectId: null, disconnectedAt: null }),
   });
   table('scheduledTaskEdit');
 }
@@ -120,6 +124,7 @@ const agentManager = await import('../dist/services/agent-manager.js');
 const { dispatchTaskRun } = await import('../dist/services/task-dispatch.js');
 const { tickTaskScheduler, startTaskScheduler } = await import('../dist/services/task-scheduler.js');
 const finalize = await import('../dist/services/task-finalize.js');
+const sessionManager = await import('../dist/services/session-manager.js');
 const { inFlightTurns } = await import('../dist/services/in-flight-turns.js');
 const { tasksApiRoutes } = await import('../dist/routes/tasks-api.js');
 const { default: Fastify } = await import('fastify');
@@ -128,7 +133,7 @@ const settle = () => new Promise((r) => setImmediate(() => setImmediate(r)));
 const sent = [];
 
 /** 偽の Agent を本物の受け口に接続する */
-async function connectAgent({ machineId = 'm1', capabilities = ['task-run'], aiTools = ['claude'] } = {}) {
+async function connectAgent({ machineId = 'm1', capabilities = [], aiTools = ['claude'] } = {}) {
   const ws = new EventEmitter();
   Object.assign(ws, {
     OPEN: 1,
@@ -153,21 +158,31 @@ async function connectAgent({ machineId = 'm1', capabilities = ['task-run'], aiT
   return ws;
 }
 
-const taskSends = () => sent.filter((m) => m.type === 'server:task:run');
+const execSends = () => sent.filter((m) => m.type === 'server:conversation:exec');
+const cancelSends = () => sent.filter((m) => m.type === 'server:ai:cancel');
 const runOf = (id) => db.scheduledTaskRun.find((r) => r.id === id);
 const taskRow = () => db.scheduledTask[0];
+const sessionOf = (runId) => db.session.find((s) => s.id === runOf(runId).sessionId);
+const taskNotices = () => db.notification.filter((n) => n.type === 'error');
+const running = () => inFlightTurns.count('m1', Date.now());
 
-async function seed({ online = true, task = {} } = {}) {
+let agent;
+
+async function seed({ online = true, task = {}, machine = {} } = {}) {
   resetDb();
   sent.length = 0;
   agentManager.getConnectedAgents().clear();
   inFlightTurns.clearMachine('m1');
-  db.machine.push({ id: 'm1', userId: 'u1', name: 'h/u', displayName: null, token: 'token-m1', status: 'online', deletedAt: null, projectsDirs: null, skipPermissions: false, disableAsk: false });
+  db.machine.push({ id: 'm1', userId: 'u1', name: 'h/u', displayName: null, token: 'token-m1', status: 'online', deletedAt: null, projectsDirs: null, skipPermissions: true, disableAsk: true, ...machine });
   db.project.push({ id: 'p1', machineId: 'm1', name: 'tasks', displayName: null, path: '/srv/tasks', defaultAi: 'claude', aiModel: null, terminalMode: false, sandboxEnabled: false, deletedAt: null });
   db.authSession.push({ id: 'a1', userId: 'u1', token: 'owner', expiresAt: new Date(Date.now() + 40 * 86400_000) });
   db.authSession.push({ id: 'a2', userId: 'u2', token: 'other', expiresAt: new Date(Date.now() + 40 * 86400_000) });
-  await prisma.scheduledTask.create({ data: { id: 't1', userId: 'u1', name: 'daily', prompt: 'do it', cron: '5 9 * * *', projectId: 'p1', allowedTools: ['Read'], ...task } });
-  if (online) await connectAgent();
+  await prisma.scheduledTask.create({ data: { id: 't1', userId: 'u1', name: 'daily', prompt: 'do it', cron: '5 9 * * *', projectId: 'p1', ...task } });
+  if (online) agent = await connectAgent();
+}
+
+function stopTrackers() {
+  for (const t of sessionManager.listProgressTrackers(Date.now())) sessionManager.stopProgressTracking(t.sessionId);
 }
 
 async function manualRun(id = 'r1', extra = {}) {
@@ -177,111 +192,192 @@ async function manualRun(id = 'r1', extra = {}) {
   return dispatchTaskRun(id);
 }
 
-const report = (runId, extra) => finalize.handleTaskResult({
-  machineId: 'm1', runId, sessionId: `task_${runId}`, status: 'completed', finalText: 'RESULT: OK', text: 'RESULT: OK', toolsUsed: [], ...extra,
+/** Agent からの 1 フレーム。非同期の後始末が終わるまで待つ */
+async function fromAgent(type, payload) {
+  agent.emit('message', JSON.stringify({ type, payload: { machineId: 'm1', ...payload } }));
+  for (let i = 0; i < 60; i++) await settle();
+}
+
+/** 実行の完了報告（`turnId` は送られてきた値をそのまま返すのが Agent の動き） */
+const complete = (runId, output = '受け取りました\nRESULT: OK', extra = {}) => fromAgent('agent:ai:output', {
+  sessionId: runOf(runId).sessionId, output, isComplete: true, isExec: true, turnId: `task-${runId}`, ...extra,
 });
 
 describe('送信と結果', () => {
   beforeEach(() => seed());
+  afterEach(stopTrackers);
 
-  test('保存済みの指示文と許可ツールを 1 回だけ送り、会話はタスクの印が付く', async () => {
-    await prisma.scheduledTaskRun.create({ data: { id: 'r1', taskId: 't1', userId: 'u1', scheduledFor: new Date(), trigger: 'manual', graceDeadline: new Date(Date.now() + 1000_000) } });
+  test('新しいスレッドを作り、持ち主の指示として既存の実行に 1 回だけ送る', async () => {
+    await prisma.scheduledTaskRun.create({ data: { id: 'r1', taskId: 't1', userId: 'u1', scheduledFor: new Date('2026-12-28T00:05:00Z'), trigger: 'manual', graceDeadline: new Date(Date.now() + 1000_000) } });
     const results = await Promise.all([dispatchTaskRun('r1'), dispatchTaskRun('r1')]);
     assert.equal(results.filter((r) => r === 'sent').length, 1);
-    assert.equal(taskSends().length, 1);
-    const payload = taskSends()[0].payload;
-    assert.equal(payload.sessionId, 'task_r1');
+    assert.equal(execSends().length, 1);
+    const payload = execSends()[0].payload;
     assert.equal(payload.projectPath, '/srv/tasks');
-    assert.deepEqual(payload.allowedTools, ['Read']);
-    assert.match(payload.prompt, /do it[\s\S]*RESULT: OK/);
-    assert.equal(db.session[0].userId, 'u1');
-    assert.equal(db.session[0].title, 'daily');
-    assert.equal(inFlightTurns.count('m1', Date.now()), 1);
-  });
-
-  test('成功: 記録して claim と実行中の台帳を解放する。通知しない', async () => {
-    await manualRun();
-    await finalize.handleTaskAck({ machineId: 'm1', runId: 'r1', accepted: true });
+    assert.equal(payload.userId, 'u1');
+    assert.equal(payload.turnId, 'task-r1');
+    assert.equal(payload.skipPermissions, true);
+    assert.match(payload.prompt, /<human-input kind="execInstruction">[\s\S]*do it[\s\S]*<\/human-input>[\s\S]*途中で質問せず[\s\S]*RESULT: OK/);
+    const session = sessionOf('r1');
+    assert.equal(payload.sessionId, session.id);
+    assert.equal(payload.agentScopeId, session.id);
+    assert.equal(session.userId, 'u1');
+    assert.equal(session.title, '⏰ daily 12/28 09:05');
+    assert.deepEqual(db.message.map((m) => [m.role, m.content]), [['user', '[exec] do it']]);
     assert.equal(runOf('r1').state, 'running');
-    await report('r1', { usageData: { durationMs: 1 } });
-    assert.equal(runOf('r1').outcome, 'success');
-    assert.equal(taskRow().activeRunId, null);
-    assert.equal(db.session[0].status, 'ended');
-    assert.equal(db.message.filter((m) => m.role === 'ai').length, 1);
-    assert.equal(inFlightTurns.count('m1', Date.now()), 0);
-    assert.equal(db.notification.length, 0);
+    assert.equal(running(), 1);
+    // session:start を先に送る
+    assert.ok(sent.findIndex((m) => m.type === 'server:session:start') < sent.findIndex((m) => m.type === 'server:conversation:exec'));
   });
 
-  test('失敗は通知し、後から届いた結果で上書きしない。別のマシンの報告は無視する', async () => {
+  test('成功: 記録して claim を解放し、会話は残してビルド履歴も作る。失敗の通知は出さない', async () => {
     await manualRun();
-    await finalize.handleTaskResult({ machineId: 'm2', runId: 'r1', sessionId: 'task_r1', status: 'completed', finalText: 'RESULT: OK' });
-    assert.equal(runOf('r1').state, 'sending');
-    await report('r1', { finalText: 'RESULT: NG ログイン切れ' });
-    assert.equal(runOf('r1').outcome, 'failed_ng');
+    await complete('r1', '手順\n🔧 Bash を使用中...\n残高は 10 です\n**RESULT: OK**', { stopReason: 'success' });
+    assert.equal(runOf('r1').outcome, 'success');
+    assert.equal(runOf('r1').responseHead, '残高は 10 です\n**RESULT: OK**');
+    assert.equal(taskRow().activeRunId, null);
+    assert.equal(sessionOf('r1').status, 'ended');
+    assert.equal(db.buildLog.length, 1);
+    assert.equal(running(), 0);
+    assert.equal(taskNotices().length, 0);
+  });
+
+  test('NG・結果行なし・途中終了は失敗で、それぞれ通知する', async () => {
+    await manualRun('r1');
+    await complete('r1', 'RESULT: NG ログイン切れ');
+    await manualRun('r2');
+    await complete('r2', 'RESULT: OK\n🔧 Read を使用中...\n終わりました');
+    await manualRun('r3');
+    await complete('r3', 'RESULT: OK', { stopReason: 'max_turns' });
+    assert.deepEqual(['r1', 'r2', 'r3'].map((id) => runOf(id).outcome), ['failed_ng', 'failed_no_result', 'failed_error']);
     assert.equal(runOf('r1').reason, 'ログイン切れ');
-    assert.equal(db.notification.length, 1);
-    await report('r1');
-    assert.equal(runOf('r1').outcome, 'failed_ng');
-    assert.equal(db.notification.length, 1);
+    assert.equal(taskNotices().length, 3);
+  });
+
+  test('別の turnId の返答は使わない', async () => {
+    await manualRun();
+    await complete('r1', 'RESULT: OK', { turnId: 'mcp-1' });
+    assert.equal(runOf('r1').state, 'running');
+    await complete('r1');
+    assert.equal(runOf('r1').outcome, 'success');
+  });
+
+  test('起動失敗の報告（turnId も exec の印も無い）は失敗。人の発言が増えていれば使わない', async () => {
+    await manualRun('r1');
+    await complete('r1', '❌ エラー: boom', { turnId: undefined, isExec: undefined });
+    assert.equal(runOf('r1').outcome, 'failed_error');
+    assert.equal(runOf('r1').reason, '❌ エラー: boom');
+
+    await manualRun('r2');
+    db.message.push({ id: 'human', sessionId: runOf('r2').sessionId, role: 'user', content: '追加の質問', createdAt: new Date() });
+    await complete('r2', '返事', { turnId: undefined, isExec: undefined });
+    assert.equal(runOf('r2').state, 'running');
+  });
+
+  test('k で止めた回は「途中で止められました」。後から届く完了で上書きしない。別のマシンの取消は無視', async () => {
+    await manualRun();
+    const sessionId = runOf('r1').sessionId;
+    await finalize.handleTaskCancelled('m2', sessionId);
+    assert.equal(runOf('r1').state, 'running');
+    await fromAgent('agent:ai:cancelled', { sessionId, cancelled: true });
+    await complete('r1');
+    assert.equal(runOf('r1').outcome, 'failed_error');
+    assert.equal(runOf('r1').reason, '途中で止められました');
+  });
+
+  test('制限時間を超えたら時間切れと記録してから止める', async () => {
+    await manualRun();
+    await tickTaskScheduler(new Date(Date.now() + 29 * 60_000));
+    assert.equal(runOf('r1').state, 'running');
+    await tickTaskScheduler(new Date(Date.now() + 31 * 60_000));
+    assert.equal(runOf('r1').outcome, 'failed_timeout');
+    assert.equal(cancelSends()[0].payload.sessionId, runOf('r1').sessionId);
+    await complete('r1');
+    assert.equal(runOf('r1').outcome, 'failed_timeout');
+  });
+
+  test('接続し直した回は続行し、結果が届けば記録する', async () => {
+    await manualRun();
+    agent = await connectAgent();
+    assert.ok(runOf('r1').disconnectedAt);
+    assert.equal(runOf('r1').state, 'running');
+    await complete('r1');
+    assert.equal(runOf('r1').outcome, 'success');
+  });
+
+  test('接続し直したまま結果が届かなければ、時間切れではなく結果不明', async () => {
+    await manualRun();
+    agent = await connectAgent();
+    await tickTaskScheduler(new Date(Date.now() + 31 * 60_000));
+    assert.equal(runOf('r1').outcome, 'unknown');
+  });
+
+  test('猶予を過ぎても戻らない切断は結果不明', async () => {
+    await manualRun();
+    await finalize.handleTaskAgentDisconnected('m1');
+    assert.equal(runOf('r1').outcome, 'unknown');
   });
 
   test('予定実行の失敗が 3 回続くと自動停止して通知する', async () => {
     for (const id of ['r1', 'r2', 'r3']) {
       await manualRun(id, { trigger: 'schedule' });
-      await report(id, { status: 'forbidden_tool', forbiddenTool: 'Write' });
+      await complete(id, 'RESULT: NG だめ');
     }
     assert.equal(taskRow().enabled, false);
     assert.ok(taskRow().autoStoppedAt);
     assert.equal(taskRow().consecutiveFailures, 3);
-    assert.equal(db.notification.length, 4);
-    assert.match(db.notification.at(-1).title, /自動停止/);
+    assert.equal(taskNotices().length, 4);
+    assert.match(taskNotices().at(-1).title, /自動停止/);
   });
 
-  test('受け付けられなければ失敗', async () => {
+  test('全ツール自動許可が OFF なら送らず、失敗（実行先の設定）。機体の設定は変えない', async () => {
+    db.machine[0].skipPermissions = false;
     await manualRun();
-    await finalize.handleTaskAck({ machineId: 'm1', runId: 'r1', accepted: false, reason: 'claude is not available' });
-    assert.equal(runOf('r1').outcome, 'failed_error');
+    assert.equal(runOf('r1').outcome, 'failed_config');
+    assert.equal(execSends().length, 0);
+    assert.equal(db.session.length, 0);
+    assert.equal(db.machine[0].skipPermissions, false);
+    assert.equal(taskNotices().length, 1);
   });
 
-  test('切断・受領応答なし・制限時間超過', async () => {
-    await manualRun();
-    await finalize.handleTaskAgentDisconnected('m1');
-    assert.equal(runOf('r1').outcome, 'unknown');
-
-    await manualRun('r2');
-    await tickTaskScheduler(new Date(Date.now() + 61_000));
-    assert.equal(runOf('r2').outcome, 'unknown');
-
-    await manualRun('r3');
-    await finalize.handleTaskAck({ machineId: 'm1', runId: 'r3', accepted: true });
-    await tickTaskScheduler(new Date(Date.now() + 36 * 60_000));
-    assert.equal(runOf('r3').outcome, 'failed_timeout');
-    assert.ok(sent.some((m) => m.type === 'server:ai:cancel'));
-  });
-
-  test('実行先が使えなければ送らない（未対応 Agent・持ち主違い・端末モード）', async () => {
-    agentManager.getConnectedAgents().clear();
-    await connectAgent({ capabilities: [] });
-    await manualRun('r1');
-    assert.equal(runOf('r1').outcome, 'failed_error');
-
-    db.machine[0].userId = 'u2';
-    await manualRun('r2');
-    assert.equal(runOf('r2').outcome, 'missed');
-    assert.equal(runOf('r2').reason, '実行先なし');
-
-    db.machine[0].userId = 'u1';
+  test('ほかの理由で送れない回は失敗（エラー）: 端末モードの Claude・AI が無い・Sandbox 未対応', async () => {
     db.project[0].terminalMode = true;
+    await manualRun('r1');
+    db.project[0].terminalMode = false;
+    db.project[0].defaultAi = 'codex';
+    await manualRun('r2');
+    db.project[0].defaultAi = 'claude';
+    db.project[0].sandboxEnabled = true;
     await manualRun('r3');
-    assert.equal(runOf('r3').outcome, 'failed_error');
-    assert.equal(taskSends().length, 0);
+    assert.deepEqual(['r1', 'r2', 'r3'].map((id) => runOf(id).outcome), ['failed_error', 'failed_error', 'failed_error']);
+    assert.equal(execSends().length, 0);
+    assert.equal(running(), 0);
+  });
+
+  test('Claude 以外の AI も実行先にできる', async () => {
+    db.project[0].defaultAi = 'codex';
+    agent = await connectAgent({ aiTools: ['codex'] });
+    assert.equal(await manualRun(), 'sent');
+    assert.equal(execSends()[0].payload.aiTool, 'codex');
+  });
+
+  test('実行先なしは未実行。通知は最初の 1 回だけ', async () => {
+    db.machine[0].userId = 'u2';
+    await manualRun('r1');
+    await finalize.flushMissedNotifications();
+    await manualRun('r2', { scheduledFor: new Date(Date.now() + 1000) });
+    await finalize.flushMissedNotifications();
+    assert.deepEqual([runOf('r1').outcome, runOf('r2').outcome], ['missed', 'missed']);
+    assert.equal(runOf('r2').reason, '実行先なし');
+    assert.equal(taskNotices().length, 1);
+    assert.equal(execSends().length, 0);
   });
 
   test('組織で指示の発行を止められている人のタスクは送らない', async () => {
     db.organizationMember.push({ userId: 'u1', role: 'member', organizationId: 'o1' });
     await manualRun();
     assert.equal(runOf('r1').outcome, 'failed_error');
-    assert.equal(taskSends().length, 0);
+    assert.equal(execSends().length, 0);
   });
 
   test('実行先が別の指示を実行中なら待つ', async () => {
@@ -297,17 +393,18 @@ describe('予定の判定', () => {
   // 9:05 JST の予定
   const slot = new Date('2026-12-28T00:05:00Z');
   const afterSlot = (min) => new Date(slot.getTime() + min * 60_000);
+  afterEach(stopTrackers);
 
   test('同じ予定は、再起動をまたいでも 1 回しか記録も送信もしない', async (t) => {
     await seed({ task: { nextRunAt: slot } });
     t.mock.timers.enable({ apis: ['Date'], now: afterSlot(1) });
     await tickTaskScheduler(afterSlot(1));
-    assert.equal(taskSends().length, 1);
+    assert.equal(execSends().length, 1);
     // 次回予定を進める前に落ちた状況を再現する
     taskRow().nextRunAt = slot;
     await tickTaskScheduler(afterSlot(1));
     assert.equal(db.scheduledTaskRun.length, 1);
-    assert.equal(taskSends().length, 1);
+    assert.equal(execSends().length, 1);
     assert.equal(taskRow().nextRunAt.toISOString(), '2026-12-29T00:05:00.000Z');
   });
 
@@ -321,10 +418,10 @@ describe('予定の判定', () => {
     db.scheduledTaskRun[0].graceDeadline = new Date(Date.now() + 3600_000);
     await connectAgent();
     await tickTaskScheduler(new Date());
-    assert.equal(taskSends().length, 1);
+    assert.equal(execSends().length, 1);
   });
 
-  test('猶予を過ぎたら未実行。連続失敗に数えず、通知もしない', async (t) => {
+  test('猶予を過ぎたら未実行で通知する。連続失敗には数えない', async (t) => {
     await seed({ online: false, task: { nextRunAt: slot } });
     t.mock.timers.enable({ apis: ['Date'], now: afterSlot(1) });
     await tickTaskScheduler(afterSlot(1));
@@ -332,15 +429,26 @@ describe('予定の判定', () => {
     assert.equal(db.scheduledTaskRun[0].outcome, 'missed');
     assert.equal(taskRow().activeRunId, null);
     assert.equal(taskRow().consecutiveFailures, 0);
-    assert.equal(db.notification.length, 0);
+    assert.equal(taskNotices().length, 1);
+    assert.match(taskNotices()[0].title, /未実行/);
+  });
+
+  test('長い停止のあとの未実行は、通知を 1 回にまとめる', async (t) => {
+    await seed({ online: false, task: { nextRunAt: new Date('2026-12-24T00:05:00Z') } });
+    t.mock.timers.enable({ apis: ['Date'], now: afterSlot(600) });
+    await tickTaskScheduler(afterSlot(600));
+    assert.deepEqual(db.scheduledTaskRun.map((r) => r.outcome), ['missed', 'missed', 'missed', 'missed', 'missed']);
+    assert.equal(taskNotices().length, 1);
+    assert.match(taskNotices()[0].body, /5 回分/);
   });
 
   test('サーバーが止まっていた予定は、猶予内なら実行し、過ぎた分は未実行', async (t) => {
     await seed({ task: { nextRunAt: new Date('2026-12-26T00:05:00Z') } });
     t.mock.timers.enable({ apis: ['Date'], now: afterSlot(10) });
     await tickTaskScheduler(afterSlot(10));
-    assert.deepEqual(db.scheduledTaskRun.map((r) => r.outcome ?? r.state), ['missed', 'missed', 'sending']);
-    assert.equal(taskSends().length, 1);
+    assert.deepEqual(db.scheduledTaskRun.map((r) => r.outcome ?? r.state), ['missed', 'missed', 'running']);
+    assert.equal(execSends().length, 1);
+    assert.equal(taskNotices().length, 1);
   });
 
   test('前回が終わっていなければスキップ', async (t) => {
@@ -351,16 +459,22 @@ describe('予定の判定', () => {
     await tickTaskScheduler(new Date());
     assert.equal(db.scheduledTaskRun.at(-1).outcome, 'skipped');
     assert.equal(taskRow().activeRunId, 'r1');
-    assert.equal(taskSends().length, 1);
+    assert.equal(execSends().length, 1);
   });
 
-  test('起動時: 実行中のまま残った回は結果不明にし、待機中は残す', async () => {
+  test('起動時: 実行中の回は結果不明にし、待機中は残す。会話と実行中の台帳には触れない', async () => {
     await seed();
     await manualRun('r1');
     await prisma.scheduledTaskRun.create({ data: { id: 'r2', taskId: 't1', userId: 'u1', scheduledFor: new Date(0), trigger: 'schedule', graceDeadline: new Date(Date.now() + 1000_000) } });
     await finalize.recoverTaskRunsOnStartup();
     assert.equal(runOf('r1').outcome, 'unknown');
     assert.equal(runOf('r2').state, 'pending');
+    assert.equal(sessionOf('r1').status, 'active');
+    assert.equal(running(), 1);
+    // 続きの返答は会話に残り、記録は結果不明のまま
+    await complete('r1');
+    assert.equal(runOf('r1').outcome, 'unknown');
+    assert.equal(db.message.filter((m) => m.role === 'ai').length, 1);
   });
 
   test('DB 変更が未適用（起動時の後始末が失敗）ならスケジューラは例外を外に出さず始めない', async (t) => {
@@ -380,10 +494,11 @@ describe('API', () => {
     await app.ready();
   });
   beforeEach(() => seed());
+  afterEach(stopTrackers);
 
   const call = (method, url, token = 'owner', payload) =>
     app.inject({ method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, payload });
-  const body = { name: 'n', prompt: 'p', cron: '5 9 * * *', projectId: 'p1', allowedTools: ['Read'] };
+  const body = { name: 'n', prompt: 'p', cron: '5 9 * * *', projectId: 'p1' };
 
   test('OFF の間は status が false、ほかは 404', async () => {
     process.env.DEVRELAY_TASKS = '0';
@@ -394,6 +509,7 @@ describe('API', () => {
       }
     } finally {
       process.env.DEVRELAY_TASKS = '1';
+process.env.DEVRELAY_KNOWLEDGE = '0';
     }
   });
 
@@ -410,7 +526,7 @@ describe('API', () => {
     assert.deepEqual((await call('GET', '/api/tasks', 'other')).json(), { tasks: [] });
     assert.equal(taskRow().deletedAt, null);
     assert.equal(taskRow().name, 'daily');
-    assert.equal(taskSends().length, 0);
+    assert.equal(execSends().length, 0);
   });
 
   test('他人のプロジェクトは実行先にできない', async () => {
@@ -424,6 +540,24 @@ describe('API', () => {
     assert.ok(created.json().task.nextRunAt);
     assert.equal((await call('POST', '/api/tasks', 'owner', { ...body, cron: '*/5 * * * *' })).statusCode, 400);
     assert.equal((await call('POST', '/api/tasks/preview', 'owner', { cron: '5 9 * * *' })).json().next.length, 3);
+  });
+
+  test('全ツール自動許可が OFF の機体と端末モードの Claude は選べない。オフラインは登録できる', async () => {
+    db.machine[0].skipPermissions = false;
+    assert.equal((await call('POST', '/api/tasks', 'owner', body)).statusCode, 400);
+    assert.equal((await call('GET', '/api/tasks/targets')).json().targets[0].selectable, false);
+    db.machine[0].skipPermissions = true;
+    db.project[0].terminalMode = true;
+    assert.equal((await call('POST', '/api/tasks', 'owner', body)).statusCode, 400);
+    db.project[0].terminalMode = false;
+    agentManager.getConnectedAgents().clear();
+    assert.equal((await call('POST', '/api/tasks', 'owner', body)).statusCode, 200);
+    assert.deepEqual((await call('GET', '/api/tasks/targets')).json().targets.map((t) => [t.selectable, t.reason]), [[true, 'オフライン']]);
+  });
+
+  test('指示文は 4000 文字まで', async () => {
+    assert.equal((await call('POST', '/api/tasks', 'owner', { ...body, prompt: 'a'.repeat(4000) })).statusCode, 200);
+    assert.equal((await call('POST', '/api/tasks', 'owner', { ...body, prompt: 'a'.repeat(4001) })).statusCode, 400);
   });
 
   test('今すぐ実行は 1 回だけ受け付け、予定の代わりにしない', async () => {

@@ -2,10 +2,11 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  isTasksEnabled, checkCron, dueSlots, graceDeadline, isValidAllowedTool, checkTaskInput, taskTargetProblem,
+  isTasksEnabled, checkCron, dueSlots, graceDeadline, checkTaskInput, taskTargetProblem,
 } from '../dist/services/task-schedule-rules.js';
 import {
   parseResultLine, decideOutcome, decideTaskAfterRun, buildTaskPrompt, shouldNotifyOutcome,
+  extractFinalReply, buildTaskThreadTitle,
 } from '../dist/services/task-result-rules.js';
 
 const at = (iso) => new Date(iso);
@@ -59,35 +60,28 @@ describe('スケジュール', () => {
 });
 
 describe('入力の検査', () => {
-  test('許可ツールの書式', () => {
-    for (const ok of ['Read', 'WebSearch', 'Bash', 'Bash(git status *)', 'mcp__vidiq__vidiq_balance', 'mcp__claude_ai_vidIQ__vidiq_daily_credits_claim']) {
-      assert.equal(isValidAllowedTool(ok), true, ok);
-    }
-    for (const ng of ['', '*', 'mcp__vidiq', 'mcp__vidiq__*', 'mcp__*', 'Read(/etc/*)', 'Bash()', 'Bash(a\nb)']) {
-      assert.equal(isValidAllowedTool(ng), false, JSON.stringify(ng));
-    }
-  });
-
-  test('既定値を補い、重複を除く', () => {
-    const r = checkTaskInput({ name: ' n ', prompt: 'p', cron: '5  9 * * *', projectId: 'x', allowedTools: ['Read', 'Read', ' '] }, new Date());
+  test('既定値を補う', () => {
+    const r = checkTaskInput({ name: ' n ', prompt: 'p', cron: '5  9 * * *', projectId: 'x' }, new Date());
     assert.ok(r.ok, r.error);
     assert.deepEqual(r.value, {
       name: 'n', description: '', prompt: 'p', cron: '5 9 * * *', timezone: 'Asia/Tokyo', projectId: 'x',
-      allowedTools: ['Read'], graceMinutes: 180, timeoutMinutes: 30,
+      graceMinutes: 180, timeoutMinutes: 30,
     });
   });
 
   test('不正な値は拒否する', () => {
     const base = { name: 'n', prompt: 'p', cron: '5 9 * * *', projectId: 'x' };
-    for (const patch of [{ name: '' }, { prompt: '' }, { projectId: '' }, { allowedTools: 'Read' }, { allowedTools: ['mcp__*'] }, { graceMinutes: 0 }, { timeoutMinutes: 111 }]) {
-      assert.equal(checkTaskInput({ ...base, ...patch }, new Date()).ok, false, JSON.stringify(patch));
+    for (const patch of [{ name: '' }, { prompt: '' }, { prompt: 'a'.repeat(4001) }, { projectId: '' }, { graceMinutes: 0 }, { timeoutMinutes: 111 }]) {
+      assert.equal(checkTaskInput({ ...base, ...patch }, new Date()).ok, false, Object.keys(patch)[0]);
     }
   });
 
-  test('実行先にできるのは claude・端末モードなし・Sandbox なし・対応 Agent だけ', () => {
-    const ok = { defaultAi: 'claude', terminalMode: false, sandboxEnabled: false, connected: true, outdated: false, hasTaskCapability: true, claudeAvailable: true };
+  test('実行先にできないのは Claude の端末モード・更新が必要な Agent・AI が無いマシン', () => {
+    const ok = { defaultAi: 'claude', terminalMode: false, connected: true, outdated: false, aiAvailable: true };
     assert.equal(taskTargetProblem(ok), null);
-    for (const patch of [{ defaultAi: 'devin' }, { terminalMode: true }, { sandboxEnabled: true }, { outdated: true }, { hasTaskCapability: false }, { claudeAvailable: false }]) {
+    assert.equal(taskTargetProblem({ ...ok, defaultAi: 'devin' }), null);
+    assert.equal(taskTargetProblem({ ...ok, defaultAi: 'codex', terminalMode: true }), null);
+    for (const patch of [{ terminalMode: true }, { outdated: true }, { aiAvailable: false }]) {
       assert.notEqual(taskTargetProblem({ ...ok, ...patch }), null, JSON.stringify(patch));
     }
     assert.equal(taskTargetProblem({ ...ok, connected: false }), 'offline');
@@ -107,11 +101,11 @@ describe('結果行', () => {
     assert.deepEqual(parseResultLine('**RESULT: NG** - 残高が取れません'), { verdict: 'NG', reason: '残高が取れません' });
   });
 
-  test('定型文の引用・文中の言及・6 行以上前は結果行にしない', () => {
+  test('定型文の引用・文中の言及・11 行以上前は結果行にしない', () => {
     assert.equal(parseResultLine('`RESULT: OK` か `RESULT: NG 理由` を書きます'), null);
     assert.equal(parseResultLine('指示の RESULT: OK は書けません'), null);
     assert.equal(parseResultLine('RESULT: OKAY'), null);
-    assert.equal(parseResultLine('RESULT: OK\n1\n2\n3\n4\n5'), null);
+    assert.equal(parseResultLine('RESULT: OK\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10'), null);
     assert.equal(parseResultLine(''), null);
   });
 
@@ -120,12 +114,23 @@ describe('結果行', () => {
   });
 
   test('報告から結果を決める', () => {
-    assert.equal(decideOutcome({ status: 'completed', finalText: 'RESULT: OK' }).outcome, 'success');
-    assert.equal(decideOutcome({ status: 'completed', finalText: 'RESULT: NG a' }).outcome, 'failed_ng');
-    assert.equal(decideOutcome({ status: 'completed', finalText: 'done' }).outcome, 'failed_no_result');
-    assert.equal(decideOutcome({ status: 'error', finalText: 'RESULT: OK' }).outcome, 'failed_error');
-    assert.equal(decideOutcome({ status: 'forbidden_tool', forbiddenTool: 'Write' }).outcome, 'failed_tool');
-    assert.equal(decideOutcome({ status: 'timeout' }).outcome, 'failed_timeout');
+    const d = (patch) => decideOutcome({ isExec: true, stopReason: 'success', output: 'RESULT: OK', ...patch }).outcome;
+    assert.equal(d({}), 'success');
+    assert.equal(d({ output: 'RESULT: NG a' }), 'failed_ng');
+    assert.equal(d({ output: 'done' }), 'failed_no_result');
+    assert.equal(d({ stopReason: 'error' }), 'failed_error');
+    assert.equal(d({ isExec: false }), 'failed_error');
+  });
+
+  test('最終返答は最後のツール使用の印より後ろ', () => {
+    assert.equal(extractFinalReply('先に\n🔧 Bash を使用中...\n途中\n\n🔧 Using Read...\n結果です'), '結果です');
+    assert.equal(extractFinalReply(' 印が無い '), '印が無い');
+    assert.equal(extractFinalReply('RESULT: OK\n🔧 Edit を使用中...\n'), '');
+  });
+
+  test('題名はタスク名と、タスクのタイムゾーンの日時', () => {
+    assert.equal(buildTaskThreadTitle('vidIQ', at('2026-12-28T00:05:00Z'), 'Asia/Tokyo'), '⏰ vidIQ 12/28 09:05');
+    assert.ok(Array.from(buildTaskThreadTitle('あ'.repeat(100), at('2026-12-28T00:05:00Z'), 'UTC')).length <= 60);
   });
 
   test('自動停止は予定実行の失敗 3 回', () => {
@@ -137,8 +142,8 @@ describe('結果行', () => {
     assert.deepEqual(f('success', 2, 'manual'), { consecutiveFailures: 0, autoStop: false });
   });
 
-  test('通知は失敗と結果不明だけ', () => {
-    assert.equal(shouldNotifyOutcome('failed_tool'), true);
+  test('その場の通知は失敗と結果不明だけ（未実行はまとめて別に送る）', () => {
+    assert.equal(shouldNotifyOutcome('failed_config'), true);
     assert.equal(shouldNotifyOutcome('unknown'), true);
     for (const o of ['success', 'missed', 'skipped', 'cancelled']) assert.equal(shouldNotifyOutcome(o), false);
   });

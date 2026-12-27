@@ -5,35 +5,27 @@
  * 同じ予定を二度送らない。
  */
 import { prisma } from '../db/client.js';
-import { dispatchTaskRun } from './task-dispatch.js';
-import { finalizeTaskRun, recoverTaskRunsOnStartup } from './task-finalize.js';
-import { sendToAgent } from './agent-manager.js';
+import { dispatchTaskRun, cancelTaskTurn } from './task-dispatch.js';
+import { finalizeTaskRun, flushMissedNotifications, queueMissedRun, recoverTaskRunsOnStartup } from './task-finalize.js';
 import { dueSlots, graceDeadline, nextRunAfter, isTasksEnabled } from './task-schedule-rules.js';
 
 const TICK_MS = 60_000;
-/** 受領応答がこの時間内に無い送信は「結果不明」 */
-const ACK_TIMEOUT_MS = 60_000;
 
 let ticking = false;
 
 /** 期限を過ぎた回を終了させる */
 async function expireRuns(now: Date): Promise<void> {
-  const noAck = await prisma.scheduledTaskRun.findMany({
-    where: { state: 'sending', sentAt: { lt: new Date(now.getTime() - ACK_TIMEOUT_MS) } },
-    select: { id: true },
-  });
-  for (const run of noAck) {
-    await finalizeTaskRun(run.id, 'unknown', { reason: 'Agent の受領応答がありません' });
-  }
   const overdue = await prisma.scheduledTaskRun.findMany({
-    where: { state: 'running', deadlineAt: { lt: now } },
-    select: { id: true, machineId: true, sessionId: true },
+    where: { state: { in: ['sending', 'running'] }, deadlineAt: { lt: now } },
+    select: { id: true, machineId: true, sessionId: true, disconnectedAt: true },
   });
   for (const run of overdue) {
-    if (run.machineId && run.sessionId) {
-      sendToAgent(run.machineId, { type: 'server:ai:cancel', payload: { sessionId: run.sessionId } });
-    }
-    await finalizeTaskRun(run.id, 'failed_timeout');
+    // 途中で接続が切れた回は、終わったかどうか分からないので時間切れにしない
+    const done = run.disconnectedAt
+      ? await finalizeTaskRun(run.id, 'unknown', { reason: '実行中に Agent との接続が切れ、結果が届きませんでした', endThread: true })
+      : await finalizeTaskRun(run.id, 'failed_timeout', { endThread: true });
+    // 記録を確定してから止める（後から届く完了で上書きされない）
+    if (done && run.machineId && run.sessionId) await cancelTaskTurn(run.machineId, run.sessionId);
   }
   const expired = await prisma.scheduledTaskRun.findMany({
     where: { state: 'pending', graceDeadline: { lte: now } },
@@ -51,6 +43,7 @@ async function recordSlot(
   now: Date,
 ): Promise<void> {
   const deadline = graceDeadline(scheduledFor, task.graceMinutes, nextRunAfter(task.cron, task.timezone, scheduledFor));
+  let missedRunId: string | null = null;
   try {
     await prisma.$transaction(async (tx) => {
       const run = await tx.scheduledTaskRun.create({
@@ -77,8 +70,10 @@ async function recordSlot(
             reason: outcome === 'skipped' ? '前回の実行が終わっていません' : 'サーバーが予定の時刻に動いていませんでした',
           },
         });
+        if (outcome === 'missed') missedRunId = run.id;
       }
     });
+    if (missedRunId) queueMissedRun(missedRunId);
   } catch (err) {
     if ((err as { code?: string }).code !== 'P2002') throw err;
   }
@@ -122,6 +117,8 @@ export async function tickTaskScheduler(now: Date = new Date()): Promise<void> {
   } catch (err) {
     console.error('❌ [task] scheduler tick failed:', (err as Error).message);
   } finally {
+    // この判定で出た未実行は、タスクごとに 1 回の通知にまとめる
+    await flushMissedNotifications();
     ticking = false;
   }
 }

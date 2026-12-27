@@ -1,13 +1,14 @@
 /**
- * タスク（定期実行）の成否判定（外部 import ゼロの純関数）。
+ * タスク（定期実行）の指示文と成否判定（DB に触れない純関数）。
  */
+import { isProgressMarkerLine } from './progress-markers.js';
 
 export type TaskOutcome =
   | 'success'
   | 'failed_ng'
   | 'failed_no_result'
   | 'failed_error'
-  | 'failed_tool'
+  | 'failed_config'
   | 'failed_timeout'
   | 'unknown'
   | 'missed'
@@ -19,7 +20,7 @@ export const TASK_OUTCOME_LABELS: Record<TaskOutcome, string> = {
   failed_ng: '失敗（NG）',
   failed_no_result: '失敗（結果行なし）',
   failed_error: '失敗（エラー）',
-  failed_tool: '失敗（許可外のツール）',
+  failed_config: '失敗（実行先の設定）',
   failed_timeout: '失敗（時間切れ）',
   unknown: '結果不明（中断）',
   missed: '未実行',
@@ -30,31 +31,68 @@ export const TASK_OUTCOME_LABELS: Record<TaskOutcome, string> = {
 /** 連続失敗で自動停止する回数 */
 export const TASK_AUTO_STOP_FAILURES = 3;
 
+/** 実行先のプロジェクト・マシンが無い回の理由（通知は最初の 1 回だけ） */
+export const TASK_TARGET_MISSING_REASON = '実行先なし';
+
+/** 人が `k` などで止めた回の理由 */
+export const TASK_STOPPED_REASON = '途中で止められました';
+
 export function isFailureOutcome(outcome: string): boolean {
   return outcome.startsWith('failed_');
 }
 
-/** 指示文の末尾にサーバーが足す定型文を付けた、実際に送る文面 */
-export function buildTaskPrompt(prompt: string): string {
-  return [
-    '【定期タスクの実行】この指示は承認済みです。確認や質問はせず、そのまま実行してください。',
-    '',
-    prompt,
-    '',
-    '---',
-    '最後の行に、結果を次の形式で 1 行だけ書いてください: 成功なら `RESULT: OK`、できなかったなら `RESULT: NG 理由`',
-  ].join('\n');
+/** 指示文の末尾にサーバーが足す結果行の指定 */
+const RESULT_INSTRUCTION = [
+  '---',
+  '途中で質問せず、判断できなければ `RESULT: NG 理由` で終えてください。',
+  '最後の行に、結果を次の形式で 1 行だけ書いてください: 成功なら `RESULT: OK`、できなかったなら `RESULT: NG 理由`',
+].join('\n');
+
+/** 実際に送る文面（指示文の後ろに結果行の指定を足す） */
+export function buildTaskPrompt(instruction: string): string {
+  return `${instruction}\n\n${RESULT_INSTRUCTION}`;
+}
+
+/** 送信に付ける turnId。完了報告がこの回のものかを見分ける */
+export function buildTaskTurnId(runId: string): string {
+  return `task-${runId}`;
+}
+
+/** スレッドの題名（`⏰ タスク名 12/28 09:05`、時刻はタスクのタイムゾーン） */
+export function buildTaskThreadTitle(name: string, at: Date, timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(at);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  const chars = Array.from(name);
+  const short = chars.length > 40 ? `${chars.slice(0, 40).join('')}…` : name;
+  return `⏰ ${short} ${part('month')}/${part('day')} ${part('hour')}:${part('minute')}`;
+}
+
+/**
+ * 返答の全文（途中の発言を含む）から最終返答を取り出す。
+ * 最後のツール使用の印（🔧 …を使用中...）より後ろを最終返答とする。
+ */
+export function extractFinalReply(output: string): string {
+  const lines = output.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (isProgressMarkerLine(lines[i])) return lines.slice(i + 1).join('\n').trim();
+  }
+  return output.trim();
 }
 
 export type ResultLine = { verdict: 'OK' } | { verdict: 'NG'; reason: string } | null;
 
+/** 結果行を探す範囲。Agent が本文の後ろに警告などを足すことがあるため広めに取る */
+const RESULT_SCAN_LINES = 10;
+
 /**
- * 最終返答の末尾 5 行（空行を除く）を下から探して結果行を読む。
+ * 最終返答の末尾 10 行（空行を除く）を下から探して結果行を読む。
  * 行頭の記号・装飾（太字・引用・コード・絵文字）と全角コロンを許す。
  * OK と NG の両方を含む行は定型文の引用とみなして飛ばす。
  */
 export function parseResultLine(finalText: string): ResultLine {
-  const lines = finalText.split('\n').map((l) => l.trim()).filter(Boolean).slice(-5);
+  const lines = finalText.split('\n').map((l) => l.trim()).filter(Boolean).slice(-RESULT_SCAN_LINES);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].replace(/[*_`~]/g, '').replace(/：/g, ':');
     const verdicts = [...line.matchAll(/RESULT\s*:\s*(OK|NG)(?![A-Za-z])/gi)].map((m) => m[1].toUpperCase());
@@ -68,21 +106,22 @@ export function parseResultLine(finalText: string): ResultLine {
   return null;
 }
 
-export interface TaskResultInput {
-  status: 'completed' | 'error' | 'forbidden_tool' | 'timeout';
-  finalText?: string;
-  errorMessage?: string;
-  forbiddenTool?: string;
+export interface TaskTurnReport {
+  /** 実行（exec）として完了したか。起動失敗などの報告には付かない */
+  isExec: boolean;
+  /** 正規化済みの終了理由（未対応の Agent は常に 'success'） */
+  stopReason: string;
+  /** 返答の全文 */
+  output: string;
 }
 
-/** Agent の終了報告から結果と理由を決める */
-export function decideOutcome(input: TaskResultInput): { outcome: TaskOutcome; reason: string | null } {
-  if (input.status === 'forbidden_tool') {
-    return { outcome: 'failed_tool', reason: `許可外のツール: ${input.forbiddenTool ?? '不明'}` };
+/** 完了報告から結果と理由を決める */
+export function decideOutcome(report: TaskTurnReport): { outcome: TaskOutcome; reason: string | null } {
+  if (!report.isExec) return { outcome: 'failed_error', reason: report.output.trim() || null };
+  if (report.stopReason !== 'success') {
+    return { outcome: 'failed_error', reason: `途中終了（${report.stopReason}）` };
   }
-  if (input.status === 'timeout') return { outcome: 'failed_timeout', reason: null };
-  if (input.status !== 'completed') return { outcome: 'failed_error', reason: input.errorMessage ?? null };
-  const line = parseResultLine(input.finalText ?? '');
+  const line = parseResultLine(extractFinalReply(report.output));
   if (!line) return { outcome: 'failed_no_result', reason: null };
   return line.verdict === 'OK'
     ? { outcome: 'success', reason: null }
@@ -107,7 +146,7 @@ export function decideTaskAfterRun(input: {
   return { consecutiveFailures, autoStop: consecutiveFailures >= TASK_AUTO_STOP_FAILURES };
 }
 
-/** この段階で通知する結果（未実行の通知は段階 2） */
+/** その場で通知する結果（未実行は 1 タスクにつき 1 回にまとめるので別扱い） */
 export function shouldNotifyOutcome(outcome: TaskOutcome): boolean {
   return isFailureOutcome(outcome) || outcome === 'unknown';
 }

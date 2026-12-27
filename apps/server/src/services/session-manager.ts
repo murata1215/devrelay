@@ -30,7 +30,7 @@ import { createNotification } from './notification-service.js';
 import { decideProgressTimeoutAction } from './progress-timeout.js';
 import { resolveProgressRecipients } from './progress-recipients.js';
 import { shouldShowCancelHint } from './progress-cancel-hint.js';
-import { excludeTaskSessions, isEphemeralSessionId, decideNewSessionScopeId, resolveOutboundAgentScopeId, inheritScopeForReestablishedSession } from './thread-scope.js';
+import { isEphemeralSessionId, decideNewSessionScopeId, resolveOutboundAgentScopeId, inheritScopeForReestablishedSession } from './thread-scope.js';
 import { buildShareSuffix } from './response-share-rules.js';
 import { resolveLiveDeliveryContent } from './response-split.js';
 import { endReviewRun } from './review-run-state.js';
@@ -1017,7 +1017,7 @@ export async function sendMessage(platform: Platform, chatId: string, message: s
 
 export async function getRecentSessions(userId: string, limit: number = 5) {
   return prisma.session.findMany({
-    where: { userId, ...excludeTaskSessions() },
+    where: { userId },
     orderBy: { startedAt: 'desc' },
     take: limit,
     include: {

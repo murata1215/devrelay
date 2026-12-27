@@ -48,7 +48,6 @@ describe('buildEphemeralSessionIdExclusion（一覧 where への展開）', () =
           { id: { startsWith: 'crossquery_' } },
           { id: { startsWith: 'askdesc_' } },
           { id: { startsWith: 'raw_' } },
-          { id: { startsWith: 'task_' } },
         ],
       },
     });

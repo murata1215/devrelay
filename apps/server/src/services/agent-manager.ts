@@ -45,8 +45,7 @@ import { sendTelegramToolApproval, resolveTelegramToolApproval, sendTelegramTool
 import { summarizeBuildOutput } from './build-summarizer.js';
 import { sendFcmNotificationForToolApproval } from './fcm-service.js';
 import { createNotification } from './notification-service.js';
-import { excludeTaskSessions } from './thread-scope.js';
-import { handleTaskAck, handleTaskResult, handleTaskAgentConnected, handleTaskAgentDisconnected } from './task-finalize.js';
+import { handleTaskTurnCompleted, handleTaskCancelled, handleTaskAgentConnected, handleTaskAgentDisconnected } from './task-finalize.js';
 import { buildAgreementApplyPrompt } from './agreement-template.js';
 import { buildToolApprovalPromptPayload, type ToolApprovalPromptPayloadWithSession } from './tool-approval-payload.js';
 import Anthropic from '@anthropic-ai/sdk';
@@ -495,12 +494,6 @@ export function setupAgentWebSocket(connection: { socket: WebSocket }, req: Fast
           // requestId の Promise を解決するのみ（`handleAiOutput` は一切変更しない）
           handleRawResult(message.payload);
           break;
-        case 'agent:task:ack':
-          await handleTaskAck(message.payload);
-          break;
-        case 'agent:task:result':
-          await handleTaskResult(message.payload);
-          break;
         case 'agent:handover:applied': {
           // スレッド引継ぎ（`n`）: doc/handover/ への書き込み結果
           const pending = pendingHandoverApplies.get(message.payload.requestId);
@@ -591,7 +584,7 @@ async function reconcileProjects(machineId: string, projects: Project[]): Promis
 
 async function handleAgentConnect(
   ws: WebSocket,
-  payload: { machineId: string; machineName: string; token: string; projects: Project[]; availableAiTools: AiTool[]; managementInfo?: any; projectsDirs?: string[]; protocolVersion?: number; capabilities?: AgentCapability[]; runningTaskRunIds?: string[] },
+  payload: { machineId: string; machineName: string; token: string; projects: Project[]; availableAiTools: AiTool[]; managementInfo?: any; projectsDirs?: string[]; protocolVersion?: number; capabilities?: AgentCapability[] },
   clientIp?: string
 ): Promise<string | null> {
   const { machineId, machineName, token, projects, availableAiTools, managementInfo, projectsDirs: localDirs } = payload;
@@ -795,8 +788,8 @@ async function handleAgentConnect(
 
   console.log(`✅ Agent connected: ${updatedName} (${machine.id}) skipPermissions=${machine.skipPermissions} disableAsk=${machine.disableAsk}`);
 
-  // タスク（定期実行）: この接続で Agent が実行していない回を後から整理する
-  handleTaskAgentConnected(machine.id, payload.runningTaskRunIds ?? []);
+  // タスク（定期実行）: 実行中の回があれば、途中で切れたことを記録する
+  void handleTaskAgentConnected(machine.id);
 
   // Agent再接続時にセッション参加者を復元（切断前のセッションを継続可能にする）
   await restoreSessionParticipantsForMachine(machine.id);
@@ -1037,6 +1030,11 @@ async function handleAiOutput(payload: { machineId: string; sessionId: string; o
         console.error('❌ Could not save pendingPlanMessageId:', (err as Error).message);
       }
     }
+
+    // タスク（定期実行）が送ったターンなら結果行を読んで記録する（無関係な会話では何もしない）
+    await handleTaskTurnCompleted({
+      machineId: payload.machineId, sessionId, turnId, isExec: !!isExec, stopReason: sr, output: outputForSave,
+    });
 
     // 出力ファイルの埋め込みを非同期生成（fire-and-forget）
     if (files && files.length > 0) {
@@ -1400,7 +1398,6 @@ async function handleSessionRestore(ws: WebSocket, payload: { machineId: string;
     where: {
       machineId,
       status: 'active',
-      ...excludeTaskSessions(),
       project: {
         path: projectPath
       }
@@ -1514,6 +1511,8 @@ async function handleAiCancelled(payload: AiCancelledPayload) {
   if (isUpdateBusyGuardEnabled(process.env.DEVRELAY_UPDATE_BUSY_GUARD)) {
     inFlightTurns.end(payload.machineId, sessionId);
   }
+  // タスク（定期実行）の実行が止められた場合は、完了報告より先にここで記録する
+  if (cancelled !== false) await handleTaskCancelled(payload.machineId, sessionId);
   const lang = await resolveSessionLanguage(sessionId);
   // #355: cancelAiSession() の実際の戻り値を正直に反映する（#325 静かなフォールバック禁止）。
   // `cancelled===false` のときだけ「止められなかった」と明示する。
@@ -1628,22 +1627,6 @@ export function sendToAgent(machineIdOrWs: string | WebSocket, message: ServerTo
       }).catch(() => {});
     }
     return false;
-  }
-}
-
-/** タスク（定期実行）の実行に使う claude のモデル（プロジェクト固定 → 個人設定。exec 用） */
-export async function resolveTaskModel(
-  userId: string,
-  project: { defaultAi: string; aiModel: string | null },
-): Promise<string | undefined> {
-  try {
-    const pinned = await resolvePinnedModel(userId, 'claude', 'exec', {
-      projectAiTool: project.defaultAi,
-      projectModel: project.aiModel,
-    });
-    return pinned?.model ?? await resolveModelForTool(userId, 'claude', 'exec');
-  } catch {
-    return undefined;
   }
 }
 
@@ -2580,7 +2563,7 @@ export async function execConversation(
    * （対話経路の exec は未指定=従来のプロジェクト単位・保存済み ID による resume）。
    */
   scopeOptions?: { agentScopeId?: string; resumeSessionId?: string; turnId?: string },
-) {
+): Promise<boolean> {
   // exec 開始時に最新の skipPermissions / disableAsk を DB から取得して再送（config:update 配信失敗のフォールバック）
   const machine = await prisma.machine.findUnique({ where: { id: machineId }, select: { skipPermissions: true, disableAsk: true } });
   // セッションに紐づくプロジェクトの terminalMode を取得（Project 単位の設定）
@@ -2651,7 +2634,7 @@ export async function execConversation(
     inFlightTurns.start(machineId, sessionId, Date.now());
   }
 
-  sendToAgent(machineId, {
+  return sendToAgent(machineId, {
     type: 'server:conversation:exec',
     payload: {
       sessionId,
@@ -3101,7 +3084,7 @@ async function handleToolApprovalRequest(payload: ToolApprovalRequestPayload) {
         machineId: { not: machineId },
         userId: userId ?? undefined,
         status: 'active',
-        AND: [{ id: { not: { startsWith: 'teamexec_' } } }, excludeTaskSessions()],
+        id: { not: { startsWith: 'teamexec_' } },
       },
       orderBy: { startedAt: 'desc' },
       select: { projectId: true },

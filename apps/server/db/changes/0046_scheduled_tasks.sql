@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS "ScheduledTask" (
   "cron"                TEXT NOT NULL,
   "timezone"            TEXT NOT NULL DEFAULT 'Asia/Tokyo',
   "projectId"           TEXT NOT NULL,
-  "allowedTools"        JSONB NOT NULL,
   "graceMinutes"        INTEGER NOT NULL DEFAULT 180,
   "timeoutMinutes"      INTEGER NOT NULL DEFAULT 30,
   "enabled"             BOOLEAN NOT NULL DEFAULT true,
@@ -75,6 +74,7 @@ CREATE TABLE IF NOT EXISTS "ScheduledTaskRun" (
   "sentAt"        TIMESTAMP(3),
   "startedAt"     TIMESTAMP(3),
   "endedAt"       TIMESTAMP(3),
+  "disconnectedAt" TIMESTAMP(3),
   "machineId"     TEXT,
   "projectId"     TEXT,
   "machineName"   TEXT,
@@ -82,13 +82,13 @@ CREATE TABLE IF NOT EXISTS "ScheduledTaskRun" (
   "sessionId"     TEXT,
   "promptSent"    TEXT,
   "responseHead"  TEXT,
-  "toolsUsed"     JSONB,
   "createdAt"     TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "ScheduledTaskRun_pkey" PRIMARY KEY ("id")
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "ScheduledTaskRun_taskId_scheduledFor_key" ON "ScheduledTaskRun"("taskId", "scheduledFor");
 CREATE INDEX IF NOT EXISTS "ScheduledTaskRun_state_idx" ON "ScheduledTaskRun"("state");
 CREATE INDEX IF NOT EXISTS "ScheduledTaskRun_taskId_createdAt_idx" ON "ScheduledTaskRun"("taskId", "createdAt");
+CREATE INDEX IF NOT EXISTS "ScheduledTaskRun_sessionId_idx" ON "ScheduledTaskRun"("sessionId");
 
 CREATE TABLE IF NOT EXISTS "ScheduledTaskEdit" (
   "id"        TEXT NOT NULL,

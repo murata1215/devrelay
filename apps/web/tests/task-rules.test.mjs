@@ -2,12 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseAllowedToolLines, splitTasksByAttention, taskOutcomeLabel } from '../dist-test/lib/task-rules.js';
+import { taskConversationPath, splitTasksByAttention, taskOutcomeLabel } from '../dist-test/lib/task-rules.js';
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 
-test('許可ツールの入力は空行と重複を除く', () => {
-  assert.deepEqual(parseAllowedToolLines(' Read \n\nRead\nBash(ls *)\n'), ['Read', 'Bash(ls *)']);
+test('会話を開くパス', () => {
+  assert.equal(taskConversationPath('p 1', 's1'), '/lite?project=p%201&session=s1');
 });
 
 test('要確認のタスクを上にまとめる', () => {

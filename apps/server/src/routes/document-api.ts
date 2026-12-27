@@ -33,7 +33,6 @@ import { decideSharedInvestigation, isSharedInvestigationEnabled } from '../serv
 import { resolveOrgFlag } from '../services/org-feature-defaults.js';
 import { recordCrossTeamAudit } from '../services/cross-team-audit.js';
 import { countRecentCrossSessions } from '../services/cross-session-stats.js';
-import { excludeTaskSessions } from '../services/thread-scope.js';
 
 /**
  * #294: クロスプロジェクト連携のループ防止パラメータ
@@ -541,7 +540,7 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
 
     // 直近 limit 件を新しい順に取得し、時系列昇順に戻す（get_conversation_history の asc+take とは異なり「直近 N 件」を狙う）
     const rows = await prisma.message.findMany({
-      where: { session: { projectId, userId: auth.userId, ...excludeTaskSessions() }, role: roleFilter },
+      where: { session: { projectId, userId: auth.userId }, role: roleFilter },
       select: { role: true, content: true, usageData: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
       take: limit,
@@ -822,7 +821,7 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
 
     // 発信元マシンのアクティブセッションの参加者をコピー（承認通知の中継用）
     const originSessionAsk = await prisma.session.findFirst({
-      where: { machineId: auth.machineId, status: 'active', AND: [{ id: { not: { startsWith: 'crossquery_' } } }, excludeTaskSessions()] },
+      where: { machineId: auth.machineId, status: 'active', id: { not: { startsWith: 'crossquery_' } } },
       orderBy: { startedAt: 'desc' },
     });
     if (originSessionAsk) {
@@ -1053,7 +1052,7 @@ export function registerDocumentApiRoutes(app: FastifyInstance) {
     // 発信元マシンのアクティブセッションの参加者を teamexec セッションにコピー
     // → 承認通知が発信元の WebUI/Discord/Telegram にも表示される
     const originSession = await prisma.session.findFirst({
-      where: { machineId: auth.machineId, status: 'active', AND: [{ id: { not: { startsWith: 'teamexec_' } } }, excludeTaskSessions()] },
+      where: { machineId: auth.machineId, status: 'active', id: { not: { startsWith: 'teamexec_' } } },
       orderBy: { startedAt: 'desc' },
     });
     if (originSession) {

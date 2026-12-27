@@ -7,7 +7,7 @@ export const TASK_OUTCOME_LABELS: Record<string, string> = {
   failed_ng: '失敗（NG）',
   failed_no_result: '失敗（結果行なし）',
   failed_error: '失敗（エラー）',
-  failed_tool: '失敗（許可外のツール）',
+  failed_config: '失敗（実行先の設定）',
   failed_timeout: '失敗（時間切れ）',
   unknown: '結果不明（中断）',
   missed: '未実行',
@@ -19,9 +19,9 @@ export function taskOutcomeLabel(outcome: string | null): string {
   return outcome ? TASK_OUTCOME_LABELS[outcome] ?? outcome : 'まだ実行していません';
 }
 
-/** 1 行 1 件の入力を許可ツールの一覧にする（空行と重複は除く） */
-export function parseAllowedToolLines(text: string): string[] {
-  return [...new Set(text.split('\n').map((line) => line.trim()).filter(Boolean))];
+/** 実行の会話を開く画面のパス */
+export function taskConversationPath(projectId: string, sessionId: string): string {
+  return `/lite?project=${encodeURIComponent(projectId)}&session=${encodeURIComponent(sessionId)}`;
 }
 
 /** 要確認（失敗・結果不明・未実行・自動停止）を上にまとめる。各グループ内の順序は変えない */

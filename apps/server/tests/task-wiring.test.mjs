@@ -1,4 +1,4 @@
-// タスク（定期実行）の配線の固定（ソース検査）。承認なしで実行する経路が増えないようにする。
+// タスク（定期実行）の配線の固定（ソース検査）。承認なしで実行を始める入口が増えないようにする。
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -14,15 +14,22 @@ const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => 
 const using = (pattern) => files(src).filter((f) => pattern.test(read(f))).sort();
 
 describe('送信の入口', () => {
-  test('server:task:run を送るのは task-dispatch.ts だけ', () => {
-    assert.deepEqual(using(/type: 'server:task:run'/), ['services/task-dispatch.ts']);
+  test('専用の実行経路は持たず、既存の execConversation を通す', () => {
+    assert.deepEqual(using(/server:task:run|agent:task:/), []);
+    assert.match(read('services/task-dispatch.ts'), /await execConversation\(/);
+  });
+
+  test('機体の設定を書き換えない', () => {
+    for (const f of ['services/task-dispatch.ts', 'services/task-scheduler.ts', 'services/task-finalize.ts', 'routes/tasks-api.ts']) {
+      assert.doesNotMatch(read(f), /prisma\.machine\.(update|upsert)|pushConfigUpdate/, f);
+    }
   });
 
   test('dispatchTaskRun を使うのはスケジューラと今すぐ実行の API だけ', () => {
     assert.deepEqual(using(/\bdispatchTaskRun\b/), ['routes/tasks-api.ts', 'services/task-dispatch.ts', 'services/task-scheduler.ts']);
   });
 
-  test('引数は実行 ID だけ（指示文や許可ツールを渡せない）', () => {
+  test('引数は実行 ID だけ（指示文を渡せない）', () => {
     assert.match(read('services/task-dispatch.ts'), /export async function dispatchTaskRun\(runId: string\)/);
   });
 
@@ -33,30 +40,25 @@ describe('送信の入口', () => {
   });
 });
 
-describe('会話の分離と無効時の安全', () => {
-  test('task_ は再起動時の会話復元から除く', () => {
-    assert.ok(read('services/turn-recovery.ts').includes(String.raw`s.id NOT LIKE 'task\\_%'`));
-  });
-
-  test('接続・タブ復元・直近の会話はタスクの会話を拾わない', () => {
-    for (const f of ['routes/api.ts', 'services/command-handler.ts', 'services/session-manager.ts', 'services/agent-manager.ts']) {
-      assert.match(read(f), /\.\.\.excludeTaskSessions\(\)/, f);
-    }
-  });
-
-  test('管理者の閲覧から他人のタスクの会話を除く', () => {
-    const org = read('routes/organization.ts');
-    assert.equal((org.match(/excludeTaskSessions\(\)/g) ?? []).length, 2);
-    assert.match(org, /session\.id\.startsWith\('task_'\)/);
-    assert.match(read('routes/api.ts'), /targetUserId === userId \? \{ userId: targetUserId \} : \{ userId: targetUserId, \.\.\.excludeTaskSessions\(\) \}/);
-  });
-
-  test('Agent からの報告の受け口は、OFF の間は DB に触れない', () => {
+describe('完了・取消・切断の受け口と無効時の安全', () => {
+  test('受け口は、OFF の間は DB に触れない', () => {
     const finalize = read('services/task-finalize.ts');
-    for (const name of ['handleTaskAck', 'handleTaskResult', 'handleTaskAgentDisconnected', 'handleTaskAgentConnected']) {
+    for (const name of ['handleTaskTurnCompleted', 'handleTaskCancelled', 'handleTaskAgentDisconnected', 'handleTaskAgentConnected']) {
       const start = finalize.indexOf(`function ${name}(`);
       const firstLine = finalize.slice(finalize.indexOf('\n', start) + 1).split('\n')[0];
       assert.match(firstLine, /if \(!isTasksEnabled\(process\.env\.DEVRELAY_TASKS\)\) return;/, name);
+    }
+  });
+
+  test('切断は再接続の猶予を過ぎてから扱う', () => {
+    const source = read('services/agent-manager.ts');
+    const body = source.slice(source.indexOf('async function handleAgentDisconnect('), source.indexOf('async function handleProjectsUpdate('));
+    assert.ok(body.indexOf('handleTaskAgentDisconnected(machineId)') > body.indexOf('setTimeout(async'));
+  });
+
+  test('タスクの会話は通常の会話として扱う', () => {
+    for (const f of ['services/thread-scope.ts', 'services/turn-recovery.ts', 'routes/api.ts', 'routes/organization.ts']) {
+      assert.doesNotMatch(read(f), /task_|excludeTaskSessions/, f);
     }
   });
 

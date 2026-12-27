@@ -3,17 +3,15 @@
  * サーバーが無効（DEVRELAY_TASKS OFF・未対応）のときはトップへ戻す。
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import {
   tasks as tasksApi,
-  sessions as sessionsApi,
   type ScheduledTaskItem,
   type ScheduledTaskRunItem,
   type ScheduledTaskForm,
   type TaskTargetOption,
 } from '../lib/api';
-import { parseAllowedToolLines, splitTasksByAttention, taskOutcomeLabel } from '../lib/task-rules';
-import { MarkdownBody } from '../components/MarkdownBody';
+import { splitTasksByAttention, taskConversationPath, taskOutcomeLabel } from '../lib/task-rules';
 
 const INPUT_CLASS = 'w-full bg-[var(--bg-base)] border border-[var(--border-color)] rounded px-2 py-1 text-sm text-[var(--text-primary)]';
 const BUTTON_CLASS = 'px-3 py-1 text-sm rounded border border-[var(--border-color)] text-[var(--text-primary)] hover:bg-[var(--bg-base)] disabled:opacity-50';
@@ -21,7 +19,7 @@ const CARD_CLASS = 'border border-[var(--border-color)] rounded-lg p-3';
 
 const EMPTY_FORM: ScheduledTaskForm = {
   name: '', description: '', prompt: '', cron: '5 9 * * *', timezone: 'Asia/Tokyo',
-  projectId: '', allowedTools: [], graceMinutes: 180, timeoutMinutes: 30,
+  projectId: '', graceMinutes: 180, timeoutMinutes: 30,
 };
 
 function formatTime(value: string | null, timezone: string): string {
@@ -37,7 +35,6 @@ function TaskForm({ task, onSaved, onCancel }: {
   onCancel: () => void;
 }) {
   const [form, setForm] = useState<ScheduledTaskForm>(task ?? EMPTY_FORM);
-  const [toolText, setToolText] = useState((task?.allowedTools ?? []).join('\n'));
   const [targets, setTargets] = useState<TaskTargetOption[]>([]);
   const [preview, setPreview] = useState<{ next: string[] } | { error: string } | null>(null);
   const [error, setError] = useState('');
@@ -65,7 +62,7 @@ function TaskForm({ task, onSaved, onCancel }: {
     try {
       const body: ScheduledTaskForm = {
         name: form.name, description: form.description, prompt: form.prompt, cron: form.cron,
-        timezone: form.timezone, projectId: form.projectId, allowedTools: parseAllowedToolLines(toolText),
+        timezone: form.timezone, projectId: form.projectId,
         graceMinutes: form.graceMinutes, timeoutMinutes: form.timeoutMinutes,
       };
       const res = task ? await tasksApi.update(task.id, body) : await tasksApi.create(body);
@@ -86,7 +83,7 @@ function TaskForm({ task, onSaved, onCancel }: {
         <input className={INPUT_CLASS} value={form.description} onChange={(e) => set('description', e.target.value)} />
       </label>
       <label className="block text-sm">指示文（結果行の指定はサーバーが足します）
-        <textarea className={INPUT_CLASS} rows={5} value={form.prompt} onChange={(e) => set('prompt', e.target.value)} />
+        <textarea className={INPUT_CLASS} rows={5} maxLength={4000} value={form.prompt} onChange={(e) => set('prompt', e.target.value)} />
       </label>
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="block text-sm">スケジュール（分 時 日 月 曜日）
@@ -113,15 +110,13 @@ function TaskForm({ task, onSaved, onCancel }: {
           ))}
         </select>
       </label>
-      <label className="block text-sm">許可ツール（1 行 1 件。指定が無ければすべて拒否）
-        <textarea
-          className={`${INPUT_CLASS} font-mono`} rows={4} value={toolText} onChange={(e) => setToolText(e.target.value)}
-          placeholder={'mcp__サーバー名__ツール名\nBash(git status *)'}
-        />
-        <span className="text-xs text-[var(--text-muted)]">
-          指定したツールだけを確認なしで実行します。Read はマシン内のどのファイルも読め、Bash だけの指定は全コマンドを許可します。
-        </span>
-      </label>
+      <div className="text-xs text-[var(--text-muted)]">
+        実行先にできるのは「全ツール自動許可」が ON の機体です。指示は確認なしで実行されます。
+        機体の「Ask無効」を ON にしておくことを勧めます（AI が質問すると、答えるまで制限時間まで止まります）。
+        {targets.find((t) => t.projectId === form.projectId)?.askEnabled && (
+          <div className="text-yellow-500">選んだ実行先の機体は「Ask無効」が OFF です。</div>
+        )}
+      </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="block text-sm">猶予（分）
           <input type="number" min={1} max={1440} className={INPUT_CLASS} value={form.graceMinutes}
@@ -143,18 +138,7 @@ function TaskForm({ task, onSaved, onCancel }: {
 
 /** 実行 1 回分 */
 function RunItem({ run, timezone }: { run: ScheduledTaskRunItem; timezone: string }) {
-  const [messages, setMessages] = useState<{ id: string; role: string; content: string }[] | null>(null);
-  const [error, setError] = useState('');
   const status = run.state === 'done' ? taskOutcomeLabel(run.outcome) : run.state === 'pending' ? '待機中' : '実行中';
-
-  const toggle = async () => {
-    if (messages) return setMessages(null);
-    try {
-      setMessages((await sessionsApi.getMessages(run.sessionId!)).messages);
-    } catch (e) {
-      setError(errorText(e));
-    }
-  };
 
   return (
     <div className={`${CARD_CLASS} text-sm space-y-1`}>
@@ -176,14 +160,9 @@ function RunItem({ run, timezone }: { run: ScheduledTaskRunItem; timezone: strin
           <pre className="whitespace-pre-wrap break-words">{run.promptSent}</pre>
         </details>
       )}
-      {run.sessionId && <button className="text-xs underline text-[var(--text-secondary)]" onClick={toggle}>{messages ? '会話を閉じる' : '会話を開く'}</button>}
-      {error && <div className="text-xs text-red-500">{error}</div>}
-      {messages?.map((m) => (
-        <div key={m.id} className="border-t border-[var(--border-color)] pt-2 break-words">
-          <div className="text-xs text-[var(--text-muted)]">{m.role === 'user' ? '指示' : 'AI'}</div>
-          <MarkdownBody text={m.content} />
-        </div>
-      ))}
+      {run.sessionId && run.projectId && (
+        <Link className="text-xs underline text-[var(--text-secondary)]" to={taskConversationPath(run.projectId, run.sessionId)}>会話を開く</Link>
+      )}
     </div>
   );
 }
@@ -233,7 +212,9 @@ function TaskDetail({ task, onChanged, onEdit, onBack }: {
         <div>実行先: {task.targetName ?? '実行先なし'}</div>
         <div>状態: {task.enabled ? '有効' : task.autoStoppedAt ? '自動停止' : '停止'}　次回: {formatTime(task.nextRunAt, task.timezone)}</div>
         <div>猶予 {task.graceMinutes} 分 / 制限時間 {task.timeoutMinutes} 分</div>
-        <div className="break-all">許可ツール: {task.allowedTools.join(', ') || 'なし（すべて拒否）'}</div>
+        {task.askEnabled && (
+          <div className="text-yellow-500">実行先の機体は「Ask無効」が OFF です。AI が質問すると時間切れになることがあります。</div>
+        )}
         <pre className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">{task.prompt}</pre>
         <div className="flex flex-wrap gap-2 pt-2">
           <button className={BUTTON_CLASS} disabled={busy || !!task.activeState} onClick={() => act(() => tasksApi.runNow(task.id))}>今すぐ実行</button>

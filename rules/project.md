@@ -3617,3 +3617,14 @@ Claude の `usageData.modelUsage`（`costUSD`・`outputTokens`）はスレッド
 - 入力例は `packages/shared/tests/fixtures/shell-command-cases.mjs` に足し、shared・linux・macos の
   テストで同じ表を使う。
 - `plan-permission.ts` は linux と macos で同一に保つ（テストで固定）。
+
+## タスク（定期実行）は専用の実行経路を持たず、既存の実行に相乗りする（2026-12-28、指示書 v0.4）
+
+- 時刻が来た指示は `execConversation()` に送る。Agent に専用の受信処理や許可ゲートを足さない
+  （ツールの承認は機体の「全ツール自動許可」に従い、OFF の機体には送らない）。
+- 成否はサーバーが `handleAiOutput()` の完了報告から読む。`turnId`（`task-<runId>`）で同じ会話の
+  人の発言と区別する。`k` は完了報告より先に届く取消の通知で記録する。
+- タスクの記録は実行中ターンの台帳を操作しない。台帳を消すと、まだ動いているターンに次の回が重なる。
+  消すのは送信に失敗したときだけ。
+- 実行の会話は通常のスレッドとして扱う（一覧・ナレッジ・管理者の閲覧の決まりに従う）。
+

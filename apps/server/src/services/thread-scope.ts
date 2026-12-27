@@ -18,11 +18,10 @@
  * - `raw_`: raw-completion（ゲーム席用の素の completion API、`POST /api/agent/raw-completion`）。
  *   Session 行は usage 記録のために作るが（実装プラン D3）、スレッド一覧に出すと「(無題)」が
  *   ゲームのコール数（試合あたり最大150）だけ増殖するため除外する。
- * - `task_`: タスク（定期実行）の実行。通常の会話と混ぜず、タスク画面の実行履歴から開く。
  * ここを増やす前に `isEphemeralSessionId` の全呼び出し元を確認すること
  * （現在: api.ts のスレッド一覧 where と session-manager.ts の touchSessionActivity の2箇所のみ）。
  */
-const EPHEMERAL_SESSION_ID_PREFIXES = ['teamexec_', 'crossquery_', 'askdesc_', 'raw_', 'task_'] as const;
+const EPHEMERAL_SESSION_ID_PREFIXES = ['teamexec_', 'crossquery_', 'askdesc_', 'raw_'] as const;
 
 /**
  * セッション ID が teamexec / crossquery / askdesc 等の一時セッション（スレッド一覧に出すべきでない）かどうかを判定する。
@@ -57,14 +56,6 @@ export function buildEphemeralSessionIdExclusion(): EphemeralSessionIdExclusion 
   return {
     NOT: { OR: EPHEMERAL_SESSION_ID_PREFIXES.map((prefix) => ({ id: { startsWith: prefix } })) },
   };
-}
-
-/**
- * タスク（定期実行）の会話を除く条件（Session の where 用）。通常の会話履歴と混ぜないため、
- * 持ち主以外に会話を見せないために使う。
- */
-export function excludeTaskSessions(): { id: { not: { startsWith: string } } } {
-  return { id: { not: { startsWith: 'task_' } } };
 }
 
 /** `buildCrossAskSessionIdFilter()` の戻り値型。Prisma の `SessionWhereInput` は import しない。 */

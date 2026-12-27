@@ -2131,7 +2131,8 @@ export interface ScheduledTaskItem {
   projectId: string;
   /** 実行先の表示名。null = 実行先なし */
   targetName: string | null;
-  allowedTools: string[];
+  /** 実行先の機体で AI の質問が有効か（注意書き用） */
+  askEnabled: boolean;
   graceMinutes: number;
   timeoutMinutes: number;
   enabled: boolean;
@@ -2155,6 +2156,7 @@ export interface ScheduledTaskRunItem {
   startedAt: string | null;
   endedAt: string | null;
   machineName: string | null;
+  projectId: string | null;
   projectName: string | null;
   sessionId: string | null;
   promptSent: string | null;
@@ -2168,7 +2170,6 @@ export interface ScheduledTaskForm {
   cron: string;
   timezone: string;
   projectId: string;
-  allowedTools: string[];
   graceMinutes: number;
   timeoutMinutes: number;
 }
@@ -2178,6 +2179,7 @@ export interface TaskTargetOption {
   label: string;
   selectable: boolean;
   reason: string | null;
+  askEnabled: boolean;
 }
 
 export const tasks = {

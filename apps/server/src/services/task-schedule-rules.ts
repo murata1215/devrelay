@@ -14,6 +14,7 @@ export const TASK_DEFAULT_TIMEOUT_MINUTES = 30;
 /** 制限時間の上限（Agent の実行時間ガード 120 分より短くする） */
 export const TASK_MAX_TIMEOUT_MINUTES = 110;
 export const TASK_MAX_GRACE_MINUTES = 24 * 60;
+export const TASK_MAX_PROMPT_LENGTH = 4000;
 /** 停止していた間の予定をさかのぼって記録する上限 */
 export const TASK_MAX_BACKFILL_SLOTS = 20;
 
@@ -81,14 +82,6 @@ export function graceDeadline(scheduledFor: Date, graceMinutes: number, nextSche
   return new Date(nextScheduled ? Math.min(byGrace, nextScheduled.getTime()) : byGrace);
 }
 
-/** 許可ツール 1 行として使える書式か（`ツール名` / `mcp__サーバー__ツール` / `Bash(コマンド *)`） */
-export function isValidAllowedTool(rule: string): boolean {
-  if (rule.length === 0 || rule.length > 200) return false;
-  if (/^Bash\([^\n()]+\)$/.test(rule)) return true;
-  if (rule.startsWith('mcp__')) return /^mcp__[A-Za-z0-9_-]+?__[A-Za-z0-9_-]+$/.test(rule);
-  return /^[A-Za-z][A-Za-z0-9]*$/.test(rule);
-}
-
 export interface TaskInput {
   name: string;
   description: string;
@@ -96,7 +89,6 @@ export interface TaskInput {
   cron: string;
   timezone: string;
   projectId: string;
-  allowedTools: string[];
   graceMinutes: number;
   timeoutMinutes: number;
 }
@@ -113,19 +105,14 @@ export function checkTaskInput(raw: Record<string, unknown>, now: Date): TaskInp
   const description = text(raw.description);
   if (description.length > 500) return fail('説明は 500 文字以内にしてください');
   const prompt = text(raw.prompt);
-  if (!prompt || prompt.length > 8000) return fail('指示文は 1〜8000 文字で入力してください');
+  // `e,指示文` と同じ上限
+  if (!prompt || prompt.length > TASK_MAX_PROMPT_LENGTH) return fail(`指示文は 1〜${TASK_MAX_PROMPT_LENGTH} 文字で入力してください`);
   const timezone = text(raw.timezone) || TASK_DEFAULT_TIMEZONE;
   const cron = text(raw.cron).split(/\s+/).join(' ');
   const cronCheck = checkCron(cron, timezone, now, 1);
   if (!cronCheck.ok) return fail(cronCheck.error);
   const projectId = text(raw.projectId);
   if (!projectId) return fail('実行先を選んでください');
-
-  const rawTools = raw.allowedTools ?? [];
-  if (!Array.isArray(rawTools) || rawTools.length > 50) return fail('許可ツールは 50 件以内の一覧で指定してください');
-  const allowedTools = [...new Set(rawTools.map(text).filter(Boolean))];
-  const bad = allowedTools.find((t) => !isValidAllowedTool(t));
-  if (bad) return fail(`許可ツールの書式が正しくありません: ${bad}`);
 
   const integer = (v: unknown, fallback: number, max: number) => {
     const n = v === undefined || v === null || v === '' ? fallback : Number(v);
@@ -138,7 +125,7 @@ export function checkTaskInput(raw: Record<string, unknown>, now: Date): TaskInp
 
   return {
     ok: true,
-    value: { name, description, prompt, cron, timezone, projectId, allowedTools, graceMinutes, timeoutMinutes },
+    value: { name, description, prompt, cron, timezone, projectId, graceMinutes, timeoutMinutes },
   };
 }
 
@@ -146,23 +133,24 @@ export interface TaskTargetState {
   /** Project.defaultAi */
   defaultAi: string;
   terminalMode: boolean;
-  sandboxEnabled: boolean;
   connected: boolean;
   outdated: boolean;
-  hasTaskCapability: boolean;
-  claudeAvailable: boolean;
+  /** このマシンで `defaultAi` が使えるか（接続中でないと分からない） */
+  aiAvailable: boolean;
 }
 
 /**
  * 実行先として使えない理由。使えるなら null。
- * Agent の申告（capability・使える AI）は接続中でないと分からないため、`offline` は別扱いにする。
+ * Agent の申告は接続中でないと分からないため、`offline` は別扱いにする。
+ * 「全ツール自動許可」は送信の直前に別に確かめる（結果の区分が違うため）。
  */
 export function taskTargetProblem(t: TaskTargetState): string | null {
-  if (t.defaultAi !== 'claude') return 'このプロジェクトの AI が Claude ではありません';
-  if (t.terminalMode) return '端末モードのプロジェクトは使えません';
-  if (t.sandboxEnabled) return 'Sandbox のプロジェクトは使えません';
+  // Claude の端末モードは長い返答が要約・切り詰めに置き換わり、結果行が消える
+  if (t.terminalMode && t.defaultAi === 'claude') return '端末モードの Claude のプロジェクトは使えません';
   if (!t.connected) return 'offline';
-  if (t.outdated || !t.hasTaskCapability) return 'Agent がタスクに対応していません（u で更新してください）';
-  if (!t.claudeAvailable) return 'このマシンで Claude が使えません';
+  if (t.outdated) return 'Agent の更新が必要です（u で更新してください）';
+  if (!t.aiAvailable) return `このマシンで ${t.defaultAi} が使えません`;
   return null;
 }
+
+export const TASK_PERMISSION_PROBLEM = '実行先の機体の「全ツール自動許可」が OFF です';

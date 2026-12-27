@@ -86,7 +86,7 @@ import {
   isTestflightEnabled,
 } from './testflight-manager.js';
 import { evaluateProjectOwnership } from './thread-api-guard.js';
-import { buildEphemeralSessionIdExclusion, excludeTaskSessions } from './thread-scope.js';
+import { buildEphemeralSessionIdExclusion } from './thread-scope.js';
 import { runCrossProjectAsk } from './cross-ask-runner.js';
 import { isProjectAiEnabled, decideNewThreadAi, decideAiSwitchScope } from './project-ai-rules.js';
 import { isProjectModelEnabled, decideScopedModel, resolvePinValue } from './project-model-rules.js';
@@ -695,8 +695,6 @@ export async function handleProjectConnect(
           userId: user.id,
           projectId: project.id,
           machineId: project.machineId,
-          // タスク（定期実行）の会話には接続しない
-          ...excludeTaskSessions(),
         },
         orderBy: { startedAt: 'desc' },
       });

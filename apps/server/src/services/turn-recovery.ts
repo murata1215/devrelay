@@ -45,8 +45,6 @@ export async function findInFlightCandidates(): Promise<InFlightCandidate[]> {
   const rows = await prisma.$queryRaw<Array<{ id: string; machineId: string }>>`
     SELECT s.id, s."machineId" FROM "Session" s
     WHERE s.status = 'active'
-    -- タスク（定期実行）は通常の会話として復元しない（task-scheduler が起動時に結果不明にする）
-    AND s.id NOT LIKE 'task\\_%'
     AND EXISTS (
       SELECT 1 FROM "Message" lm
       WHERE lm."sessionId" = s.id

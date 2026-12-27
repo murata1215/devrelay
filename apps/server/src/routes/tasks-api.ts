@@ -16,15 +16,16 @@ import {
   nextRunAfter,
   taskTargetProblem,
   TASK_DEFAULT_TIMEZONE,
+  TASK_PERMISSION_PROBLEM,
   type TaskInput,
 } from '../services/task-schedule-rules.js';
-import { dispatchTaskRun, readTargetState } from '../services/task-dispatch.js';
-import { finalizeTaskRun } from '../services/task-finalize.js';
+import { dispatchTaskRun, isAgentOpen, readTargetState } from '../services/task-dispatch.js';
+import { finalizeTaskRun, flushMissedNotifications } from '../services/task-finalize.js';
 
 /** 一覧の上にまとめる結果 */
 const ATTENTION_PREFIXES = ['failed_', 'unknown', 'missed'];
 const EDITABLE_FIELDS = [
-  'name', 'description', 'prompt', 'cron', 'timezone', 'projectId', 'allowedTools', 'graceMinutes', 'timeoutMinutes',
+  'name', 'description', 'prompt', 'cron', 'timezone', 'projectId', 'graceMinutes', 'timeoutMinutes',
 ] as const;
 
 let tablesReady = false;
@@ -58,10 +59,19 @@ function findOwnTask(userId: string, id: string) {
 async function checkTarget(userId: string, projectId: string): Promise<string | null> {
   const project = await prisma.project.findFirst({
     where: { id: projectId, deletedAt: null, machine: { userId, deletedAt: null } },
+    include: { machine: true },
   });
   if (!project) return '実行先が見つかりません';
+  return targetProblem(project);
+}
+
+/** 登録時に使えない理由。オフラインは登録できる（送信の時に確かめ直す） */
+function targetProblem(
+  project: { machineId: string; defaultAi: string; terminalMode: boolean; machine: { skipPermissions: boolean } },
+): string | null {
+  if (!project.machine.skipPermissions) return TASK_PERMISSION_PROBLEM;
   const problem = taskTargetProblem(readTargetState(project, project.machineId));
-  return problem === 'offline' ? '実行先がオフラインです。対応を確認できるオンライン中に登録してください' : problem;
+  return problem === 'offline' ? null : problem;
 }
 
 type TaskRow = NonNullable<Awaited<ReturnType<typeof findOwnTask>>>;
@@ -88,7 +98,8 @@ async function describeTask(task: TaskRow) {
     timezone: task.timezone,
     projectId: task.projectId,
     targetName: targetMissing ? null : `${project.machine.displayName ?? project.machine.name} / ${project.displayName ?? project.name}`,
-    allowedTools: task.allowedTools as string[],
+    // 質問が出ると答える人がいないまま時間切れになるので、画面で注意を出す
+    askEnabled: !targetMissing && !project.machine.disableAsk,
     graceMinutes: task.graceMinutes,
     timeoutMinutes: task.timeoutMinutes,
     enabled: task.enabled,
@@ -136,12 +147,13 @@ export async function tasksApiRoutes(app: FastifyInstance) {
       });
       return {
         targets: projects.map((p) => {
-          const problem = taskTargetProblem(readTargetState(p, p.machineId));
+          const problem = targetProblem(p);
           return {
             projectId: p.id,
             label: `${p.machine.displayName ?? p.machine.name} / ${p.displayName ?? p.name}`,
             selectable: problem === null,
-            reason: problem === 'offline' ? 'オフライン' : problem,
+            reason: problem ?? (isAgentOpen(p.machineId) ? null : 'オフライン'),
+            askEnabled: !p.machine.disableAsk,
           };
         }),
       };
@@ -265,6 +277,7 @@ export async function tasksApiRoutes(app: FastifyInstance) {
       });
       if (!run) return reply.status(409).send({ error: 'このタスクは実行中です' });
       const result = await dispatchTaskRun(run.id);
+      await flushMissedNotifications();
       return { runId: run.id, result };
     });
   });
