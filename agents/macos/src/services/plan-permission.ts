@@ -233,7 +233,6 @@ interface BashPolicy {
   readonlyBashCommands: string[];
   writeBashCommands: string[];
   allowBacklogSkill: boolean;
-  applyArgumentRules: boolean;
   homeDir: string | undefined;
 }
 
@@ -291,13 +290,11 @@ function decideBashWords(words: ShellWord[], text: string, policy: BashPolicy): 
     || (policy.allowedTools ?? []).some((rule) => matchesBashRuleByTokens(rule, tokens));
   if (!allowed) return notAllowed(`許可コマンド一覧にない: ${tokens[0]}`);
 
-  if (policy.applyArgumentRules) {
-    const checked = checkCommandArguments(words);
-    if (!checked.ok) return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: checked.reason };
-    for (const inner of checked.nested) {
-      const decision = decideBashWords(inner, text, policy);
-      if (decision.behavior === 'deny') return decision;
-    }
+  const checked = checkCommandArguments(words);
+  if (!checked.ok) return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: checked.reason };
+  for (const inner of checked.nested) {
+    const decision = decideBashWords(inner, text, policy);
+    if (decision.behavior === 'deny') return decision;
   }
   return { behavior: 'allow' };
 }
@@ -314,14 +311,12 @@ export function decideBashCommand(params: {
   allowedTools?: string[];
   readonlyBashCommands: string[];
   writeBashCommands: string[];
-  /** Backlog スキルを許可リスト外でも通すか（既定 true。タスク実行・共用調査は false） */
+  /** Backlog スキルを許可リスト外でも通すか（既定 true。共用調査は false） */
   allowBacklogSkill?: boolean;
-  /** 許可したコマンドの引数も調べるか（既定 true。持ち主がコマンドを指定するタスクは false） */
-  applyArgumentRules?: boolean;
   /** Backlog スキルを認めるホームディレクトリ */
   homeDir?: string;
 }): PlanPermissionDecision {
-  const { command, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill = true, applyArgumentRules = true, homeDir } = params;
+  const { command, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill = true, homeDir } = params;
 
   if (hasCommandSubstitution(command)) {
     return {
@@ -339,7 +334,7 @@ export function decideBashCommand(params: {
     return { behavior: 'deny', reason: 'planPolicy:notInAllowlist', detail: '空のコマンドです' };
   }
 
-  const policy: BashPolicy = { allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill, applyArgumentRules, homeDir };
+  const policy: BashPolicy = { allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill, homeDir };
   const decisions = parsed.commands.map((c) => decideSingleBashCommand(c, policy));
   if (decisions.length === 1) {
     return decisions[0];

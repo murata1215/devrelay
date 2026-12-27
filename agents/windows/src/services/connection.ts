@@ -280,7 +280,7 @@ export async function connectToServer(config: AgentConfig, projects: Project[]) 
           // 実際には plan-gate-hook 未申告の時点でクロスユーザー ask 自体が成立しないため到達しないが、
           // DEVRELAY_PLAN_GATE_CAPABILITY=0 等でそちらのチェックだけが無効化された場合の保険として、
           // 明示的に除外しておく。
-          capabilities: AGENT_CAPABILITIES.filter((c) => c !== 'raw-completion' && c !== 'plan-gate-hook' && c !== 'thread-handover' && c !== 'thread-handover-make' && c !== 'cross-ask-shared-investigation' && c !== 'cross-ask-shared-investigation-strict' && c !== 'task-run'),
+          capabilities: AGENT_CAPABILITIES.filter((c) => c !== 'raw-completion' && c !== 'plan-gate-hook' && c !== 'thread-handover' && c !== 'thread-handover-make' && c !== 'cross-ask-shared-investigation' && c !== 'cross-ask-shared-investigation-strict'),
         },
       });
 

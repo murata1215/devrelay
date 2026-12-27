@@ -1,4 +1,4 @@
-// プランモード・タスク・自動承認の Bash 判定と、その配線のテスト。`pnpm build` 後の dist を読む。
+// プランモード・自動承認の Bash 判定と、その配線のテスト。`pnpm build` 後の dist を読む。
 // ここに書くコマンドは判定関数に文字列として渡すだけで、実行しない。
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,7 +9,6 @@ import {
   isBashAutoApprovedByRules,
   tokenizeSegment,
 } from '../dist/services/plan-permission.js';
-import { decideTaskToolPermission } from '../dist/services/task-run-rules.js';
 import {
   ALLOWED, READONLY, WRITE, DENY_SYNTAX, DENY_ARGUMENTS, ALLOW,
 } from '../../../packages/shared/tests/fixtures/shell-command-cases.mjs';
@@ -30,25 +29,6 @@ describe('プランモード', () => {
 
   test('許可し続ける入力', () => {
     for (const command of ALLOW) assert.equal(plan(command), 'allow', JSON.stringify(command));
-  });
-});
-
-describe('タスクのゲート', () => {
-  const rules = ['Bash(ls)', 'Bash(ls *)', 'Bash(sort *)', 'Bash(git diff *)'];
-  const task = (command) => decideTaskToolPermission('Bash', { command }, rules).allow;
-
-  test('構文で拒否する入力はすべて拒否する', () => {
-    for (const command of DENY_SYNTAX) assert.equal(task(command), false, JSON.stringify(command));
-  });
-
-  test('持ち主が指定したコマンドには引数の判定を適用しない', () => {
-    assert.equal(task('sort -o f f'), true);
-    assert.equal(task('git diff --output=f'), true);
-    assert.equal(task('ls >/dev/null 2>&1'), true);
-  });
-
-  test('バックグラウンド実行と環境変数の指定は使えない', () => {
-    for (const command of ['ls & ls', 'LANG=C ls', 'export LANG=C; ls', 'ls\nls', 'ls # a']) assert.equal(task(command), false, JSON.stringify(command));
   });
 });
 
@@ -106,14 +86,14 @@ describe('配線', () => {
 
 describe('Agent 間のずれ防止', () => {
   test('linux と macos の判定ファイルは同一', () => {
-    for (const file of ['plan-permission.ts', 'task-run-rules.ts']) {
+    for (const file of ['plan-permission.ts']) {
       assert.equal(read(`../../linux/src/services/${file}`), read(`../../macos/src/services/${file}`), file);
     }
   });
 
   test('Electron 版は Bash を判定できないため、関係する capability を申告しない', () => {
     const connection = read('../../windows/src/services/connection.ts');
-    for (const capability of ['plan-gate-hook', 'cross-ask-shared-investigation', 'cross-ask-shared-investigation-strict', 'task-run']) {
+    for (const capability of ['plan-gate-hook', 'cross-ask-shared-investigation', 'cross-ask-shared-investigation-strict']) {
       assert.ok(connection.includes(`c !== '${capability}'`), capability);
     }
   });

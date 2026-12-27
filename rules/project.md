@@ -3616,5 +3616,4 @@ Claude の `usageData.modelUsage`（`costUSD`・`outputTokens`）はスレッド
   できないかを確認し、必要なら `checkCommandArguments()` に足す。
 - 入力例は `packages/shared/tests/fixtures/shell-command-cases.mjs` に足し、shared・linux・macos の
   テストで同じ表を使う。
-- `plan-permission.ts` と `task-run-rules.ts` は linux と macos で同一に保つ（テストで固定）。
-- タスクは持ち主が指定したコマンドを実行するため、引数の判定を適用しない。
+- `plan-permission.ts` は linux と macos で同一に保つ（テストで固定）。
