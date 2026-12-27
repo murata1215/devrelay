@@ -57,6 +57,7 @@ export function Layout({ children }: LayoutProps) {
     { name: t('nav.devReports'), href: '/dev-reports' },
     { name: t('nav.projects'), href: '/projects' },
     ...(user?.isSystemAdmin ? [{ name: t('nav.sites'), href: '/sites' }] : []),
+    ...(user?.isSystemAdmin ? [{ name: t('nav.features'), href: '/features' }] : []),
     { name: t('nav.settings'), href: '/settings' },
     { name: t('nav.liteUi'), href: '/lite' },
     { name: t('nav.portal'), href: '/portal' },

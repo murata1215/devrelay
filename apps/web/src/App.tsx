@@ -18,6 +18,7 @@ import { ChatPage } from './pages/ChatPage';
 import { DevReportsPage } from './pages/DevReportsPage';
 import { TeamPage } from './pages/TeamPage';
 import { SitesPage } from './pages/SitesPage';
+import { FeaturesPage } from './pages/FeaturesPage';
 import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { LitePage } from './pages/LitePage';
 import { PortalPage } from './pages/PortalPage';
@@ -65,6 +66,7 @@ function ProtectedContent() {
             <Route path="/dev-reports" element={<DevReportsPage />} />
             <Route path="/machines" element={<MachinesPage />} />
             <Route path="/sites" element={<SitesPage />} />
+            <Route path="/features" element={<FeaturesPage />} />
             <Route path="/team" element={<TeamPage />} />
             <Route path="/projects" element={<ProjectsPage />} />
             <Route path="/settings" element={<SettingsPage />} />

@@ -22,6 +22,7 @@ import { initFcm } from './services/fcm-service.js';
 import { startAutoUpdateSweep } from './services/auto-updater.js';
 import { startCapabilitySweep } from './services/capability-sweep.js';
 import { sitesApiRoutes } from './routes/sites-api.js';
+import { featuresApiRoutes } from './routes/features-api.js';
 import { knowledgeApiRoutes } from './routes/knowledge-api.js';
 import { knowledgeAdminApiRoutes } from './routes/knowledge-admin-api.js';
 import { usageApiRoutes, usagePublicRoutes } from './routes/usage-api.js';
@@ -317,6 +318,7 @@ async function main() {
   registerAgentDocumentApiRoutes(app);  // エージェントドキュメント CRUD API（WebUI 認証）
   registerRawCompletionRoutes(app);  // raw-completion（ゲーム席用の素の completion API、マシントークン認証）
   await app.register(sitesApiRoutes);  // DevRelay Sites Phase 1-A: 公開 site 一覧・ヘルス（管理者限定・read-only）
+  await app.register(featuresApiRoutes);  // 機能一覧と要否判断（システム管理者限定）
   await app.register(knowledgeApiRoutes);  // 高辻ナレッジ サイクル1: 会話ターンのハイブリッド検索 API
   await app.register(knowledgeAdminApiRoutes);  // 高辻ナレッジ サイクル2: 人の権限・案件/スレッドの機密度・スレッド閲覧 API
   await app.register(usageApiRoutes);  // Usage: 人別・グループ別・案件別のコスト集計（ログイン必須）

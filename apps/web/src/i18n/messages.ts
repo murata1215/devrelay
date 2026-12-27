@@ -42,6 +42,7 @@ export const messages = {
   'nav.settingsMenu': { en: 'Settings menu', ja: '設定メニュー' },
   'nav.liteUi': { en: 'Lite UI', ja: 'Lite UI' },
   'nav.sites': { en: 'Sites', ja: 'サイト' },
+  'nav.features': { en: 'Features', ja: '機能一覧' },
   'nav.portal': { en: 'Portal / Manuals', ja: 'ポータル・マニュアル' },
   'nav.toPortal': { en: 'Go to the portal', ja: 'ポータルへ' },
   'nav.portalNewsUnseen': { en: "What's new — there are new updates (go to the portal)", ja: '更新情報に新着があります（ポータルへ）' },

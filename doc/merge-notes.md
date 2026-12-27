@@ -37,6 +37,15 @@ DB 変更台帳そのものの規約は `doc/db-changes.md`。
 
 ---
 
+## 2026-12-26 取り込み（機能一覧画面）
+
+- `/features`（システム管理者のみ、`DEVRELAY_SYSTEM_ADMIN_EMAILS`）が増える。既存機能の挙動は変わらない
+- DB 適用なし、Agent の `u` 不要。サーバー再起動のみ
+- **会社側独自の画面・コマンド・MCP ツール・スキル・`DEVRELAY_*` は `services/feature-catalog.ts` に追記が必要**
+  （未追記だと `tests/feature-catalog.test.mjs` が失敗する）
+
+---
+
 ## 2026-12-08 取り込み（脆弱性診断対応）
 
 - **DB 変更なし・Agent `u` 不要**

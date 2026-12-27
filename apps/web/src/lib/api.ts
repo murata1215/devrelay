@@ -2079,3 +2079,40 @@ export const portal = {
     return request('DELETE', `/portal/todos/${encodeURIComponent(id)}`);
   },
 };
+
+// 機能一覧（システム管理者限定）
+export type FeatureDecisionValue = 'keep' | 'drop' | 'hold';
+
+export interface FeatureDecision {
+  decision: FeatureDecisionValue | null;
+  memo: string;
+  updatedAt: string;
+}
+
+export interface FeatureRow {
+  id: string;
+  category: string;
+  name: string;
+  description: string;
+  screens?: string[];
+  commandLabel?: string;
+  mcpTools?: string[];
+  skills?: string[];
+  env?: string[];
+  settingKeys?: string[];
+  usage: { recent: number | null; total: number; lastAt: string | null; label: string } | null;
+  usageError: boolean;
+  state: { status: 'on' | 'off' | 'always'; note?: string };
+}
+
+export const features = {
+  async list(): Promise<{ features: FeatureRow[]; decisions: Record<string, FeatureDecision>; windowDays: number }> {
+    return request('GET', '/features');
+  },
+  async saveDecision(
+    id: string,
+    patch: { decision?: FeatureDecisionValue | null; memo?: string },
+  ): Promise<{ decision: FeatureDecision | null }> {
+    return request('PUT', `/features/${encodeURIComponent(id)}/decision`, patch);
+  },
+};

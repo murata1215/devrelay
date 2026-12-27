@@ -105,6 +105,8 @@ export const SettingKeys = {
    *  （'openai' | 'anthropic' | 'gemini' | 'none'）。未設定時は `BUILD_SUMMARY_PROVIDER` を流用する
    *  （`getApiKeyForOrgSummary` と同じフォールバック方式）。 */
   REPLY_SUMMARY_PROVIDER: 'reply_summary_provider',
+  /** 機能一覧（/features）の要否判断とメモ（JSON） */
+  FEATURE_DECISIONS: 'feature_decisions',
 } as const;
 
 export type SettingKey = typeof SettingKeys[keyof typeof SettingKeys];

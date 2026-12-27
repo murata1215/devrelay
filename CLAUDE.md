@@ -59,6 +59,12 @@ cd /opt/devrelay && pnpm restart:server
   `cd` 無しで `pnpm --filter …` とだけ案内し、ユーザーが別ディレクトリ（ホーム等）で実行して
   「No projects matched the filters」のまま exit 0 で素通りした事故の再発防止）
 
+## 機能一覧への登録
+
+画面・チャットコマンド・MCP ツール・配布スキル・サーバーの `DEVRELAY_*` を追加・削除したら、
+`apps/server/src/services/feature-catalog.ts`（`/features` 画面の定義）も同じコミットで更新する
+（載せ忘れは `apps/server/tests/feature-catalog.test.mjs` が失敗にする）。
+
 ## DB スキーマ変更時の必須手順（サイクルM1、2026-11-12）
 
 `prisma migrate dev` / `migrate deploy` / `db push` は使わない（`db push` は pgvector の
