@@ -9,6 +9,7 @@ import {
   shouldBypassProxy,
 } from '@devrelay/shared';
 import type {
+  TaskRunPayload,
   AgentMessage,
   ServerToAgentMessage,
   Project,
@@ -46,6 +47,7 @@ import { startAiSession, sendPromptToAi, stopAiSession, cancelAiSession, resolve
 import { writeFileAtomic } from './atomic-write.js';
 import { writeVbsFile, writePs1File } from './win-script-file.js';
 import { decideAgentUpdateAction } from './update-guard-rules.js';
+import { runTask, getRunningTaskRunIds } from './task-runner.js';
 import { decideOutboxAction, trimOutbox, type OutboxEntry } from './outbox-rules.js';
 import { buildFixCrontabCommand } from './crontab-fix-rules.js';
 import { prependBinDir } from './node-bin-path.js';
@@ -418,6 +420,7 @@ export async function connectToServer(config: AgentConfig, projects: Project[]) 
           managementInfo: generateManagementInfo(),
           projectsDirs: config.projectsDirs,
           protocolVersion: PROTOCOL_VERSION,
+          runningTaskRunIds: getRunningTaskRunIds(),
           // サイクルSB-1b: 'sandbox-host' は実行時に process.platform === 'win32' のときだけ加える
           // （agents/linux パッケージは Linux でも動くため、固定リストでは表現できない）。
           capabilities: shouldDeclareSandboxHostCapability(process.platform)
@@ -577,6 +580,10 @@ function handleServerMessage(message: ServerToAgentMessage, config: AgentConfig)
         }
         ws?.close();
       }
+      break;
+
+    case 'server:task:run':
+      void handleTaskRun(message.payload);
       break;
 
     case 'server:session:start':
@@ -829,6 +836,45 @@ async function handleHandoverApply(payload: HandoverApplyPayload): Promise<void>
       payload: { machineId: currentConfig.machineId, requestId: payload.requestId, ok: false, error: (err as Error).message },
     });
   }
+}
+
+/**
+ * タスク（定期実行）の受信ハンドラ。承認カードも質問も出さず、指定ツールだけを許可して実行する。
+ * 実行本体は `task-runner.ts`。結果は `agent:task:result` で返す。
+ */
+async function handleTaskRun(payload: TaskRunPayload) {
+  const config = currentConfig;
+  if (!config) return;
+  const machineId = () => currentMachineId || config.machineId;
+  console.log(`⏰ Task run received: ${payload.runId}`);
+  await runTask(payload, {
+    isClaudeAvailable: () => getAvailableAiTools(config).includes('claude'),
+    projectExists: async (path) => {
+      try {
+        return (await stat(path)).isDirectory();
+      } catch {
+        return false;
+      }
+    },
+    runAi: (task, signal, onMessage) => sendPromptToAi(
+      task.sessionId,
+      task.prompt,
+      task.projectPath,
+      'claude',
+      uuidv4(),
+      config,
+      (output, isComplete) => onMessage(output, isComplete),
+      {
+        taskGate: { allowedTools: task.allowedTools, signal },
+        model: task.model,
+        forceNewSession: true,
+        persistProjectState: false,
+        disableAsk: true,
+      },
+    ),
+    sendAck: (ack) => sendMessage({ type: 'agent:task:ack', payload: { ...ack, machineId: machineId() } }),
+    sendResult: (result) => sendMessage({ type: 'agent:task:result', payload: { ...result, machineId: machineId() } }),
+  });
 }
 
 /**

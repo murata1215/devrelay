@@ -2116,3 +2116,101 @@ export const features = {
     return request('PUT', `/features/${encodeURIComponent(id)}/decision`, patch);
   },
 };
+
+// ---------------------------------------------------------------------------
+// タスク（定期実行）
+// ---------------------------------------------------------------------------
+
+export interface ScheduledTaskItem {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+  cron: string;
+  timezone: string;
+  projectId: string;
+  /** 実行先の表示名。null = 実行先なし */
+  targetName: string | null;
+  allowedTools: string[];
+  graceMinutes: number;
+  timeoutMinutes: number;
+  enabled: boolean;
+  autoStoppedAt: string | null;
+  nextRunAt: string | null;
+  activeState: 'waiting' | 'running' | null;
+  activeReason: string | null;
+  lastOutcome: string | null;
+  lastRunAt: string | null;
+  needsAttention: boolean;
+}
+
+export interface ScheduledTaskRunItem {
+  id: string;
+  scheduledFor: string;
+  trigger: 'schedule' | 'manual';
+  state: 'pending' | 'sending' | 'running' | 'done';
+  outcome: string | null;
+  reason: string | null;
+  sentAt: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  machineName: string | null;
+  projectName: string | null;
+  sessionId: string | null;
+  promptSent: string | null;
+  responseHead: string | null;
+}
+
+export interface ScheduledTaskForm {
+  name: string;
+  description: string;
+  prompt: string;
+  cron: string;
+  timezone: string;
+  projectId: string;
+  allowedTools: string[];
+  graceMinutes: number;
+  timeoutMinutes: number;
+}
+
+export interface TaskTargetOption {
+  projectId: string;
+  label: string;
+  selectable: boolean;
+  reason: string | null;
+}
+
+export const tasks = {
+  /** 機能が使えるか。旧サーバー（404）や通信失敗は「使えない」扱い */
+  async isEnabled(): Promise<boolean> {
+    try {
+      return (await request<{ enabled: boolean }>('GET', '/tasks/status')).enabled === true;
+    } catch {
+      return false;
+    }
+  },
+  list(): Promise<{ tasks: ScheduledTaskItem[] }> {
+    return request('GET', '/tasks');
+  },
+  targets(): Promise<{ targets: TaskTargetOption[] }> {
+    return request('GET', '/tasks/targets');
+  },
+  preview(cron: string, timezone: string): Promise<{ next: string[] }> {
+    return request('POST', '/tasks/preview', { cron, timezone });
+  },
+  create(form: ScheduledTaskForm): Promise<{ task: ScheduledTaskItem }> {
+    return request('POST', '/tasks', form);
+  },
+  update(id: string, patch: Partial<ScheduledTaskForm> & { enabled?: boolean }): Promise<{ task: ScheduledTaskItem }> {
+    return request('PATCH', `/tasks/${id}`, patch);
+  },
+  remove(id: string): Promise<{ ok: boolean }> {
+    return request('DELETE', `/tasks/${id}`);
+  },
+  runNow(id: string): Promise<{ runId: string; result: string }> {
+    return request('POST', `/tasks/${id}/run`);
+  },
+  runs(id: string): Promise<{ runs: ScheduledTaskRunItem[] }> {
+    return request('GET', `/tasks/${id}/runs`);
+  },
+};

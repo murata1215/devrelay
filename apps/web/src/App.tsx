@@ -25,6 +25,7 @@ import { PortalPage } from './pages/PortalPage';
 import { PortalDocsPage } from './pages/PortalDocsPage';
 import { PortalNewsPage } from './pages/PortalNewsPage';
 import { UsagePage } from './pages/UsagePage';
+import { TasksPage } from './pages/TasksPage';
 import { UsageSignagePage } from './pages/UsageSignagePage';
 import { ResponseSharePage } from './pages/ResponseSharePage';
 import { NotificationBanner } from './components/NotificationBanner';
@@ -63,6 +64,7 @@ function ProtectedContent() {
             <Route path="/knowledge" element={<KnowledgePage />} />
             <Route path="/activity" element={<MemberActivityPage />} />
             <Route path="/usage" element={<UsagePage />} />
+            <Route path="/tasks" element={<TasksPage />} />
             <Route path="/dev-reports" element={<DevReportsPage />} />
             <Route path="/machines" element={<MachinesPage />} />
             <Route path="/sites" element={<SitesPage />} />

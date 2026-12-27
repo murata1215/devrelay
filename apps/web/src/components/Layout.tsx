@@ -4,7 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { ThemeSwatchButton } from './ThemeSwatchIcon';
 import { PortalNewsButton } from './PortalNewsButton';
-import { org as orgApi } from '../lib/api';
+import { org as orgApi, tasks as tasksApi } from '../lib/api';
 import { isNotificationSoundEnabled, setNotificationSoundEnabled } from '../utils/notification-sound';
 import { useLanguage } from '../contexts/LanguageContext';
 import { openManagerInNewTab } from '../lib/managerRedirect';
@@ -24,6 +24,12 @@ export function Layout({ children }: LayoutProps) {
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
 
+  // タスク（定期実行）の入口は、サーバーが有効と答えたときだけ出す（旧サーバー・OFF では出さない）
+  const [tasksEnabled, setTasksEnabled] = useState(false);
+  useEffect(() => {
+    void tasksApi.isEnabled().then(setTasksEnabled);
+  }, [user?.id]);
+
   /** 通知音のオン/オフを切り替える */
   const toggleSound = () => {
     const next = !soundEnabled;
@@ -37,6 +43,7 @@ export function Layout({ children }: LayoutProps) {
   // ヘッダーに常時表示する主要ナビ
   const navigation = [
     { name: t('nav.chat'), href: '/chat' },
+    ...(tasksEnabled ? [{ name: t('nav.tasks'), href: '/tasks' }] : []),
     // ダッシュボード・活動は歯車メニューへ移動（ヘッダー整理、2026-11-21 ユーザー決定）
     { name: t('nav.conversations'), href: '/conversations' },
     { name: t('nav.knowledge'), href: '/knowledge' },

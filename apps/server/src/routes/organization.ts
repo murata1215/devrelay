@@ -29,6 +29,7 @@ import {
   isOrgFeatureControlEnabled,
   type OrgFeatureDefaults,
 } from '../services/org-feature-defaults.js';
+import { excludeTaskSessions } from '../services/thread-scope.js';
 
 /**
  * エンタープライズモード（組織）API。
@@ -969,7 +970,8 @@ export async function organizationRoutes(app: FastifyInstance) {
       if (!isNaN(d.getTime())) startedAtFilter.lte = d;
     }
 
-    const where: any = { userId: targetUserId };
+    // タスク（定期実行）の会話は持ち主だけが読める
+    const where: any = { userId: targetUserId, ...(viewerUserId === targetUserId ? {} : excludeTaskSessions()) };
     if (startedAtFilter.gte || startedAtFilter.lte) {
       where.startedAt = startedAtFilter;
     }
@@ -1055,7 +1057,10 @@ export async function organizationRoutes(app: FastifyInstance) {
 
     // 対象セッション取得（対象ユーザーのもの・未要約優先）
     const sessions = await prisma.session.findMany({
-      where: { id: { in: sessionIds }, userId: targetUserId },
+      where: {
+        userId: targetUserId,
+        AND: [{ id: { in: sessionIds } }, ...(viewerUserId === targetUserId ? [] : [excludeTaskSessions()])],
+      },
       select: {
         id: true,
         summary: true,
@@ -1137,7 +1142,8 @@ export async function organizationRoutes(app: FastifyInstance) {
         machine: { select: { name: true, displayName: true } },
       },
     });
-    if (!session) {
+    // タスク（定期実行）の会話は持ち主以外には存在しないのと同じ扱い
+    if (!session || (session.userId !== viewerUserId && session.id.startsWith('task_'))) {
       return reply.status(404).send({ error: 'セッションが見つかりません' });
     }
 

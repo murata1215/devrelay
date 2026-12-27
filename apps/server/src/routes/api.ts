@@ -17,7 +17,7 @@ import { switchChatToThread } from '../services/command-handler.js';
 import { evaluateProjectOwnership, evaluateSessionOwnership, evaluateThreadCreate, evaluateThreadSwitch } from '../services/thread-api-guard.js';
 import { validateThreadTitle } from '../services/thread-title.js';
 import { buildSessionInfoPayload, sortThreadsDesc } from '../services/thread-routing.js';
-import { buildEphemeralSessionIdExclusion } from '../services/thread-scope.js';
+import { buildEphemeralSessionIdExclusion, excludeTaskSessions } from '../services/thread-scope.js';
 import { buildEmptyEndedThreadExclusion, isHideEmptyEndedEnabled } from '../services/thread-list-filter.js';
 import { stripAiNoise, pickFirstLabelUserMessage } from '../services/thread-label-source.js';
 import { resolveStoredDeliveryContent } from '../services/response-split.js';
@@ -1254,7 +1254,8 @@ export async function apiRoutes(app: FastifyInstance) {
     }
 
     // カーソル条件: before が指定されていれば、そのメッセージより古いものを取得
-    const whereClause: any = { session: { projectId, userId } };
+    // タスク（定期実行）の会話はタスク画面の実行履歴から開く（通常の履歴に混ぜない）
+    const whereClause: any = { session: { projectId, userId, ...excludeTaskSessions() } };
     if (before) {
       const cursorMsg = await prisma.message.findUnique({
         where: { id: before },
@@ -2066,7 +2067,8 @@ export async function apiRoutes(app: FastifyInstance) {
 
     // アクティブセッションをプロジェクトごとに最新1件取得
     const sessions = await prisma.session.findMany({
-      where: { userId, status: 'active' },
+      // タスク（定期実行）の会話はチャットのタブに復元しない
+      where: { userId, status: 'active', ...excludeTaskSessions() },
       orderBy: { startedAt: 'desc' },
       include: {
         project: { select: { id: true, name: true } },
@@ -2818,11 +2820,14 @@ export async function apiRoutes(app: FastifyInstance) {
       recordSupervisionAudit(userId, requestedUserId, 'view_messages', JSON.stringify({ via: 'conversations' }));
     }
 
+    // タスク（定期実行）の会話は持ち主だけが読める（管理者・担当者の閲覧からは除く）
+    const sessionScope = targetUserId === userId ? { userId: targetUserId } : { userId: targetUserId, ...excludeTaskSessions() };
+
     // Step 1: AI メッセージを日時降順で取得（usageData の有無を問わない）
     const aiMessages = await prisma.message.findMany({
       where: {
         role: 'ai',
-        session: { userId: targetUserId },
+        session: sessionScope,
       },
       orderBy: { createdAt: 'desc' },
       skip: offset,
@@ -2958,7 +2963,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const total = await prisma.message.count({
       where: {
         role: 'ai',
-        session: { userId: targetUserId },
+        session: sessionScope,
       },
     });
 

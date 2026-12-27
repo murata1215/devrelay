@@ -33,6 +33,7 @@
     "@types/archiver": "^6.0.4",
     "archiver": "^7.0.1",
     "bcryptjs": "^3.0.3",
+    "croner": "^11.2.1",
     "discord.js": "^14.14.1",
     "dotenv": "^16.3.1",
     "fastify": "^4.25.0",

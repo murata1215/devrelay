@@ -13,7 +13,7 @@
  * `agents/linux` と `agents/macos` と `agents/windows` で byte-for-byte 同一内容を維持すること。
  */
 
-export type SessionScope = 'interactive' | 'crossQuery' | 'teamExec' | 'askDesc' | 'raw';
+export type SessionScope = 'interactive' | 'crossQuery' | 'teamExec' | 'askDesc' | 'raw' | 'task';
 
 /**
  * sessionId のプレフィックスからセッションの種別を判定する。
@@ -34,6 +34,8 @@ export function classifySessionScope(sessionId: string): SessionScope {
   if (sessionId.startsWith('teamexec_')) return 'teamExec';
   if (sessionId.startsWith('askdesc_')) return 'askDesc';
   if (sessionId.startsWith('raw_')) return 'raw';
+  // タスク（定期実行）: 専用経路（task-runner.ts）で動く使い捨ての実行。対話セッションの状態に触れない
+  if (sessionId.startsWith('task_')) return 'task';
   return 'interactive';
 }
 
@@ -61,6 +63,8 @@ export function sessionScopeLabel(scope: SessionScope): string {
       return 'ASK-DESC';
     case 'raw':
       return 'RAW';
+    case 'task':
+      return 'TASK';
     case 'interactive':
       return 'INTERACTIVE';
   }

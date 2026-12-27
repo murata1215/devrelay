@@ -39,6 +39,8 @@ export function decideOutboxAction(input: OutboxDecisionInput): OutboxDecision {
     return input.isComplete ? 'queue-must' : 'queue-best-effort';
   }
   if (input.type === 'agent:tool:approval:request') return 'queue-must';
+  // タスク（定期実行）の受領・終了報告は、届かないと成否が分からなくなるため必ず残す
+  if (input.type === 'agent:task:result' || input.type === 'agent:task:ack') return 'queue-must';
   if (input.type === 'agent:ping' || input.type === 'agent:connect') return 'drop';
   return 'queue-best-effort';
 }

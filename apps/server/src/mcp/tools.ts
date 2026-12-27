@@ -77,7 +77,7 @@ import {
   normalizeSummaryText,
   ACTIVITY_SUMMARY_MAX_LENGTH,
 } from '../services/project-recency.js';
-import { buildEphemeralSessionIdExclusion, isEphemeralSessionId } from '../services/thread-scope.js';
+import { buildEphemeralSessionIdExclusion, isEphemeralSessionId, excludeTaskSessions } from '../services/thread-scope.js';
 import { buildEmptyEndedThreadExclusion, isHideEmptyEndedEnabled } from '../services/thread-list-filter.js';
 import { isWhoamiEnabled, buildWhoamiPayload, type WhoamiIdentity } from '../services/whoami-rules.js';
 import {
@@ -304,7 +304,7 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
       // ビルドログ検索（最新10件の summary を返す）
       const builds = await prisma.buildLog.findMany({
         where: {
-          session: { projectId, userId },
+          session: { projectId, userId, ...excludeTaskSessions() },
         },
         select: { id: true, summary: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
@@ -314,7 +314,7 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
       // メッセージ検索（user + ai メッセージから query にマッチするものを検索）
       const messages = await prisma.message.findMany({
         where: {
-          session: { projectId, userId },
+          session: { projectId, userId, ...excludeTaskSessions() },
           role: { in: ['user', 'ai'] },
           content: { contains: query, mode: 'insensitive' },
         },
@@ -376,7 +376,7 @@ export function registerMcpTools(server: McpServer, userId: string, authInfo?: W
 
       const messages = await prisma.message.findMany({
         where: {
-          session: { projectId, userId },
+          session: { projectId, userId, ...excludeTaskSessions() },
           ...(Object.keys(createdAtFilter).length > 0 ? { createdAt: createdAtFilter } : {}),
         },
         select: {

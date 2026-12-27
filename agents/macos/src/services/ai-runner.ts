@@ -21,6 +21,7 @@ import { resolveLoopGuardConfig, createLoopGuardState, observeLoopGuardEvent, ch
 import { resolveSdkMaxTurns, mapResultSubtypeToStopReason } from './sdk-stop-reason.js';
 import { resolveBackgroundTaskConfig, createBackgroundTaskState, observeBackgroundTaskEvent, decideResultDeferral } from './sdk-background-tasks.js';
 import { buildSdkPromptStream } from './sdk-prompt-stream.js';
+import { buildTaskSdkTools, decideTaskToolPermission } from './task-run-rules.js';
 import { decideResume, type ResumeSource } from './resume-priority.js';
 import { isEphemeralSession } from './session-scope.js';
 import { buildKillPlan, resolveKillTimings, shouldEmitHeartbeat, type KillStage } from './process-tree-kill.js';
@@ -530,6 +531,12 @@ export interface AiRunResult {
    * 配列の参照を先に result へ載せておき、以降の push がどの return 経路からも見えるようにする。
    */
   rawDeniedTools?: string[];
+  /** タスク（定期実行）専用: SDK が成功で返した最終返答。成功しなかった実行では undefined */
+  taskFinalText?: string;
+  /** タスク専用: 最初に拒否した許可外ツール名 */
+  taskForbiddenTool?: string;
+  /** タスク専用: 許可して使ったツール名 */
+  taskToolsUsed?: string[];
 }
 
 // #355: activeSdkAborts — 実行中の Claude SDK クエリを外部から中断するための
@@ -964,6 +971,12 @@ export interface SendPromptOptions {
    * plan/exec 経路には一切影響しない）。
    */
   rawMode?: boolean;
+  /**
+   * タスク（定期実行）: 指定時は承認なしの実行になる。`allowedTools` だけを自動で許可し、
+   * それ以外は拒否して打ち切る（`task-run-rules.ts`）。plan/exec の分岐は使わない。
+   * `signal` が abort されると実行を中断する（制限時間）。
+   */
+  taskGate?: { allowedTools: string[]; signal: AbortSignal };
   /** rawMode: true の場合に使う system prompt（完全置換。未指定時は空文字列扱い） */
   systemPrompt?: string;
   /**
@@ -1184,6 +1197,61 @@ async function sendPromptToAiSdk(
       return { behavior: 'deny', message: buildRawDenyMessage(toolName) };
     };
     console.log(`🎮 [SDK] Using raw-completion mode (tools disabled, systemPrompt replaced, auto-memory disabled, maxTurns=${sdkOptions.maxTurns})`);
+  } else if (options.taskGate) {
+    // タスク（定期実行）: 指定ツールだけを許可する専用ゲート。人に聞く経路は持たない。
+    const { allowedTools, signal } = options.taskGate;
+    const toolsUsed: string[] = [];
+    result.taskToolsUsed = toolsUsed;
+    /** 判定 1 回分。拒否した場合はツール名を記録してターンを打ち切る */
+    const judge = (toolName: string, input: Record<string, unknown>) => {
+      const decision = decideTaskToolPermission(toolName, input, allowedTools);
+      if (decision.allow) {
+        if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName);
+        return decision;
+      }
+      console.warn(`🛑 [SDK] Denied by task gate: ${toolName} [${decision.detail}]`);
+      if (!result.taskForbiddenTool) {
+        result.taskForbiddenTool = toolName;
+        // 拒否の応答を CLI に返してから止める（即時 abort すると応答が届かない）
+        setTimeout(() => sdkAbortController.abort(), 500).unref?.();
+      }
+      return decision;
+    };
+    sdkOptions.permissionMode = 'default';
+    sdkOptions.tools = buildTaskSdkTools(allowedTools);
+    sdkOptions.disallowedTools = ['AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode'];
+    // 設定ファイル側の disableAllHooks で下のフックが無効化されないようにする
+    sdkOptions.settings = { disableAllHooks: false, ...(allowedTools.length === 0 ? { disableClaudeAiConnectors: true } : {}) };
+    if (allowedTools.length === 0) {
+      sdkOptions.mcpServers = {};
+      sdkOptions.strictMcpConfig = true;
+    }
+    sdkOptions.hooks = {
+      PreToolUse: [{
+        // フックが例外で落ちたときに既定では実行が続くため、必ず止める側に倒す
+        onFailure: 'block',
+        hooks: [async (hookInput): Promise<HookJSONOutput> => {
+          if (hookInput.hook_event_name !== 'PreToolUse') return {};
+          const decision = judge(hookInput.tool_name, (hookInput.tool_input ?? {}) as Record<string, unknown>);
+          if (decision.allow) {
+            return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
+          }
+          return {
+            continue: false,
+            stopReason: 'task: tool not allowed',
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: decision.detail },
+          };
+        }],
+      }],
+    };
+    sdkOptions.canUseTool = async (toolName, input) => {
+      const decision = judge(toolName, input);
+      return decision.allow
+        ? { behavior: 'allow', updatedInput: input }
+        : { behavior: 'deny', message: decision.detail, interrupt: true };
+    };
+    signal.addEventListener('abort', () => sdkAbortController.abort(), { once: true });
+    console.log(`⏰ [SDK] Task mode (${allowedTools.length} allowed tool rule(s))`);
   } else if (options.usePlanMode) {
     sdkOptions.permissionMode = 'plan';
 
@@ -1642,7 +1710,11 @@ async function sendPromptToAiSdk(
   // サイクルS2a（新発見①）: クロス ask スコープでは client_composed:true を付け、質問文中の
   // @パス 記法の自動展開・スラッシュコマンドのディスパッチを CLI に行わせない（PreToolUse フックの
   // 射程外のため、ツール呼び出しを経由しない唯一の漏洩経路をここで塞ぐ）。
-  const promptStream = buildSdkPromptStream(prompt, !!options.crossAskScope);
+  // タスクも同じ（`@パス` の展開はツール呼び出しを経由せず、許可ツールの判定を通らないため）
+  if (options.taskGate?.signal.aborted) return result;
+  const promptStream = options.taskGate
+    ? buildSdkPromptStream(prompt, true)
+    : buildSdkPromptStream(prompt, !!options.crossAskScope);
   const sdkQuery = query({ prompt: promptStream.stream, options: sdkOptions });
   try {
     for await (const message of sdkQuery) {
@@ -1910,6 +1982,12 @@ async function sendPromptToAiSdk(
         // 本文を渡さない仕様（下記の空文字/固定文言）のため、呼び出し元はここでしか
         // 本文を取得できない（Phase 1.1 で判明した空レスポンスバグの根治点）。
         if (options.rawMode) result.rawOutput = fullOutput;
+        if (options.taskGate) {
+          result.rawOutput = fullOutput;
+          if (stopReason === 'success' && !m.is_error) {
+            result.taskFinalText = typeof m.result === 'string' ? m.result : fullOutput;
+          }
+        }
         if (fullOutput.length === 0) {
           onOutput('(No response from AI)', true, result.usageData, result.extractedSessionId, stopReason, result.contextUsage);
         } else {
@@ -1921,6 +1999,15 @@ async function sendPromptToAiSdk(
       }
     }
   } catch (err: any) {
+    // タスク: 許可外ツール・制限時間の abort は呼び出し元が result から判定する
+    if (options.taskGate) {
+      console.log(`[claude/sdk] ⏰ task turn ended with error: ${err?.message ?? err}`);
+      result.rawOutput = fullOutput;
+      if (!sdkAbortController.signal.aborted) {
+        onOutput(formatAiErrorMessage(err.message, options.language ?? DEFAULT_CHAT_LANGUAGE), true);
+      }
+      return result;
+    }
     // 2026-09-30: `k`（cancelAiSession()）によるユーザーの意図的な abort()。
     // loopGuardAborted / bgIdleTimedOut と同じ理由で catch の最初に置く（resume 失敗検出への
     // 誤ヒットで同じプロンプトが再送されるのを防ぐ）。fullOutput の有無に関わらず必ず完了シグナルを
@@ -2073,6 +2160,12 @@ async function sendPromptToAiImpl(
   // 「ユーザーへの返答は英語で」という指示を末尾に追加する。
   // 'ja'（既定）の場合は何も付与せず、既存挙動を完全に維持する（回帰リスクを避けるため）。
   // raw-completion（rawMode）: DevRelay 側の指示文を一切混入させない契約のためスキップする。
+  // タスク（定期実行）は許可ツールのゲートがある claude SDK 経路でしか動かさない（差し替えもしない）
+  if (options.taskGate && (aiTool !== 'claude' || options.rawMode)) {
+    onOutput(`Error: task run requires claude (aiTool=${aiTool})`, true);
+    return {};
+  }
+
   if (!options.rawMode && options.language === 'en') {
     prompt = `${prompt}\n\n---\nIMPORTANT: Respond to the user in English from now on, regardless of the language used in any instructions above.`;
   }

@@ -184,6 +184,17 @@ async function mergePlatformUser(fromUserId: string, toUserId: string): Promise<
     data: { userId: toUserId },
   });
 
+  // タスク（定期実行）を移行。DB 変更 0046 が未適用の環境では何もせず統合を続ける
+  try {
+    const where = { userId: fromUserId };
+    const data = { userId: toUserId };
+    await prisma.scheduledTask.updateMany({ where, data });
+    await prisma.scheduledTaskRun.updateMany({ where, data });
+    await prisma.scheduledTaskEdit.updateMany({ where, data });
+  } catch (err) {
+    console.warn('⚠️ Task migration skipped during user merge:', (err as Error).message.split('\n').pop());
+  }
+
   // その他のプラットフォームリンクを移行
   const otherLinks = await prisma.platformLink.findMany({
     where: { userId: fromUserId },

@@ -211,3 +211,4 @@
 - 2026-12-13_085806 | サイクルPL-0 | プラグインストア read-only 調査 | プラグインストア構想（PL-1取り込み/PL-2タブ/PL-3候補フィード）に向け既存Capability配布基盤・索引リポ・Plan/Exec関門の流用可否を調査。投入・承認の関数が無くMCPハンドラ直書き（要切り出し）、claude:pluginは撤去されずagent-skillsは撤去される、版固定手段なし、サーバーはGitHub未アクセスと判明。PL-1は約1500〜2500行で分割推奨。プランモードのcurl -o書き込み未検出は別サイクル候補。コード変更なし | [詳細](2026-12-13_085806.md)
 - 2026-12-21_mcp_pending_plans | MCP 承認待ちプランサイクル | WebUI 発のプランを MCP から承認できなかった問題（approve_implementation が MCP 専用の planAiSessionId を必須にしていた）を、list_pending_plans/approve_plan/reject_plan の新設で解消。Session.pendingPlanMessageId を追加（DB 0045）、既存ツールは不変、DEVRELAY_MCP_PENDING_PLANS
 - 2026-12-26_feature_inventory | 機能一覧画面 | 整理の前段として、全機能と利用状況を見て要否を記録する `/features`（システム管理者のみ）を追加。載せ忘れはテストで失敗する。DB 変更なし・Agent 無改造 | [詳細](2026-12-26_feature_inventory.md)
+- 2026-12-27_193013 | サイクルT1 | タスク（定期実行）段階1 | 承認なし実行の専用経路と許可ツールのゲート、DB 0046（未適用）、/tasks 画面。DEVRELAY_TASKS 既定 OFF、Agent は要 u | [詳細](2026-12-27_193013.md)

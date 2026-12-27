@@ -74,12 +74,17 @@ export const PROTOCOL_VERSION = 1;
  * 宛先 Agent が本 capability 未申告の場合、Bash を許可せず従来どおり `'isolated'`（Read/Grep/Glob のみ）
  * に縮退する（'cross-ask-isolation' と同じ fail-closed 方針。縮退であって拒否ではない点が他の
  * capability と異なる — フラグ OFF の宛先に送っても ask 自体は通常どおり成立する）。
+ *
+ * 'task-run' = タスク（定期実行、2026-12-27）: `server:task:run` を解釈し、指定ツールだけを許可する
+ * ゲート（`task-run-rules.ts`）で承認なしの実行ができる。`agents/linux`・`agents/macos` のみ申告する
+ * （`agents/windows` は CLI を直接 spawn する構造でゲートを実装できないため除外）。未申告の Agent の
+ * プロジェクトはタスクの実行先にできない。
  */
-export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host' | 'cross-ask-shared-investigation';
+export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host' | 'cross-ask-shared-investigation' | 'task-run';
 
 /** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源）。
  *  'sandbox-host' は実行時条件付きのため、ここには含めず各 Agent の接続処理側で個別に扱う。 */
-export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make', 'cross-ask-shared-investigation'];
+export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make', 'cross-ask-shared-investigation', 'task-run'];
 
 /**
  * 案C′（クロス ask のセッション継続）サイクルC1: 一時セッションの状態ポリシー。
@@ -277,7 +282,9 @@ export type AgentMessage =
   | { type: 'agent:capability:sync'; payload: AgentCapabilitySyncPayload }
   | { type: 'agent:raw:result'; payload: RawResultPayload }
   | { type: 'agent:repo:auth:request'; payload: RepoAuthRequestPayload }
-  | { type: 'agent:handover:applied'; payload: HandoverAppliedPayload };
+  | { type: 'agent:handover:applied'; payload: HandoverAppliedPayload }
+  | { type: 'agent:task:ack'; payload: TaskAckPayload }
+  | { type: 'agent:task:result'; payload: TaskResultPayload };
 
 export interface SessionRestorePayload {
   machineId: string;
@@ -347,6 +354,50 @@ export interface AgentConnectPayload {
   protocolVersion?: number;
   /** スレッド管理 cycle2: この Agent が対応する機能一覧（未送信の旧 Agent は空扱い） */
   capabilities?: AgentCapability[];
+  /** タスク（定期実行）: 再接続時点でこの Agent がまだ実行中のタスク実行 ID */
+  runningTaskRunIds?: string[];
+}
+
+/** タスク（定期実行）: Server → Agent。承認なしの実行 1 回分（`server:task:run`） */
+export interface TaskRunPayload {
+  runId: string;
+  /** 会話 ID（`task_<runId>`） */
+  sessionId: string;
+  projectPath: string;
+  /** 送る指示文（結果行の指定はサーバーが付加済み） */
+  prompt: string;
+  /** 自動で許可するツール（Allowed Tools の書式）。空配列ならすべて拒否 */
+  allowedTools: string[];
+  /** Agent 側で打ち切るまでの時間（ms） */
+  timeoutMs: number;
+  model?: string;
+}
+
+/** タスク（定期実行）: Agent → Server。受け付けたかどうか（`agent:task:ack`） */
+export interface TaskAckPayload {
+  machineId: string;
+  runId: string;
+  accepted: boolean;
+  /** 受け付けない理由 */
+  reason?: string;
+}
+
+/** タスク（定期実行）: Agent → Server。実行の終了報告（`agent:task:result`） */
+export interface TaskResultPayload {
+  machineId: string;
+  runId: string;
+  sessionId: string;
+  status: 'completed' | 'error' | 'forbidden_tool' | 'timeout';
+  /** AI の最終返答（結果行の判定に使う。completed のときのみ） */
+  finalText?: string;
+  /** 会話に保存する本文（途中の発言を含む） */
+  text?: string;
+  errorMessage?: string;
+  /** 拒否した許可外ツール名（status='forbidden_tool'） */
+  forbiddenTool?: string;
+  /** 実際に許可して使ったツール名 */
+  toolsUsed?: string[];
+  usageData?: AiUsageData;
 }
 
 export interface FileAttachment {
@@ -444,6 +495,7 @@ export interface AiStatusPayload {
 // Server -> Agent
 export type ServerToAgentMessage =
   | { type: 'server:connect:ack'; payload: ServerConnectAckPayload }
+  | { type: 'server:task:run'; payload: TaskRunPayload }
   | { type: 'server:session:start'; payload: SessionStartPayload }
   | { type: 'server:session:end'; payload: { sessionId: string } }
   | { type: 'server:ai:prompt'; payload: AiPromptPayload }

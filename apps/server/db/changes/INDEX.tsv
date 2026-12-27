@@ -56,3 +56,4 @@
 0043	2026-12-07	-	0043_project_session_ai_model.sql	Project.aiModel/Session.aiModel 追加（プロジェクト/スレッド単位のモデル固定。`l`/`l!`。null=個人設定に従う）	-
 0044	2026-12-08	-	0044_organization_feature_defaults.sql	Organization.featureDefaults 追加（クロスユーザー系・共有リンク系の機能設定を組織単位で上書きする JSON。null=未設定で環境変数へフォールバック）	-
 0045	2026-12-21	-	0045_session_pending_plan.sql	Session.pendingPlanMessageId/pendingPlanAt 追加（MCP 承認待ちプラン。今承認待ちのプランの AI Message id と時刻。null=承認待ちなし）+(userId,pendingPlanAt) index	-
+0046	2026-12-27	-	0046_scheduled_tasks.sql	ScheduledTask / ScheduledTaskRun / ScheduledTaskEdit を新規作成（タスク＝定期実行。既存テーブルは変更しない）	-

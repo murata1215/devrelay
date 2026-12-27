@@ -21,6 +21,8 @@ import { initVapid } from './services/push-notification-service.js';
 import { initFcm } from './services/fcm-service.js';
 import { startAutoUpdateSweep } from './services/auto-updater.js';
 import { startCapabilitySweep } from './services/capability-sweep.js';
+import { startTaskScheduler } from './services/task-scheduler.js';
+import { tasksApiRoutes } from './routes/tasks-api.js';
 import { sitesApiRoutes } from './routes/sites-api.js';
 import { featuresApiRoutes } from './routes/features-api.js';
 import { knowledgeApiRoutes } from './routes/knowledge-api.js';
@@ -253,6 +255,9 @@ async function main() {
   // 同じく非致命・時間制限付きにする
   await runStartupInitWithTimeout('FCM 初期化', async () => { await initFcm(); });
 
+  // タスク（定期実行）: DEVRELAY_TASKS=1 のときだけ。中断した回の後始末をしてから判定を始める
+  await runStartupInitWithTimeout('タスクのスケジューラ', () => startTaskScheduler());
+
   // #296: Agent 自動更新の定期スイープを開始（接続時トリガーは agent-manager 側）
   startAutoUpdateSweep();
 
@@ -318,6 +323,7 @@ async function main() {
   registerAgentDocumentApiRoutes(app);  // エージェントドキュメント CRUD API（WebUI 認証）
   registerRawCompletionRoutes(app);  // raw-completion（ゲーム席用の素の completion API、マシントークン認証）
   await app.register(sitesApiRoutes);  // DevRelay Sites Phase 1-A: 公開 site 一覧・ヘルス（管理者限定・read-only）
+  await app.register(tasksApiRoutes);  // タスク（定期実行）: 持ち主のみ。DEVRELAY_TASKS=1 以外は status だけ
   await app.register(featuresApiRoutes);  // 機能一覧と要否判断（システム管理者限定）
   await app.register(knowledgeApiRoutes);  // 高辻ナレッジ サイクル1: 会話ターンのハイブリッド検索 API
   await app.register(knowledgeAdminApiRoutes);  // 高辻ナレッジ サイクル2: 人の権限・案件/スレッドの機密度・スレッド閲覧 API

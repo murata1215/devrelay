@@ -45,6 +45,8 @@ import { sendTelegramToolApproval, resolveTelegramToolApproval, sendTelegramTool
 import { summarizeBuildOutput } from './build-summarizer.js';
 import { sendFcmNotificationForToolApproval } from './fcm-service.js';
 import { createNotification } from './notification-service.js';
+import { excludeTaskSessions } from './thread-scope.js';
+import { handleTaskAck, handleTaskResult, handleTaskAgentConnected, handleTaskAgentDisconnected } from './task-finalize.js';
 import { buildAgreementApplyPrompt } from './agreement-template.js';
 import { buildToolApprovalPromptPayload, type ToolApprovalPromptPayloadWithSession } from './tool-approval-payload.js';
 import Anthropic from '@anthropic-ai/sdk';
@@ -493,6 +495,12 @@ export function setupAgentWebSocket(connection: { socket: WebSocket }, req: Fast
           // requestId の Promise を解決するのみ（`handleAiOutput` は一切変更しない）
           handleRawResult(message.payload);
           break;
+        case 'agent:task:ack':
+          await handleTaskAck(message.payload);
+          break;
+        case 'agent:task:result':
+          await handleTaskResult(message.payload);
+          break;
         case 'agent:handover:applied': {
           // スレッド引継ぎ（`n`）: doc/handover/ への書き込み結果
           const pending = pendingHandoverApplies.get(message.payload.requestId);
@@ -583,7 +591,7 @@ async function reconcileProjects(machineId: string, projects: Project[]): Promis
 
 async function handleAgentConnect(
   ws: WebSocket,
-  payload: { machineId: string; machineName: string; token: string; projects: Project[]; availableAiTools: AiTool[]; managementInfo?: any; projectsDirs?: string[]; protocolVersion?: number; capabilities?: AgentCapability[] },
+  payload: { machineId: string; machineName: string; token: string; projects: Project[]; availableAiTools: AiTool[]; managementInfo?: any; projectsDirs?: string[]; protocolVersion?: number; capabilities?: AgentCapability[]; runningTaskRunIds?: string[] },
   clientIp?: string
 ): Promise<string | null> {
   const { machineId, machineName, token, projects, availableAiTools, managementInfo, projectsDirs: localDirs } = payload;
@@ -787,6 +795,9 @@ async function handleAgentConnect(
 
   console.log(`✅ Agent connected: ${updatedName} (${machine.id}) skipPermissions=${machine.skipPermissions} disableAsk=${machine.disableAsk}`);
 
+  // タスク（定期実行）: この接続で Agent が実行していない回を後から整理する
+  handleTaskAgentConnected(machine.id, payload.runningTaskRunIds ?? []);
+
   // Agent再接続時にセッション参加者を復元（切断前のセッションを継続可能にする）
   await restoreSessionParticipantsForMachine(machine.id);
 
@@ -864,6 +875,7 @@ async function handleAgentDisconnect(machineId: string, disconnectedWs?: WebSock
       console.log(`🔌 Machine ${machineId} reconnected within grace period, skipping offline notification`);
       return;
     }
+    await handleTaskAgentDisconnected(machineId);
     await clearSessionsForMachine(machineId);
   }, DISCONNECT_GRACE_PERIOD);
 
@@ -1388,6 +1400,7 @@ async function handleSessionRestore(ws: WebSocket, payload: { machineId: string;
     where: {
       machineId,
       status: 'active',
+      ...excludeTaskSessions(),
       project: {
         path: projectPath
       }
@@ -1585,7 +1598,8 @@ export function getMachineDisplayName(machineId: string): string | undefined {
   return undefined;
 }
 
-export function sendToAgent(machineIdOrWs: string | WebSocket, message: ServerToAgentMessage) {
+/** @returns 接続が開いていて送信できたら true */
+export function sendToAgent(machineIdOrWs: string | WebSocket, message: ServerToAgentMessage): boolean {
   const ws = typeof machineIdOrWs === 'string'
     ? connectedAgents.get(machineIdOrWs)
     : machineIdOrWs;
@@ -1597,6 +1611,7 @@ export function sendToAgent(machineIdOrWs: string | WebSocket, message: ServerTo
       console.log(`📤 sendToAgent: type=${message.type}`);
     }
     ws.send(JSON.stringify(message));
+    return true;
   } else {
     console.log(`📤 sendToAgent FAILED: type=${message.type}, ws=${!!ws}, readyState=${ws?.readyState}`);
 
@@ -1612,6 +1627,23 @@ export function sendToAgent(machineIdOrWs: string | WebSocket, message: ServerTo
         data: { status: 'offline' },
       }).catch(() => {});
     }
+    return false;
+  }
+}
+
+/** タスク（定期実行）の実行に使う claude のモデル（プロジェクト固定 → 個人設定。exec 用） */
+export async function resolveTaskModel(
+  userId: string,
+  project: { defaultAi: string; aiModel: string | null },
+): Promise<string | undefined> {
+  try {
+    const pinned = await resolvePinnedModel(userId, 'claude', 'exec', {
+      projectAiTool: project.defaultAi,
+      projectModel: project.aiModel,
+    });
+    return pinned?.model ?? await resolveModelForTool(userId, 'claude', 'exec');
+  } catch {
+    return undefined;
   }
 }
 
@@ -3069,7 +3101,7 @@ async function handleToolApprovalRequest(payload: ToolApprovalRequestPayload) {
         machineId: { not: machineId },
         userId: userId ?? undefined,
         status: 'active',
-        id: { not: { startsWith: 'teamexec_' } },
+        AND: [{ id: { not: { startsWith: 'teamexec_' } } }, excludeTaskSessions()],
       },
       orderBy: { startedAt: 'desc' },
       select: { projectId: true },

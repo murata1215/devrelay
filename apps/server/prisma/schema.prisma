@@ -764,6 +764,76 @@ model Notification {
   @@index([userId, isRead])
 }
 
+/// タスク（定期実行、0046）。作成したユーザーの持ち物。
+/// 既存テーブルに列やリレーションを足さない（0046 未適用でも既存機能が動くように FK は張らない）。
+model ScheduledTask {
+  id                  String    @id @default(cuid())
+  userId              String
+  name                String
+  description         String    @default("")
+  prompt              String
+  cron                String    // 分 時 日 月 曜日
+  timezone            String    @default("Asia/Tokyo")
+  projectId           String
+  allowedTools        Json      // string[]（Allowed Tools の書式）
+  graceMinutes        Int       @default(180)
+  timeoutMinutes      Int       @default(30)
+  enabled             Boolean   @default(true)
+  autoStoppedAt       DateTime? // 連続失敗で自動停止した日時
+  consecutiveFailures Int       @default(0)
+  nextRunAt           DateTime?
+  activeRunId         String?   // 実行中（待機中を含む）の ScheduledTaskRun.id。重ねて実行しないための claim
+  deletedAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([enabled, nextRunAt])
+  @@index([userId])
+}
+
+/// タスクの実行 1 回分。(taskId, scheduledFor) の一意制約で同じ予定の二重実行を防ぐ。
+model ScheduledTaskRun {
+  id            String    @id @default(cuid())
+  taskId        String
+  userId        String
+  scheduledFor  DateTime
+  trigger       String    // 'schedule' | 'manual'
+  state         String    @default("pending") // 'pending' | 'sending' | 'running' | 'done'
+  outcome       String?   // state='done' のときの結果
+  reason        String?
+  graceDeadline DateTime  // この時刻を過ぎたら送らず未実行にする
+  deadlineAt    DateTime? // 送信後、この時刻を過ぎても結果が無ければ打ち切る
+  sentAt        DateTime?
+  startedAt     DateTime?
+  endedAt       DateTime?
+  machineId     String?
+  projectId     String?
+  machineName   String?
+  projectName   String?
+  sessionId     String?
+  promptSent    String?
+  responseHead  String?
+  toolsUsed     Json?
+  createdAt     DateTime  @default(now())
+
+  @@unique([taskId, scheduledFor])
+  @@index([state])
+  @@index([taskId, createdAt])
+}
+
+/// タスクの編集履歴（変更前後の値のみ）。
+model ScheduledTaskEdit {
+  id        String   @id @default(cuid())
+  taskId    String
+  userId    String
+  field     String
+  before    String
+  after     String
+  createdAt DateTime @default(now())
+
+  @@index([taskId, createdAt])
+}
+
 /// DB 変更の適用台帳（サイクルM1）。apps/server/db/changes/NNNN_*.sql の各ファイルが
 /// 末尾で自分のファイル名を記録する。行の存在 ⇔ そのファイルが適用済み。
 /// 適用は人間が psql で行う（migrate dev / migrate deploy / db push は使わない）。

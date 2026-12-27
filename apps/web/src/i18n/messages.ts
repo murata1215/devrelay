@@ -15,6 +15,7 @@ export const messages = {
   'nav.knowledge': { en: 'Knowledge', ja: 'ナレッジ' },
   'nav.activity': { en: 'Activity', ja: '活動' },
   'nav.usage': { en: 'Usage', ja: '利用料' },
+  'nav.tasks': { en: 'Tasks', ja: 'タスク' },
   'nav.devReports': { en: 'Dev Reports', ja: '開発レポート' },
   'nav.agents': { en: 'Agents', ja: 'エージェント' },
   'nav.team': { en: 'Team', ja: 'チーム' },

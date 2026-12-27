@@ -339,6 +339,7 @@ function decideSingleBashSegment(
   allowedTools: string[] | undefined,
   readonlyBashCommands: string[],
   writeBashCommands: string[],
+  allowBacklogSkill: boolean,
 ): PlanPermissionDecision {
   if (hasWriteRedirect(segment)) {
     return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: `書き込みリダイレクト: ${segment}` };
@@ -374,7 +375,7 @@ function decideSingleBashSegment(
   // （課題の一覧・閲覧に加え、人間の同意を得た状態変更も含む）。スクリプトはサーバー API を呼ぶだけで
   // リポジトリを書き換えない。Windows では ~ 形ではなく /mnt/c/... や /c/... の絶対パスで呼ばれるため、
   // パスの末尾（.claude/skills/devrelay-backlog/scripts/backlog.sh）で判定する。
-  if (isBacklogSkillInvocation(tokens)) {
+  if (allowBacklogSkill && isBacklogSkillInvocation(tokens)) {
     return { behavior: 'allow' };
   }
 
@@ -400,8 +401,10 @@ export function decideBashCommand(params: {
   allowedTools?: string[];
   readonlyBashCommands: string[];
   writeBashCommands: string[];
+  /** Backlog スキルを許可リスト外でも通すか（既定 true。タスク実行は false） */
+  allowBacklogSkill?: boolean;
 }): PlanPermissionDecision {
-  const { command, allowedTools, readonlyBashCommands, writeBashCommands } = params;
+  const { command, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill = true } = params;
 
   if (hasCommandSubstitution(command)) {
     return {
@@ -417,7 +420,7 @@ export function decideBashCommand(params: {
   }
 
   const segmentDecisions = segments.map((segment) =>
-    decideSingleBashSegment(segment, allowedTools, readonlyBashCommands, writeBashCommands),
+    decideSingleBashSegment(segment, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill),
   );
 
   if (segments.length === 1) {
