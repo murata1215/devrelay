@@ -153,3 +153,17 @@ export {
   type UsedModelDisplayInput,
   resolveDisplayModel,
 } from './used-model-rules.js';
+// Bash コマンドの解析・引数判定（同じ理由で明示的 named export）
+export {
+  type ShellWord,
+  type ShellRedirect,
+  type ShellCommand,
+  type ShellParseResult,
+  type ArgumentCheck,
+  parseShellCommand,
+  hasFileWriteRedirect,
+  isSafeEnvAssignment,
+  checkCommandArguments,
+  SAFE_GIT_GLOBAL_FLAGS,
+  isShellCommandWithinProject,
+} from './shell-command-rules.js';

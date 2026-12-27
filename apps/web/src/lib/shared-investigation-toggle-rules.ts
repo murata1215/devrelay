@@ -12,7 +12,7 @@
 
 export interface SharedInvestigationToggleState {
   sharedInvestigation: boolean;
-  /** 宛先 Agent がオンラインかつ `'cross-ask-shared-investigation'` capability を申告しているか */
+  /** 宛先 Agent がオンラインかつ `'cross-ask-shared-investigation-strict'` capability を申告しているか */
   supported: boolean;
 }
 

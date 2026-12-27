@@ -1,17 +1,23 @@
 /**
  * #332: plan モードの canUseTool 判定を切り出した純関数群。
- * 外部 import ゼロ（node:test から直接 dist/ を import してテストするため）。
+ * 依存は純関数のみの `@devrelay/shared`（node:test から直接 dist/ を import してテストするため）。
  * ai-runner.ts はこのモジュールをインポートして使用し、ロジックの重複を作らない。
  *
- * #333: strictReadonly の Bash 判定を「コマンド文字列全体の前方一致」から
- * 「セグメント分割（; && || | 改行）＋セグメントごとの先頭実行ファイル名判定」に変更。
- * グロブ（* ? []）は判定に一切影響させない（#333 の根本原因はグロブそのものではなく、
- * 落ちてきた Bash コマンドを旧実装がコマンド文字列全体の前方一致で判定していたため、
- * 引数にグロブや複数パスが入るだけで allowedTools のどのルールにも前方一致しなくなっていたこと）。
- * matchesToolRule/isAllowedByRules は exec モードの isToolSessionApproved（セッション内
- * 「常に許可」判定、ai-runner.ts にインライン複製）からも使われている概念のため、シグネチャ・
- * 挙動とも linux 版と完全に同一に保つ（macOS の自己完結方針により import ではなくファイルを複製する）。
+ * #333: strictReadonly の Bash 判定は「コマンドに分割し、コマンドごとに判定する」。
+ * 解析は `@devrelay/shared` の `parseShellCommand()` が行い、解釈できない入力は拒否する。
+ * matchesToolRule/isAllowedByRules は Bash 以外のツール判定にも使うため、
+ * シグネチャ・挙動とも変更しない。
  */
+
+import {
+  parseShellCommand,
+  hasFileWriteRedirect,
+  isSafeEnvAssignment,
+  checkCommandArguments,
+  SAFE_GIT_GLOBAL_FLAGS,
+  type ShellCommand,
+  type ShellWord,
+} from '@devrelay/shared';
 
 /**
  * 単一のルール文字列がツール呼び出しにマッチするかを判定する。
@@ -57,151 +63,38 @@ export function isAllowedByRules(rules: string[] | undefined, toolName: string, 
 }
 
 /**
- * 文字列の各文字位置が「クォート内（シングル or ダブル）」かどうかを判定する。
- * クォート文字自身も「内側」として扱う（トークナイズ時に開始・終了クォートを
- * 一貫した規則で除去できるようにするため）。エスケープされたダブルクォート（\"）は
- * トグル対象から除外する簡易対応（バックスラッシュエスケープの完全なシェル互換は目的としない）。
- */
-function scanQuoteState(command: string): boolean[] {
-  const state: boolean[] = new Array(command.length).fill(false);
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (ch === "'" && !inDouble) {
-      state[i] = true;
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch === '"' && !inSingle && command[i - 1] !== '\\') {
-      state[i] = true;
-      inDouble = !inDouble;
-      continue;
-    }
-    state[i] = inSingle || inDouble;
-  }
-  return state;
-}
-
-/**
  * コマンド置換（$(...) / `...` / <(...)）が含まれるかを判定する。
- * これらはサブシェルの中身を静的に検査できないため、含まれていれば
- * 常に compoundCommand として deny する（クォートの内外を問わない。
- * ダブルクォート内でも $(...) は展開されるため）。
+ * サブシェルの中身は静的に検査できないため、含まれていれば
+ * 引用符の内外を問わず常に compoundCommand として deny する。
  */
 export function hasCommandSubstitution(command: string): boolean {
   return /\$\(|`|<\(/.test(command);
 }
 
 /**
- * コマンド文字列を `;` `&&` `||` `|` および改行（クォート外のみ）で分割する。
- * 空セグメントは除去する。
+ * コマンド文字列を区切り文字（`;` `&&` `||` `|` `&` 改行）で分割する。
+ * 解析できない入力は全体を 1 件として返す（判定は `decideBashCommand()` が先に拒否する）。
  */
 export function splitShellSegments(command: string): string[] {
-  const quoteState = scanQuoteState(command);
-  const segments: string[] = [];
-  let current = '';
-  let i = 0;
-  while (i < command.length) {
-    const ch = command[i];
-    if (!quoteState[i]) {
-      if (ch === '\n' || ch === ';') {
-        segments.push(current);
-        current = '';
-        i += 1;
-        continue;
-      }
-      if (ch === '&' && command[i + 1] === '&') {
-        segments.push(current);
-        current = '';
-        i += 2;
-        continue;
-      }
-      if (ch === '|' && command[i + 1] === '|') {
-        segments.push(current);
-        current = '';
-        i += 2;
-        continue;
-      }
-      if (ch === '|') {
-        segments.push(current);
-        current = '';
-        i += 1;
-        continue;
-      }
-    }
-    current += ch;
-    i += 1;
-  }
-  segments.push(current);
-  return segments.map((s) => s.trim()).filter((s) => s.length > 0);
+  const parsed = parseShellCommand(command);
+  if (!parsed.ok) return command.trim() ? [command.trim()] : [];
+  return parsed.commands.map((c) => c.text);
 }
 
-/**
- * セグメント内に書き込みリダイレクト（`>` `>>` `<>`、クォート外）が含まれるかを判定する。
- * `2>&1` / `>&2` のような fd 複製は `>` の直後が `&` であるため書き込みとはみなさない。
- */
+/** ファイルへ書き込むリダイレクトが含まれるかを判定する。解析できない入力は true。 */
 export function hasWriteRedirect(segment: string): boolean {
-  const quoteState = scanQuoteState(segment);
-  for (let i = 0; i < segment.length; i++) {
-    if (quoteState[i]) continue;
-    const ch = segment[i];
-    if (ch === '>') {
-      if (segment[i + 1] === '&') {
-        i += 1;
-        continue;
-      }
-      return true;
-    }
-    if (ch === '<' && segment[i + 1] === '>') {
-      return true;
-    }
-  }
-  return false;
+  const parsed = parseShellCommand(segment);
+  return !parsed.ok || parsed.commands.some(hasFileWriteRedirect);
 }
 
 /**
- * セグメントをクォート考慮の上で空白区切りにトークナイズする。
- * クォート文字自体はトークンから除去する（展開・エスケープ処理は行わない簡易実装）。
+ * 引用符を外した語の一覧を返す（リダイレクト先は含まない）。
+ * 解析できない入力（括弧を含むルール文字列など）は空白区切りにする。
  */
 export function tokenizeSegment(segment: string): string[] {
-  const quoteState = scanQuoteState(segment);
-  const tokens: string[] = [];
-  let current = '';
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i];
-    if (!quoteState[i] && /\s/.test(ch)) {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = '';
-      }
-      continue;
-    }
-    if ((ch === '"' || ch === "'") && quoteState[i]) {
-      continue;
-    }
-    current += ch;
-  }
-  if (current.length > 0) tokens.push(current);
-  return tokens;
-}
-
-/** 先頭の `export` キーワードおよび `VAR=value` 形式の変数代入トークンを読み飛ばす。 */
-function stripLeadingAssignmentsAndExport(tokens: string[]): string[] {
-  let i = 0;
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (t === 'export') {
-      i += 1;
-      continue;
-    }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
-      i += 1;
-      continue;
-    }
-    break;
-  }
-  return tokens.slice(i);
+  const parsed = parseShellCommand(segment);
+  if (!parsed.ok) return segment.split(/\s+/).filter((t) => t.length > 0);
+  return parsed.commands.flatMap((c) => c.words.map((w) => w.value));
 }
 
 /** 値を伴う git のグローバルフラグ（サブコマンドの前に置ける）。 */
@@ -232,8 +125,9 @@ function normalizeGitTokens(tokens: string[]): string[] {
 }
 
 /**
- * サイクルS2b（2026-11-12、新発見②）: git の経路またぎフラグ（`-C`/`-c`/`--git-dir`/
- * `--work-tree`/`--exec-path`/`--namespace`）がサブコマンドより前に含まれているかを判定する。
+ * サイクルS2b（2026-11-12、新発見②）: git のサブコマンドより前に、許可したフラグ
+ * （`SAFE_GIT_GLOBAL_FLAGS`）以外があるかを判定する。`-C`/`-c`/`--git-dir`/`--work-tree`/
+ * `--exec-path`/`--namespace` などは作業場所や設定を変える。
  *
  * `normalizeGitTokens()` はこれらのフラグを値ごと読み飛ばしてから `['git', <subcommand>, ...]`
  * に正規化するため、`matchesBashRuleByTokens()`（allowedTools ルール一致判定）に使うと
@@ -251,20 +145,8 @@ function normalizeGitTokens(tokens: string[]): string[] {
  */
 export function hasGitScopeEscapeFlag(tokens: string[]): boolean {
   if (tokens[0] !== 'git') return false;
-  let i = 1;
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (GIT_GLOBAL_FLAGS_WITH_VALUE.has(t)) return true;
-    // `--git-dir=/path` のような `--flag=value` 結合形も検出する（`normalizeGitTokens()` の
-    // 読み飛ばしは対象外だが、本関数は allowedTools ルール一致の前段 deny なので別途検査する）。
-    if ([...GIT_GLOBAL_FLAGS_WITH_VALUE].some((flag) => flag.startsWith('--') && t.startsWith(`${flag}=`))) {
-      return true;
-    }
-    if (t.startsWith('-')) {
-      i += 1;
-      continue;
-    }
-    break;
+  for (let i = 1; i < tokens.length && tokens[i].startsWith('-'); i++) {
+    if (!SAFE_GIT_GLOBAL_FLAGS.includes(tokens[i])) return true;
   }
   return false;
 }
@@ -311,17 +193,33 @@ function isWriteBashCommand(tokens: string[], writeBashCommands: string[]): bool
   return false;
 }
 
+/** ホームディレクトリを、シェルから指定し得る表記に展開する（Windows は WSL・Git bash 形も） */
+function homeForms(homeDir: string): string[] {
+  const home = homeDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const drive = /^([A-Za-z]):(\/.*)$/.exec(home);
+  if (!drive) return [home];
+  const letter = drive[1].toLowerCase();
+  return [home, `/mnt/${letter}${drive[2]}`, `/${letter}${drive[2]}`].map((h) => h.toLowerCase());
+}
+
 /**
- * `bash <…>/.claude/skills/devrelay-backlog/scripts/backlog.sh …` の呼び出しか（Backlog 連携）。
- * 先頭は `bash` 固定、スクリプトのパスは ~ / 絶対パス（/mnt/c/…・/c/…・C:\…）のいずれかで、
- * `.claude/skills/devrelay-backlog/scripts/backlog.sh` で終わるものに限る（相対パスや別名のファイルは不可）。
+ * `bash <ホーム>/.claude/skills/devrelay-backlog/scripts/backlog.sh …` の呼び出しか（Backlog 連携）。
+ * 先頭は `bash` 固定。パスは `~/` か絶対パス（/mnt/c/…・/c/…・C:\…）で、相対パスや別名のファイルは不可。
+ *
+ * @param homeDir 指定した場合は、このホームディレクトリ直下のスキルだけを認める
  */
-export function isBacklogSkillInvocation(tokens: string[]): boolean {
+export function isBacklogSkillInvocation(tokens: string[], homeDir?: string): boolean {
   if (tokens.length < 2 || tokens[0] !== 'bash') return false;
   const p = tokens[1].replace(/\\/g, '/');
-  if (!/^(~|\/|[A-Za-z]:\/)/.test(p)) return false;
+  if (!/^(~\/|\/|[A-Za-z]:\/)/.test(p)) return false;
   if (p.includes('/../') || p.includes('/./')) return false;
-  return /\/\.claude\/skills\/devrelay-backlog\/scripts\/backlog\.sh$/.test(p);
+  const suffix = '/.claude/skills/devrelay-backlog/scripts/backlog.sh';
+  if (!p.endsWith(suffix)) return false;
+  if (homeDir === undefined) return true;
+  const base = p.slice(0, -suffix.length);
+  if (base === '~') return true;
+  const forms = homeForms(homeDir);
+  return forms.includes(base) || (/^[A-Za-z]:/.test(homeDir) && forms.includes(base.toLowerCase()));
 }
 
 /** decidePlanPermission / decideBashCommand の判定結果 */
@@ -329,82 +227,101 @@ export type PlanPermissionDecision =
   | { behavior: 'allow' }
   | { behavior: 'deny'; reason: string; detail?: string };
 
+/** `decideSingleBashCommand()` に渡す判定条件 */
+interface BashPolicy {
+  allowedTools: string[] | undefined;
+  readonlyBashCommands: string[];
+  writeBashCommands: string[];
+  allowBacklogSkill: boolean;
+  applyArgumentRules: boolean;
+  homeDir: string | undefined;
+}
+
 /**
- * 1 セグメント（`;`/`&&`/`||`/`|` で区切られたコマンドの1個）を判定する（#333）。
- * 判定順: ①書き込みリダイレクト→②書き込み系コマンド→③読み取り専用コマンド表→
- * ④allowedTools ルール（トークン一致）→⑤どれにも当たらなければ notInAllowlist。
+ * コマンド 1 件を判定する（#333）。
+ * 判定順: ①書き込みリダイレクト→②環境変数の指定→③コマンド名の確定→④書き込み系コマンド→
+ * ⑤git のフラグ→⑥読み取り専用コマンド表・Backlog・allowedTools→⑦引数の判定。
  */
-function decideSingleBashSegment(
-  segment: string,
-  allowedTools: string[] | undefined,
-  readonlyBashCommands: string[],
-  writeBashCommands: string[],
-  allowBacklogSkill: boolean,
-): PlanPermissionDecision {
-  if (hasWriteRedirect(segment)) {
-    return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: `書き込みリダイレクト: ${segment}` };
+function decideSingleBashCommand(command: ShellCommand, policy: BashPolicy): PlanPermissionDecision {
+  const notAllowed = (detail: string): PlanPermissionDecision => ({ behavior: 'deny', reason: 'planPolicy:notInAllowlist', detail });
+
+  if (hasFileWriteRedirect(command)) {
+    return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: `書き込みリダイレクト: ${command.text}` };
   }
 
-  const rawTokens = tokenizeSegment(segment);
-  const tokens = stripLeadingAssignmentsAndExport(rawTokens);
-  if (tokens.length === 0) {
-    return { behavior: 'deny', reason: 'planPolicy:notInAllowlist', detail: '空のセグメントです' };
+  let start = 0;
+  while (start < command.words.length) {
+    const word = command.words[start];
+    if (word.value !== 'export') {
+      if (!word.assignmentName) break;
+      if (!isSafeEnvAssignment(word)) return notAllowed(`指定できない環境変数です: ${word.assignmentName}`);
+    }
+    start += 1;
+  }
+  const words = command.words.slice(start);
+  if (words.length === 0) return notAllowed('空のセグメントです');
+  return decideBashWords(words, command.text, policy);
+}
+
+/** 語の並び（コマンド名 + 引数）を判定する。`find -exec` の中のコマンドにも使う */
+function decideBashWords(words: ShellWord[], text: string, policy: BashPolicy): PlanPermissionDecision {
+  const notAllowed = (detail: string): PlanPermissionDecision => ({ behavior: 'deny', reason: 'planPolicy:notInAllowlist', detail });
+  const name = words[0];
+  const tokens = words.map((w) => w.value);
+
+  if (name.expands || name.brace || (name.glob && name.value !== '[' && name.value !== '[[') || name.value === '{' || name.value === '}') {
+    return notAllowed(`コマンド名が確定できません: ${name.value}`);
   }
 
-  if (isWriteBashCommand(tokens, writeBashCommands)) {
+  if (isWriteBashCommand(tokens, policy.writeBashCommands)) {
     return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: `書き込み系コマンド: ${tokens[0]}` };
   }
 
   // サイクルS2b（新発見②）: git の経路またぎフラグは allowedTools ルールの内容に関わらず
-  // 無条件 deny する（`matchesBashRuleByTokens()` に到達する前に落とす。`hasGitScopeEscapeFlag()`
-  // の JSDoc 参照）。
+  // 無条件 deny する（`matchesBashRuleByTokens()` に到達する前に落とす）。
   if (hasGitScopeEscapeFlag(tokens)) {
-    return {
-      behavior: 'deny',
-      reason: 'planPolicy:notInAllowlist',
-      detail: `git の経路変更フラグ（-C/-c/--git-dir/--work-tree/--exec-path/--namespace）は使用できません: ${segment}`,
-    };
+    return notAllowed(`git の経路変更フラグ（-C/-c/--git-dir/--work-tree/--exec-path/--namespace など）は使用できません: ${text}`);
   }
 
-  const commandName = normalizeGitTokens(tokens)[0];
-  if (readonlyBashCommands.includes(commandName)) {
-    return { behavior: 'allow' };
-  }
+  // Backlog 連携（2026-11-21、ユーザー決定）: devrelay-backlog スキルはプランモードでも使える。
+  // スクリプトはサーバー API を呼ぶだけでリポジトリを書き換えない。
+  const allowed =
+    policy.readonlyBashCommands.includes(normalizeGitTokens(tokens)[0])
+    || (policy.allowBacklogSkill && isBacklogSkillInvocation(tokens, policy.homeDir))
+    || (policy.allowedTools ?? []).some((rule) => matchesBashRuleByTokens(rule, tokens));
+  if (!allowed) return notAllowed(`許可コマンド一覧にない: ${tokens[0]}`);
 
-  // Backlog 連携（2026-11-21、ユーザー決定）: devrelay-backlog スキルはプランモードでも使える
-  // （課題の一覧・閲覧に加え、人間の同意を得た状態変更も含む）。スクリプトはサーバー API を呼ぶだけで
-  // リポジトリを書き換えない。Windows では ~ 形ではなく /mnt/c/... や /c/... の絶対パスで呼ばれるため、
-  // パスの末尾（.claude/skills/devrelay-backlog/scripts/backlog.sh）で判定する。
-  if (allowBacklogSkill && isBacklogSkillInvocation(tokens)) {
-    return { behavior: 'allow' };
+  if (policy.applyArgumentRules) {
+    const checked = checkCommandArguments(words);
+    if (!checked.ok) return { behavior: 'deny', reason: 'planPolicy:writeTool', detail: checked.reason };
+    for (const inner of checked.nested) {
+      const decision = decideBashWords(inner, text, policy);
+      if (decision.behavior === 'deny') return decision;
+    }
   }
-
-  const matchesRule = (allowedTools ?? []).some((rule) => matchesBashRuleByTokens(rule, tokens));
-  if (matchesRule) {
-    return { behavior: 'allow' };
-  }
-
-  return { behavior: 'deny', reason: 'planPolicy:notInAllowlist', detail: `許可コマンド一覧にない: ${tokens[0]}` };
+  return { behavior: 'allow' };
 }
 
 /**
  * strictReadonly の Bash コマンド判定本体（#333）。
- * コマンド置換（$(...) 等）は中身を検査できないため無条件で compoundCommand。
- * 複合コマンドは全セグメントが allow でなければ deny（reason は compoundCommand に丸める。
- * ただし detail には実際に失敗した最初のセグメントの理由を残す）。
- * `ls doc/* | head` のように読み取り専用コマンド同士のパイプは allow になる
- * （パイプ先が read-only なら情報が外に出ないため許可する方針。`| tee out.txt` は
- * tee が write 表に入っているため deny になる）。
+ * コマンド置換と解析できない入力は compoundCommand。
+ * 複合コマンドは全コマンドが allow でなければ deny（reason は compoundCommand に丸める。
+ * ただし detail には実際に失敗した最初のコマンドの理由を残す）。
+ * `ls doc/* | head` のように読み取り専用コマンド同士のパイプは allow になる。
  */
 export function decideBashCommand(params: {
   command: string;
   allowedTools?: string[];
   readonlyBashCommands: string[];
   writeBashCommands: string[];
-  /** Backlog スキルを許可リスト外でも通すか（既定 true。タスク実行は false） */
+  /** Backlog スキルを許可リスト外でも通すか（既定 true。タスク実行・共用調査は false） */
   allowBacklogSkill?: boolean;
+  /** 許可したコマンドの引数も調べるか（既定 true。持ち主がコマンドを指定するタスクは false） */
+  applyArgumentRules?: boolean;
+  /** Backlog スキルを認めるホームディレクトリ */
+  homeDir?: string;
 }): PlanPermissionDecision {
-  const { command, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill = true } = params;
+  const { command, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill = true, applyArgumentRules = true, homeDir } = params;
 
   if (hasCommandSubstitution(command)) {
     return {
@@ -414,20 +331,21 @@ export function decideBashCommand(params: {
     };
   }
 
-  const segments = splitShellSegments(command);
-  if (segments.length === 0) {
+  const parsed = parseShellCommand(command);
+  if (!parsed.ok) {
+    return { behavior: 'deny', reason: 'planPolicy:compoundCommand', detail: `解釈できないコマンドです: ${parsed.reason}` };
+  }
+  if (parsed.commands.length === 0) {
     return { behavior: 'deny', reason: 'planPolicy:notInAllowlist', detail: '空のコマンドです' };
   }
 
-  const segmentDecisions = segments.map((segment) =>
-    decideSingleBashSegment(segment, allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill),
-  );
-
-  if (segments.length === 1) {
-    return segmentDecisions[0];
+  const policy: BashPolicy = { allowedTools, readonlyBashCommands, writeBashCommands, allowBacklogSkill, applyArgumentRules, homeDir };
+  const decisions = parsed.commands.map((c) => decideSingleBashCommand(c, policy));
+  if (decisions.length === 1) {
+    return decisions[0];
   }
 
-  const failing = segmentDecisions.find((d) => d.behavior === 'deny');
+  const failing = decisions.find((d) => d.behavior === 'deny');
   if (failing && failing.behavior === 'deny') {
     return {
       behavior: 'deny',
@@ -436,6 +354,20 @@ export function decideBashCommand(params: {
     };
   }
   return { behavior: 'allow' };
+}
+
+/**
+ * 「📌 常に許可」のルールだけで自動承認してよいコマンドか。
+ * 全コマンドがルールに一致し、ファイルへの書き込みリダイレクトが無い場合だけ true。
+ * false の場合は拒否ではなく、人に確認する。
+ */
+export function isBashAutoApprovedByRules(rules: string[], command: string): boolean {
+  if (hasCommandSubstitution(command)) return false;
+  const parsed = parseShellCommand(command);
+  if (!parsed.ok || parsed.commands.length === 0) return false;
+  return parsed.commands.every(
+    (c) => !hasFileWriteRedirect(c) && isAllowedByRules(rules, 'Bash', { command: c.text }),
+  );
 }
 
 /**
@@ -471,6 +403,8 @@ export function decidePlanPermission(params: {
   writeBashCommands?: string[];
   writeTools?: string[];
   skipPermissions: boolean;
+  /** Backlog スキルを認めるホームディレクトリ */
+  homeDir?: string;
 }): PlanPermissionDecision {
   // プランモード書き込みゲート穴の根治: permissionPolicy が strictReadonly を運ばない経路
   // （キルスイッチ OFF・旧 server 等）でも write tool だけは必ず deny する最終防衛線。
@@ -494,6 +428,7 @@ export function decidePlanPermission(params: {
       allowedTools: effectiveAllowedTools,
       readonlyBashCommands: params.readonlyBashCommands ?? [],
       writeBashCommands: params.writeBashCommands ?? [],
+      homeDir: params.homeDir,
     });
   }
 

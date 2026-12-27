@@ -13,7 +13,7 @@
  * 1. `DEVRELAY_SHARED_INVESTIGATION`（既定 OFF。`DEVRELAY_CROSS_TEAM` と同じ「新しい信頼境界は
  *    黙って開けない」方向）が無効なら常に禁止。
  * 2. `Project.sharedInvestigation`（既定 false）が false なら禁止。
- * 3. 宛先 Agent が `'cross-ask-shared-investigation'` capability を申告していなければ禁止
+ * 3. 宛先 Agent が `'cross-ask-shared-investigation-strict'` capability を申告していなければ禁止
  *    （未申告 Agent は Bash 許可リストを解釈できず、制限なしで実行してしまう恐れがあるため）。
  *    ※ 他の capability 判定と異なり、ここでの「禁止」は ask 自体の拒否ではなく
  *    従来どおり `'isolated'`（Read/Grep/Glob のみ）への**縮退**。呼び出し側
@@ -30,7 +30,7 @@ export interface DecideSharedInvestigationInput {
   projectEnabled: boolean;
   /** `Project.sharedInvestigationTools`（改行区切りの `Bash(cmd *)` 形式ルール文字列） */
   toolsRaw: string | null | undefined;
-  /** `agentHasCapability(machineId, 'cross-ask-shared-investigation')` の結果 */
+  /** `agentHasCapability(machineId, 'cross-ask-shared-investigation-strict')` の結果 */
   capabilityDeclared: boolean;
 }
 

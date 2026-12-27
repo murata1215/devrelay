@@ -240,7 +240,7 @@ export interface MachineProjectSettings {
   sandboxSupported: boolean;
   sandboxReason: 'ok' | 'offline' | 'unsupported';
   replySummaryKeyConfigured: boolean;
-  /** 共用調査モードサイクル（2026-12-05）: 宛先 Agent が cross-ask-shared-investigation capability を申告しているか */
+  /** 共用調査モードサイクル（2026-12-05）: 宛先 Agent が cross-ask-shared-investigation-strict capability を申告しているか */
   sharedInvestigationSupported: boolean;
   /** プロジェクト AI 選択サイクル（2026-12-06）: マシン単位で選べる AI 一覧（Agent 未接続なら空配列） */
   availableAiTools: string[];

@@ -212,3 +212,4 @@
 - 2026-12-21_mcp_pending_plans | MCP 承認待ちプランサイクル | WebUI 発のプランを MCP から承認できなかった問題（approve_implementation が MCP 専用の planAiSessionId を必須にしていた）を、list_pending_plans/approve_plan/reject_plan の新設で解消。Session.pendingPlanMessageId を追加（DB 0045）、既存ツールは不変、DEVRELAY_MCP_PENDING_PLANS
 - 2026-12-26_feature_inventory | 機能一覧画面 | 整理の前段として、全機能と利用状況を見て要否を記録する `/features`（システム管理者のみ）を追加。載せ忘れはテストで失敗する。DB 変更なし・Agent 無改造 | [詳細](2026-12-26_feature_inventory.md)
 - 2026-12-27_193013 | サイクルT1 | タスク（定期実行）段階1 | 承認なし実行の専用経路と許可ツールのゲート、DB 0046（未適用）、/tasks 画面。DEVRELAY_TASKS 既定 OFF、Agent は要 u | [詳細](2026-12-27_193013.md)
+- 2026-12-27_212041 | Bash コマンド判定の厳格化 | 共通の解析器に置き換え、解釈できない入力は拒否。DB 変更なし、全機体で u を推奨 | [詳細](2026-12-27_212041.md)

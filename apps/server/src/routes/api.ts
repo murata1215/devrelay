@@ -581,7 +581,7 @@ export async function apiRoutes(app: FastifyInstance) {
 
     // 共用調査モードサイクル（2026-12-05）: 宛先 Agent が capability を申告しているかもここで判定する
     // （既存 GET /projects/:id/sandbox と同じ判定関数の流儀。マシン単位で一度だけ）。
-    const sharedInvestigationSupported = online && agentHasCapability(machine.id, 'cross-ask-shared-investigation');
+    const sharedInvestigationSupported = online && agentHasCapability(machine.id, 'cross-ask-shared-investigation-strict');
 
     // プロジェクト AI 選択サイクル（2026-12-06）: マシン単位で選べる AI の一覧（Agent 未接続なら空配列）。
     // WebUI 側の「AI」セレクトの選択肢・在庫チェックに使う（GET/PUT /api/projects/:id/default-ai と同じ値）。
@@ -1060,7 +1060,7 @@ export async function apiRoutes(app: FastifyInstance) {
     if (!project) return reply.status(404).send({ error: 'Project not found' });
 
     const online = isAgentConnected(project.machine.id);
-    const capabilitySupported = online && agentHasCapability(project.machine.id, 'cross-ask-shared-investigation');
+    const capabilitySupported = online && agentHasCapability(project.machine.id, 'cross-ask-shared-investigation-strict');
 
     return {
       sharedInvestigation: project.sharedInvestigation,

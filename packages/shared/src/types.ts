@@ -75,16 +75,20 @@ export const PROTOCOL_VERSION = 1;
  * に縮退する（'cross-ask-isolation' と同じ fail-closed 方針。縮退であって拒否ではない点が他の
  * capability と異なる — フラグ OFF の宛先に送っても ask 自体は通常どおり成立する）。
  *
+ * 'cross-ask-shared-investigation-strict' = 共用調査の Bash を `parseShellCommand()` で解析して判定する版。
+ * サーバーは共用調査の Bash 許可をこの capability がある場合にだけ送る。未申告の Agent は
+ * Read/Grep/Glob のみに縮退する。申告する Agent は 'cross-ask-shared-investigation' と同じ。
+ *
  * 'task-run' = タスク（定期実行、2026-12-27）: `server:task:run` を解釈し、指定ツールだけを許可する
  * ゲート（`task-run-rules.ts`）で承認なしの実行ができる。`agents/linux`・`agents/macos` のみ申告する
  * （`agents/windows` は CLI を直接 spawn する構造でゲートを実装できないため除外）。未申告の Agent の
  * プロジェクトはタスクの実行先にできない。
  */
-export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host' | 'cross-ask-shared-investigation' | 'task-run';
+export type AgentCapability = 'scoped-clear' | 'capability-sync' | 'raw-completion' | 'raw-completion-codex' | 'raw-completion-effort' | 'cross-ask-resume' | 'cross-ask-isolation' | 'cross-ask-resume-strict' | 'plan-gate-hook' | 'thread-handover' | 'thread-handover-make' | 'sandbox-host' | 'cross-ask-shared-investigation' | 'cross-ask-shared-investigation-strict' | 'task-run';
 
 /** この版の Agent が申告する capability 一覧（agent/server 双方が参照する単一情報源）。
  *  'sandbox-host' は実行時条件付きのため、ここには含めず各 Agent の接続処理側で個別に扱う。 */
-export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make', 'cross-ask-shared-investigation', 'task-run'];
+export const AGENT_CAPABILITIES: readonly AgentCapability[] = ['scoped-clear', 'capability-sync', 'raw-completion', 'raw-completion-codex', 'raw-completion-effort', 'cross-ask-resume', 'cross-ask-isolation', 'cross-ask-resume-strict', 'plan-gate-hook', 'thread-handover', 'thread-handover-make', 'cross-ask-shared-investigation', 'cross-ask-shared-investigation-strict', 'task-run'];
 
 /**
  * 案C′（クロス ask のセッション継続）サイクルC1: 一時セッションの状態ポリシー。

@@ -2,10 +2,11 @@
  * タスク（定期実行）の許可ツール判定。
  *
  * タスクは人の承認なしで動くため、指定されたツールだけを許可し、それ以外は聞かずに拒否する。
- * import は同じく外部依存を持たない `plan-permission.ts` のみ（`node --test` から dist を直接読む）。
+ * import は純関数の `plan-permission.ts` と `@devrelay/shared` のみ（`node --test` から dist を直接読む）。
  * `agents/linux` と `agents/macos` で byte-for-byte 同一に保つこと。
  */
-import { decideBashCommand, splitShellSegments, tokenizeSegment } from './plan-permission.js';
+import { parseShellCommand } from '@devrelay/shared';
+import { decideBashCommand } from './plan-permission.js';
 
 /**
  * ツールを 1 つでも許可したタスクで、指定が無くても使えるツール。
@@ -38,22 +39,23 @@ export function buildTaskSdkTools(allowedTools: readonly string[]): string[] {
 /**
  * 許可ルール（`Bash(...)`）に対してコマンドを判定する。
  *
- * プランモードの判定より厳しくする: 改行・バックスラッシュ・`#`・単独の `&`・先頭の変数代入は、
- * 分割の解析をすり抜けて 2 つ目のコマンドを実行できるため一律で拒否する。
+ * 無人実行のためプランモードより狭くする: 改行・バックスラッシュ・`#`・バックグラウンド実行・
+ * 環境変数の指定は使えない。解析できない入力は拒否する。
+ * 持ち主が指定した書き込みコマンドを使えるよう、引数の判定は適用しない。
  */
 function decideTaskBash(command: string, bashRules: string[]): TaskToolDecision {
   if (/[\n\r\\#]/.test(command)) {
     return { allow: false, detail: '改行・バックスラッシュ・# を含むコマンドは使えません' };
   }
-  // `&&` と `>&N`（fd 複製）以外の `&` はバックグラウンド実行＝後ろに別のコマンドを置ける
-  if (command.replace(/&&/g, '').replace(/>&\d/g, '').includes('&')) {
+  const parsed = parseShellCommand(command);
+  if (!parsed.ok) {
+    return { allow: false, detail: `解釈できないコマンドです: ${parsed.reason}` };
+  }
+  if (parsed.hasBackground) {
     return { allow: false, detail: '& を使ったバックグラウンド実行は使えません' };
   }
-  for (const segment of splitShellSegments(command)) {
-    const first = tokenizeSegment(segment)[0] ?? '';
-    if (first === 'export' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(first)) {
-      return { allow: false, detail: '環境変数の指定を前置したコマンドは使えません' };
-    }
+  if (parsed.commands.some((c) => c.words[0]?.value === 'export' || c.words[0]?.assignmentName)) {
+    return { allow: false, detail: '環境変数の指定を前置したコマンドは使えません' };
   }
   const decision = decideBashCommand({
     command,
@@ -61,6 +63,7 @@ function decideTaskBash(command: string, bashRules: string[]): TaskToolDecision 
     readonlyBashCommands: [],
     writeBashCommands: [],
     allowBacklogSkill: false,
+    applyArgumentRules: false,
   });
   return decision.behavior === 'allow'
     ? { allow: true }

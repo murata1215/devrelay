@@ -4,13 +4,14 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
-import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure, buildOpencodeArgs, buildOpencodePermissionEnv, parseOpencodeEventLine, summarizeOpencodeToolUse, OPENCODE_USAGE_ZERO, accumulateOpencodeUsage, buildOpencodeUsageData, decideOpencodeErrorOutcome, classifyOpencodeFailure } from '@devrelay/shared';
+import { DEFAULT_ALLOWED_TOOLS_LINUX, PLAN_READONLY_TOOLS, PLAN_READONLY_BASH_COMMANDS, PLAN_WRITE_BASH_COMMANDS, PLAN_WRITE_TOOLS, isUnsafeModelId, tChat, DEFAULT_CHAT_LANGUAGE, detectDevinModelMismatch, toNoProxyEnvValue, parseGeminiCapabilities, buildGeminiApprovalArgs, GEMINI_CAPABILITIES_NONE, detectGeminiModelUnavailable, buildGeminiSessionArgs, resolveGeminiAiSessionId, classifyGeminiSessionFailure, buildOpencodeArgs, buildOpencodePermissionEnv, parseOpencodeEventLine, summarizeOpencodeToolUse, OPENCODE_USAGE_ZERO, accumulateOpencodeUsage, buildOpencodeUsageData, decideOpencodeErrorOutcome, classifyOpencodeFailure, isShellCommandWithinProject } from '@devrelay/shared';
 import type { AiTool, AiUsageData, ScreenAnalysis, Language, GeminiCapabilities, GeminiDegradeReason, GeminiSessionDegradeReason, OpencodeUsageTotals } from '@devrelay/shared';
 import type { AgentConfig } from './config.js';
 import { getBinDir } from './config.js';
 import { buildClaudeWrapperCmd } from './win-script-file.js';
 import { parseStreamJsonLine, formatContextUsage, isContextWarning, getContextWarningMessage, type ContextUsage } from './output-parser.js';
 import { matchesToolRule, isAllowedByRules, decidePlanPermission, decideBashCommand, splitShellSegments, tokenizeSegment } from './plan-permission.js';
+import { isBashAutoApprovedByRules } from './plan-permission.js';
 import { classifyCliFailure, isWorkspaceTrustError } from './cli-failure.js';
 import { buildDevinCapabilityDetail, formatDevinFlagList, isDevinBannerLine, isDevinToolRejectionText } from './devin-diagnostics.js';
 import { buildAtifDigest, resolveAtifTurnUsage, summarizeAtifEntry, endedWithoutAnswer, extractRejectionEvidence, extractBlockedCommands, sliceStepsFromOffset, type AtifStepSummary } from './devin-atif.js';
@@ -739,6 +740,10 @@ const sessionApprovedTools = new Set<string>();
 function isToolSessionApproved(sessionId: string, toolName: string, input: Record<string, unknown>): boolean {
   if (isEphemeralSession(sessionId)) return false;
   if (sessionApprovedTools.size === 0) return false;
+  // Bash は全コマンドがルールに一致する場合だけ自動承認する（それ以外は人に確認）
+  if (toolName === 'Bash' && typeof input.command === 'string') {
+    return isBashAutoApprovedByRules([...sessionApprovedTools], input.command);
+  }
   for (const rule of sessionApprovedTools) {
     if (matchesToolRule(rule, toolName, input)) return true;
   }
@@ -1215,8 +1220,10 @@ async function sendPromptToAiSdk(
       allowedTools: options.crossAskBashAllow ? [...options.crossAskBashAllow] : [],
       readonlyBashCommands: [],
       writeBashCommands: PLAN_WRITE_BASH_COMMANDS,
+      allowBacklogSkill: false,
     });
     if (decision.behavior !== 'allow') return false;
+    if (!isShellCommandWithinProject(command, isDeniedProjectRelativePath)) return false;
     for (const segment of splitShellSegments(command)) {
       for (const token of tokenizeSegment(segment)) {
         if (isDeniedProjectRelativePath(token)) return false;
@@ -1497,6 +1504,7 @@ async function sendPromptToAiSdk(
             writeBashCommands: PLAN_WRITE_BASH_COMMANDS,
             writeTools: PLAN_WRITE_TOOLS,
             skipPermissions: !!getServerSkipPermissions(),
+            homeDir: os.homedir(),
           });
           if (decision.behavior === 'deny') {
             console.warn(`🛑 [SDK] Denied by PreToolUse gate (plan mode): ${toolName} [${decision.reason}]`);
@@ -1630,6 +1638,7 @@ async function sendPromptToAiSdk(
         writeBashCommands: PLAN_WRITE_BASH_COMMANDS,
         writeTools: PLAN_WRITE_TOOLS,
         skipPermissions: !!getServerSkipPermissions(),
+        homeDir: os.homedir(),
       });
       if (decision.behavior === 'deny') {
         console.warn(`🛑 [SDK] Denied by strictReadonly policy (plan mode, canUseTool fallback): ${toolName} [${decision.reason}]`);

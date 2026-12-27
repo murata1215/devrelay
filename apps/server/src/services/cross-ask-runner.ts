@@ -231,7 +231,7 @@ export async function runCrossProjectAsk(input: RunCrossProjectAskInput): Promis
       envEnabled: decideOrgFlag(orgFeatures.sharedInvestigation, isSharedInvestigationEnabled(process.env.DEVRELAY_SHARED_INVESTIGATION)),
       projectEnabled: targetProject.sharedInvestigation,
       toolsRaw: targetProject.sharedInvestigationTools,
-      capabilityDeclared: agentHasCapability(targetProject.machine.id, 'cross-ask-shared-investigation'),
+      capabilityDeclared: agentHasCapability(targetProject.machine.id, 'cross-ask-shared-investigation-strict'),
     });
     if (sharedInvestigation.bashAllowed) {
       crossAskBashAllow = [...sharedInvestigation.rules];

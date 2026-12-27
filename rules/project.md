@@ -2853,6 +2853,7 @@ test009 で「TEST.TXT を作る作業をしてみてください」（`e.` で�
    gemini のハードコード `auto_edit`（plan モードを見ない）、PTY/terminalMode（`canUseTool` 自体を
    使わない）、devin（`usePlanMode` を常に false に強制、別のガードで担保）、Windows agent
    （`plan-permission.ts` 自体が存在しない）。
+   - 追記（2026-12-27）: Bash の引数の判定は対応済み（`packages/shared/src/shell-command-rules.ts`）。
 
 ---
 
@@ -3606,3 +3607,14 @@ Claude の `usageData.modelUsage`（`costUSD`・`outputTokens`）はスレッド
 モデルを切り替えた直後のターンが旧モデルで表示された。使用モデルは Agent が記録した
 `usageData.model` を優先し、記録が当てにならない場合（Haiku・欠落）だけ前ターンとの差分で補う。
 `modelUsage` を新しく読むコードを書くときは、前の AI ターンの `usageData` を一緒に渡すこと。
+
+## Bash コマンドの可否は 1 つの解析器で判定し、解釈できない入力は拒否する（2026-12-27）
+
+- コマンド文字列の解析は `parseShellCommand()`（shared）だけで行う。Agent 側で独自の分割や引用符の
+  処理を書き足さない。解析失敗は拒否（自動承認の判定では人に確認）。
+- 読み取り専用として許可するコマンドを増やすときは、そのコマンドの引数で書き込み・実行・送信が
+  できないかを確認し、必要なら `checkCommandArguments()` に足す。
+- 入力例は `packages/shared/tests/fixtures/shell-command-cases.mjs` に足し、shared・linux・macos の
+  テストで同じ表を使う。
+- `plan-permission.ts` と `task-run-rules.ts` は linux と macos で同一に保つ（テストで固定）。
+- タスクは持ち主が指定したコマンドを実行するため、引数の判定を適用しない。
