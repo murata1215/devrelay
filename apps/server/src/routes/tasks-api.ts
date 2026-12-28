@@ -3,7 +3,8 @@
  *
  * ログイントークンのみ受け付ける（`authenticate`。PAT・マシントークンは不可＝作業中の AI が
  * 自分用のタスクを作れない）。他人のタスクは存在しないのと同じ 404。
- * DEVRELAY_TASKS が OFF、または DB 変更 0046 が未適用の間は status 以外すべて 404。
+ * DEVRELAY_TASKS が OFF、または DB 変更 0046・0047 が未適用の間は status 以外すべて 404。
+ * MCP から登録されたタスクは、ここで確認（review）するまで有効化も実行もできない。
  */
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { prisma } from '../db/client.js';
@@ -13,113 +14,30 @@ import {
   checkCron,
   checkTaskInput,
   graceDeadline,
-  isTasksEnabled,
+  isUnreviewedTask,
   nextRunAfter,
-  taskTargetProblem,
   TASK_DEFAULT_TIMEZONE,
-  TASK_PERMISSION_PROBLEM,
   type TaskInput,
 } from '../services/task-schedule-rules.js';
-import { dispatchTaskRun, isAgentOpen, readTargetState } from '../services/task-dispatch.js';
-import { finalizeTaskRun, flushMissedNotifications } from '../services/task-finalize.js';
+import { dispatchTaskRun } from '../services/task-dispatch.js';
+import { flushMissedNotifications } from '../services/task-finalize.js';
+import { checkTarget, isAgentOpen, targetProblem } from '../services/task-target.js';
+import {
+  cancelPendingRuns,
+  describeTask,
+  findOwnTask,
+  isTaskFeatureAvailable,
+  listOwnTasks,
+} from '../services/task-store.js';
 
-/** 一覧の上にまとめる結果 */
-const ATTENTION_PREFIXES = ['failed_', 'unknown', 'missed'];
 const EDITABLE_FIELDS = [
   'name', 'description', 'prompt', 'cron', 'timezone', 'projectId', 'graceMinutes', 'timeoutMinutes',
 ] as const;
 
-let tablesReady = false;
-
-/** 0046 が適用済みか（一度確認できたら覚えておく） */
-async function areTaskTablesReady(): Promise<boolean> {
-  if (tablesReady) return true;
-  try {
-    await prisma.scheduledTask.findFirst({ select: { id: true } });
-    await prisma.scheduledTaskRun.findFirst({ select: { id: true } });
-    await prisma.scheduledTaskEdit.findFirst({ select: { id: true } });
-    tablesReady = true;
-  } catch {
-    return false;
-  }
-  return true;
-}
-
-async function isAvailable(): Promise<boolean> {
-  return isTasksEnabled(process.env.DEVRELAY_TASKS) && (await areTaskTablesReady());
-}
+const UNREVIEWED_ERROR = 'MCP から登録されたタスクです。内容を確認してから操作してください';
 
 const userIdOf = (request: FastifyRequest): string => (request as any).user.id as string;
 const notFound = (reply: FastifyReply) => reply.status(404).send({ error: 'Not found' });
-
-function findOwnTask(userId: string, id: string) {
-  return prisma.scheduledTask.findFirst({ where: { id, userId, deletedAt: null } });
-}
-
-/** 実行先が持ち主自身のもので、いまタスクに使えるか。使えなければ理由を返す */
-async function checkTarget(userId: string, projectId: string): Promise<string | null> {
-  const project = await prisma.project.findFirst({
-    where: { id: projectId, deletedAt: null, machine: { userId, deletedAt: null } },
-    include: { machine: true },
-  });
-  if (!project) return '実行先が見つかりません';
-  return targetProblem(project);
-}
-
-/** 登録時に使えない理由。オフラインは登録できる（送信の時に確かめ直す） */
-function targetProblem(
-  project: { machineId: string; defaultAi: string; terminalMode: boolean; machine: { skipPermissions: boolean } },
-): string | null {
-  if (!project.machine.skipPermissions) return TASK_PERMISSION_PROBLEM;
-  const problem = taskTargetProblem(readTargetState(project, project.machineId));
-  return problem === 'offline' ? null : problem;
-}
-
-type TaskRow = NonNullable<Awaited<ReturnType<typeof findOwnTask>>>;
-
-/** 一覧・詳細の 1 件 */
-async function describeTask(task: TaskRow) {
-  const [project, lastRun, activeRun] = await Promise.all([
-    prisma.project.findUnique({ where: { id: task.projectId }, include: { machine: true } }),
-    prisma.scheduledTaskRun.findFirst({
-      where: { taskId: task.id, state: 'done', outcome: { notIn: ['skipped', 'cancelled'] } },
-      orderBy: [{ scheduledFor: 'desc' }],
-    }),
-    task.activeRunId
-      ? prisma.scheduledTaskRun.findUnique({ where: { id: task.activeRunId }, select: { state: true, reason: true } })
-      : null,
-  ]);
-  const targetMissing = !project || !!project.deletedAt || !!project.machine.deletedAt || project.machine.userId !== task.userId;
-  return {
-    id: task.id,
-    name: task.name,
-    description: task.description,
-    prompt: task.prompt,
-    cron: task.cron,
-    timezone: task.timezone,
-    projectId: task.projectId,
-    targetName: targetMissing ? null : `${project.machine.displayName ?? project.machine.name} / ${project.displayName ?? project.name}`,
-    // 質問が出ると答える人がいないまま時間切れになるので、画面で注意を出す
-    askEnabled: !targetMissing && !project.machine.disableAsk,
-    graceMinutes: task.graceMinutes,
-    timeoutMinutes: task.timeoutMinutes,
-    enabled: task.enabled,
-    autoStoppedAt: task.autoStoppedAt,
-    nextRunAt: task.enabled ? task.nextRunAt : null,
-    activeState: activeRun ? (activeRun.state === 'pending' ? 'waiting' : 'running') : null,
-    activeReason: activeRun?.state === 'pending' ? activeRun.reason : null,
-    lastOutcome: lastRun?.outcome ?? null,
-    lastRunAt: lastRun?.endedAt ?? null,
-    needsAttention:
-      !!task.autoStoppedAt || targetMissing || ATTENTION_PREFIXES.some((p) => lastRun?.outcome?.startsWith(p)),
-  };
-}
-
-/** 停止・削除: 待機中の回を取り消す（実行中の回は最後まで） */
-async function cancelPendingRuns(taskId: string, reason: string): Promise<void> {
-  const pending = await prisma.scheduledTaskRun.findMany({ where: { taskId, state: 'pending' }, select: { id: true } });
-  for (const run of pending) await finalizeTaskRun(run.id, 'cancelled', { reason });
-}
 
 /** `authenticate` と同じ場所（ヘッダー、無ければ `?token=`）のトークンを見る */
 async function rejectDelegatedToken(request: FastifyRequest, reply: FastifyReply) {
@@ -136,20 +54,14 @@ export async function tasksApiRoutes(app: FastifyInstance) {
   app.addHook('preHandler', rejectDelegatedToken);
 
   // 画面が入口を出すかどうかの判定。これだけは無効でも 200 を返す
-  app.get('/api/tasks/status', async () => ({ enabled: await isAvailable() }));
+  app.get('/api/tasks/status', async () => ({ enabled: await isTaskFeatureAvailable() }));
 
   app.register(async (scoped) => {
     scoped.addHook('preHandler', async (_request, reply) => {
-      if (!(await isAvailable())) return notFound(reply);
+      if (!(await isTaskFeatureAvailable())) return notFound(reply);
     });
 
-    scoped.get('/api/tasks', async (request) => {
-      const tasks = await prisma.scheduledTask.findMany({
-        where: { userId: userIdOf(request), deletedAt: null },
-        orderBy: { createdAt: 'asc' },
-      });
-      return { tasks: await Promise.all(tasks.map(describeTask)) };
-    });
+    scoped.get('/api/tasks', async (request) => ({ tasks: await listOwnTasks(userIdOf(request)) }));
 
     scoped.get('/api/tasks/targets', async (request) => {
       const projects = await prisma.project.findMany({
@@ -222,6 +134,7 @@ export async function tasksApiRoutes(app: FastifyInstance) {
         if (problem) return reply.status(400).send({ error: problem });
       }
       const enabled = typeof body.enabled === 'boolean' ? body.enabled : task.enabled;
+      if (enabled && isUnreviewedTask(task)) return reply.status(409).send({ error: UNREVIEWED_ERROR });
 
       const edits = EDITABLE_FIELDS.map((field) => ({
         field: field as string,
@@ -250,6 +163,21 @@ export async function tasksApiRoutes(app: FastifyInstance) {
       return { task: await describeTask(updated!) };
     });
 
+    // MCP 登録分を「指示文を読んだ」と記録する。有効にはしない
+    scoped.post('/api/tasks/:id/review', async (request, reply) => {
+      const userId = userIdOf(request);
+      const task = await findOwnTask(userId, (request.params as { id: string }).id);
+      if (!task) return notFound(reply);
+      if (isUnreviewedTask(task)) {
+        const reviewedAt = new Date();
+        await prisma.scheduledTask.update({ where: { id: task.id }, data: { reviewedAt } });
+        await prisma.scheduledTaskEdit.create({
+          data: { taskId: task.id, userId, field: 'reviewed', before: 'null', after: JSON.stringify(reviewedAt) },
+        });
+      }
+      return { task: await describeTask((await findOwnTask(userId, task.id))!) };
+    });
+
     scoped.delete('/api/tasks/:id', async (request, reply) => {
       const task = await findOwnTask(userIdOf(request), (request.params as { id: string }).id);
       if (!task) return notFound(reply);
@@ -264,6 +192,7 @@ export async function tasksApiRoutes(app: FastifyInstance) {
     scoped.post('/api/tasks/:id/run', async (request, reply) => {
       const task = await findOwnTask(userIdOf(request), (request.params as { id: string }).id);
       if (!task) return notFound(reply);
+      if (isUnreviewedTask(task)) return reply.status(409).send({ error: UNREVIEWED_ERROR });
       const now = new Date();
       // 実行中の claim と記録の作成を同時に行う（連打しても 1 回だけ）
       const run = await prisma.$transaction(async (tx) => {

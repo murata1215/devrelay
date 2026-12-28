@@ -20,7 +20,7 @@ describe('送信の入口', () => {
   });
 
   test('機体の設定を書き換えない', () => {
-    for (const f of ['services/task-dispatch.ts', 'services/task-scheduler.ts', 'services/task-finalize.ts', 'routes/tasks-api.ts']) {
+    for (const f of ['services/task-dispatch.ts', 'services/task-scheduler.ts', 'services/task-finalize.ts', 'services/task-store.ts', 'services/task-target.ts', 'mcp/task-tools.ts', 'routes/tasks-api.ts']) {
       assert.doesNotMatch(read(f), /prisma\.machine\.(update|upsert)|pushConfigUpdate/, f);
     }
   });
@@ -34,7 +34,7 @@ describe('送信の入口', () => {
   });
 
   test('チャット・MCP・agent-manager は task-dispatch / task-scheduler を参照しない', () => {
-    for (const f of ['mcp/tools.ts', 'services/command-handler.ts', 'services/agent-manager.ts', 'platforms/web.ts']) {
+    for (const f of ['mcp/tools.ts', 'mcp/task-tools.ts', 'services/task-store.ts', 'services/task-target.ts', 'services/command-handler.ts', 'services/agent-manager.ts', 'platforms/web.ts']) {
       assert.doesNotMatch(read(f), /task-dispatch|task-scheduler/, f);
     }
   });

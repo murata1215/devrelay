@@ -30,7 +30,8 @@ const ACTIVE_STATES = ['sending', 'running'];
 /** 未実行になって、まだ通知していない回 */
 const missedQueue = new Set<string>();
 
-async function notifyOwner(
+/** 持ち主への通知（通知一覧・プッシュ） */
+export async function notifyTaskOwner(
   userId: string,
   projectId: string | null,
   projectName: string,
@@ -78,7 +79,7 @@ export async function flushMissedNotifications(): Promise<void> {
       const task = await prisma.scheduledTask.findUnique({ where: { id: taskId } });
       if (!task) continue;
       const reason = latest.reason ?? TASK_OUTCOME_LABELS.missed;
-      await notifyOwner(
+      await notifyTaskOwner(
         latest.userId,
         latest.projectId ?? task.projectId,
         latest.projectName ?? 'タスク',
@@ -148,7 +149,7 @@ export async function finalizeTaskRun(
     queueMissedRun(run.id);
   } else if (shouldNotifyOutcome(outcome)) {
     const label = TASK_OUTCOME_LABELS[outcome];
-    await notifyOwner(
+    await notifyTaskOwner(
       run.userId,
       run.projectId,
       run.projectName ?? 'タスク',
@@ -158,7 +159,7 @@ export async function finalizeTaskRun(
     );
   }
   if (autoStop) {
-    await notifyOwner(
+    await notifyTaskOwner(
       run.userId,
       run.projectId,
       run.projectName ?? 'タスク',

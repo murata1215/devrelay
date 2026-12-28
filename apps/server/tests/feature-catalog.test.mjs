@@ -49,7 +49,8 @@ describe('機能一覧の載せ忘れ', () => {
   });
 
   test('MCP ツール', () => {
-    const tools = matches(read('apps/server/src/mcp/tools.ts'), /server\.tool\(\s*'([a-z_]+)'/g);
+    const source = tsFiles(path.join(serverRoot, 'src/mcp')).map((f) => readFileSync(f, 'utf8')).join('\n');
+    const tools = matches(source, /server\.tool\(\s*'([a-z_]+)'/g);
     assert.ok(tools.length > 10);
     assert.deepEqual(missing(tools, listed('mcpTools')), []);
   });

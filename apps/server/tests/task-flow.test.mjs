@@ -477,6 +477,16 @@ describe('予定の判定', () => {
     assert.equal(db.message.filter((m) => m.role === 'ai').length, 1);
   });
 
+  test('0047 の列が無ければ、後始末もせずスケジューラを始めない', async (t) => {
+    await seed();
+    await manualRun('r1');
+    prisma.scheduledTask.findFirst = async () => { throw new Error('column "createdVia" does not exist'); };
+    const interval = t.mock.method(globalThis, 'setInterval');
+    await startTaskScheduler();
+    assert.equal(interval.mock.callCount(), 0);
+    assert.equal(runOf('r1').state, 'running');
+  });
+
   test('DB 変更が未適用（起動時の後始末が失敗）ならスケジューラは例外を外に出さず始めない', async (t) => {
     await seed();
     prisma.scheduledTaskRun.findMany = async () => { throw new Error('relation does not exist'); };

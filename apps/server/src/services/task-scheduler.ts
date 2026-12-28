@@ -7,6 +7,7 @@
 import { prisma } from '../db/client.js';
 import { dispatchTaskRun, cancelTaskTurn } from './task-dispatch.js';
 import { finalizeTaskRun, flushMissedNotifications, queueMissedRun, recoverTaskRunsOnStartup } from './task-finalize.js';
+import { checkTaskTables } from './task-store.js';
 import { dueSlots, graceDeadline, nextRunAfter, isTasksEnabled } from './task-schedule-rules.js';
 
 const TICK_MS = 60_000;
@@ -124,14 +125,18 @@ export async function tickTaskScheduler(now: Date = new Date()): Promise<void> {
 }
 
 /**
- * 起動時の後始末をしてからタイマーを始める。後始末に失敗したら（0046 未適用など）始めない。
+ * 起動時の後始末をしてからタイマーを始める。0046・0047 が未適用、または後始末に失敗したら始めない。
  */
 export async function startTaskScheduler(): Promise<void> {
   if (!isTasksEnabled(process.env.DEVRELAY_TASKS)) return;
+  if (!(await checkTaskTables())) {
+    console.error('⚠️ [task] scheduler not started (DB 変更 0046・0047 は適用済みですか)');
+    return;
+  }
   try {
     await recoverTaskRunsOnStartup();
   } catch (err) {
-    console.error('⚠️ [task] scheduler not started (DB 変更 0046 は適用済みですか):', (err as Error).message);
+    console.error('⚠️ [task] scheduler not started (起動時の後始末に失敗):', (err as Error).message);
     return;
   }
   setInterval(() => void tickTaskScheduler(), TICK_MS).unref();

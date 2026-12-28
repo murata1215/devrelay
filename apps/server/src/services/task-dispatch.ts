@@ -12,10 +12,8 @@ import {
   execConversation,
   startSession,
   cancelAiProcess,
-  getConnectedAgents,
-  getAgentAvailableAiTools,
-  isAgentOutdated,
 } from './agent-manager.js';
+import { readTargetState } from './task-target.js';
 import {
   createSession,
   resolveScopeOptionsForSession,
@@ -38,35 +36,13 @@ import {
   taskTargetProblem,
   TASK_MAX_PROMPT_LENGTH,
   TASK_PERMISSION_PROBLEM,
-  type TaskTargetState,
+  isUnreviewedTask,
 } from './task-schedule-rules.js';
 
 /** session:start の登録を待つ時間（クロスプロジェクト実行と同じ間合い） */
 const SESSION_START_DELAY_MS = 500;
 
 export type DispatchResult = 'sent' | 'waiting' | 'finished' | 'noop';
-
-/** Agent の接続が開いているか（登録があるだけでは不十分） */
-export function isAgentOpen(machineId: string): boolean {
-  const ws = getConnectedAgents().get(machineId);
-  return !!ws && ws.readyState === ws.OPEN;
-}
-
-/** 実行先の現在の状態（画面の選択肢と送信直前の確認で共用） */
-export function readTargetState(
-  project: { defaultAi: string; terminalMode: boolean },
-  machineId: string,
-): TaskTargetState {
-  const tools = getAgentAvailableAiTools(machineId);
-  return {
-    defaultAi: project.defaultAi,
-    terminalMode: project.terminalMode,
-    connected: isAgentOpen(machineId),
-    outdated: isAgentOutdated(machineId),
-    // 使える AI を申告しない Agent は確かめられないので、そのまま送る
-    aiAvailable: tools.length === 0 || tools.includes(project.defaultAi as AiTool),
-  };
-}
 
 /** 実行先のプロジェクトで別の会話やタスクが実行中か */
 async function isProjectBusy(machineId: string, projectId: string): Promise<boolean> {
@@ -101,6 +77,8 @@ export async function dispatchTaskRun(runId: string): Promise<DispatchResult> {
   if (!task || task.deletedAt || (run.trigger === 'schedule' && !task.enabled)) {
     return finish('cancelled', 'タスクが停止または削除されました');
   }
+  // MCP 登録分は、持ち主が画面で確認するまで予定でも手動でも送らない
+  if (isUnreviewedTask(task)) return finish('cancelled', '持ち主が内容を確認していません');
   if (Date.now() >= run.graceDeadline.getTime()) {
     return finish('missed', run.reason ?? '猶予のうちに送れませんでした');
   }

@@ -73,7 +73,7 @@ export const FEATURE_CATALOG: readonly FeatureDefinition[] = [
   { id: 'build-log', category: 'AI実行', name: 'ビルド履歴', description: '実行のたびに番号と要約を記録する', commandLabel: 'b', commandTypes: ['build'], screens: ['/projects'] },
   { id: 'terminal-mode', category: 'AI実行', name: '端末モード', description: 'Claude を端末（PTY）経由で動かす', screens: ['/machines'], settingKeys: ['terminal_ai_provider'] },
   { id: 'sandbox', category: 'AI実行', name: 'Sandbox 実行', description: '外向き通信を制限して実行する（Windows）', screens: ['/machines'] },
-  { id: 'tasks', category: 'AI実行', name: 'タスク（定期実行）', description: '決めた時刻に持ち主の指示として実行し、成否を記録する（段階 1）', screens: ['/tasks'], env: ['DEVRELAY_TASKS'] },
+  { id: 'tasks', category: 'AI実行', name: 'タスク（定期実行）', description: '決めた時刻に持ち主の指示として実行し、成否を記録する（段階 1）', screens: ['/tasks'], mcpTools: ['register_scheduled_task', 'list_scheduled_tasks', 'stop_scheduled_task'], env: ['DEVRELAY_TASKS', 'DEVRELAY_MCP_TASKS'] },
   { id: 'raw-completion', category: 'AI実行', name: '素の補完 API', description: '他のプログラムから AI を 1 回だけ呼ぶ' },
 
   // ---------------- AIによる補助 ----------------

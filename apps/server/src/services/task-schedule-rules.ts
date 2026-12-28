@@ -15,8 +15,20 @@ export const TASK_DEFAULT_TIMEOUT_MINUTES = 30;
 export const TASK_MAX_TIMEOUT_MINUTES = 110;
 export const TASK_MAX_GRACE_MINUTES = 24 * 60;
 export const TASK_MAX_PROMPT_LENGTH = 4000;
+/** MCP から登録して未確認のままにできる数（1 人あたり） */
+export const TASK_MAX_UNREVIEWED = 20;
 /** 停止していた間の予定をさかのぼって記録する上限 */
 export const TASK_MAX_BACKFILL_SLOTS = 20;
+
+/** MCP から登録して、持ち主が画面で確認していないタスクか。この間は有効化も実行もしない */
+export function isUnreviewedTask(task: { createdVia?: string; reviewedAt?: Date | null }): boolean {
+  return task.createdVia === 'mcp' && !task.reviewedAt;
+}
+
+/** MCP のタスクツールを登録するか。機能本体が有効なときだけ（`DEVRELAY_MCP_TASKS=0` で MCP だけ止める） */
+export function isMcpTasksEnabled(tasks: string | undefined, mcpTasks: string | undefined): boolean {
+  return isTasksEnabled(tasks) && mcpTasks !== '0';
+}
 
 export type CronCheck = { ok: true; next: Date[] } | { ok: false; error: string };
 

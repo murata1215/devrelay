@@ -13,6 +13,8 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { registerMcpTools } from './tools.js';
+import { registerTaskTools, TASK_TOOL_INSTRUCTIONS } from './task-tools.js';
+import { isMcpTasksEnabled } from '../services/task-schedule-rules.js';
 import { resolveBearerIdentity } from './auth.js';
 import { oauthRoutes } from './oauth.js';
 
@@ -63,16 +65,19 @@ export async function mcpRoutes(app: FastifyInstance) {
     }
     const userId = identity.userId;
 
+    const tasksEnabled = isMcpTasksEnabled(process.env.DEVRELAY_TASKS, process.env.DEVRELAY_MCP_TASKS);
+
     // MCP サーバーインスタンスを作成（リクエストごと。ステートレス設計）
     const mcpServer = new McpServer({
       name: 'devrelay',
       version: '1.0.0',
     }, {
-      instructions: SERVER_INSTRUCTIONS,
+      instructions: tasksEnabled ? SERVER_INSTRUCTIONS + TASK_TOOL_INSTRUCTIONS : SERVER_INSTRUCTIONS,
     });
 
     // ツールを登録（userId をクロージャで渡す）
     registerMcpTools(mcpServer, userId, { method: identity.method, pat: identity.pat });
+    if (tasksEnabled) registerTaskTools(mcpServer, userId);
 
     // Streamable HTTP トランスポート
     const transport = new StreamableHTTPServerTransport({
