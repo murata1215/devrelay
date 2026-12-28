@@ -518,6 +518,19 @@ process.env.DEVRELAY_KNOWLEDGE = '0';
     assert.equal((await call('GET', '/api/tasks', 'drp_personal_token')).statusCode, 401);
   });
 
+  test('OAuth で渡したトークンは 403（ヘッダーでも ?token= でも）', async () => {
+    for (const token of ['oauth_client', 'refresh_client']) {
+      db.authSession.push({ id: token, userId: 'u1', token, expiresAt: new Date(Date.now() + 40 * 86400_000) });
+      for (const [method, url, payload] of [
+        ['GET', '/api/tasks'], ['POST', '/api/tasks', body], ['PATCH', '/api/tasks/t1', { enabled: true }],
+        ['DELETE', '/api/tasks/t1'], ['POST', '/api/tasks/t1/run'],
+      ]) assert.equal((await call(method, url, token, payload)).statusCode, 403, `${token} ${method} ${url}`);
+      assert.equal((await call('GET', `/api/tasks?token=${token}`, null)).statusCode, 403);
+    }
+    assert.equal(db.scheduledTask.length, 1);
+    assert.equal(execSends().length, 0);
+  });
+
   test('持ち主以外は閲覧・編集・削除・今すぐ実行ができない', async () => {
     for (const [method, url, payload] of [
       ['GET', '/api/tasks/t1'], ['GET', '/api/tasks/t1/runs'], ['PATCH', '/api/tasks/t1', { name: 'x' }],

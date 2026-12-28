@@ -15,6 +15,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'crypto';
 import { prisma } from '../db/client.js';
+import { OAUTH_ACCESS_TOKEN_PREFIX, OAUTH_REFRESH_TOKEN_PREFIX } from '../services/token-kind-rules.js';
 
 /** サーバーの公開 URL */
 const SERVER_URL = process.env.PUBLIC_URL || 'https://app.devrelay.io';
@@ -296,7 +297,7 @@ export async function oauthRoutes(app: FastifyInstance) {
       authorizationCodes.delete(code);
 
       // アクセストークンを AuthSession に永続化（サーバー再起動後も有効）
-      const accessToken = crypto.randomBytes(32).toString('hex');
+      const accessToken = `${OAUTH_ACCESS_TOKEN_PREFIX}${crypto.randomBytes(32).toString('hex')}`;
       const expiresIn = 3600; // 1時間
       const accessExpiresAt = new Date(Date.now() + expiresIn * 1000);
       await prisma.authSession.create({
@@ -307,7 +308,7 @@ export async function oauthRoutes(app: FastifyInstance) {
       const refreshToken = crypto.randomBytes(32).toString('hex');
       const refreshExpiresAt = new Date(Date.now() + 30 * 24 * 3600 * 1000);
       await prisma.authSession.create({
-        data: { userId: authCode.userId, token: `refresh_${refreshToken}`, expiresAt: refreshExpiresAt },
+        data: { userId: authCode.userId, token: `${OAUTH_REFRESH_TOKEN_PREFIX}${refreshToken}`, expiresAt: refreshExpiresAt },
       });
 
       console.log(`🔐 [OAuth] Access token issued (DB) for user ${authCode.userId.slice(0, 8)}...`);
@@ -329,7 +330,7 @@ export async function oauthRoutes(app: FastifyInstance) {
 
       // リフレッシュトークンを DB で検証
       const refreshSession = await prisma.authSession.findUnique({
-        where: { token: `refresh_${refreshToken}` },
+        where: { token: `${OAUTH_REFRESH_TOKEN_PREFIX}${refreshToken}` },
         include: { user: true },
       });
       if (!refreshSession || refreshSession.expiresAt < new Date()) {
@@ -337,7 +338,7 @@ export async function oauthRoutes(app: FastifyInstance) {
       }
 
       // 新しいアクセストークンを AuthSession に永続化
-      const newAccessToken = crypto.randomBytes(32).toString('hex');
+      const newAccessToken = `${OAUTH_ACCESS_TOKEN_PREFIX}${crypto.randomBytes(32).toString('hex')}`;
       const expiresIn = 3600;
       const newExpiresAt = new Date(Date.now() + expiresIn * 1000);
       await prisma.authSession.create({

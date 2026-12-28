@@ -57,3 +57,4 @@
 0044	2026-12-08	-	0044_organization_feature_defaults.sql	Organization.featureDefaults 追加（クロスユーザー系・共有リンク系の機能設定を組織単位で上書きする JSON。null=未設定で環境変数へフォールバック）	-
 0045	2026-12-21	-	0045_session_pending_plan.sql	Session.pendingPlanMessageId/pendingPlanAt 追加（MCP 承認待ちプラン。今承認待ちのプランの AI Message id と時刻。null=承認待ちなし）+(userId,pendingPlanAt) index	-
 0046	2026-12-27	-	0046_scheduled_tasks.sql	ScheduledTask / ScheduledTaskRun / ScheduledTaskEdit を新規作成（タスク＝定期実行。既存テーブルは変更しない）	-
+0047	2026-12-28	-	0047_scheduled_task_review.sql	ScheduledTask.createdVia/reviewedAt と ScheduledTaskEdit.via 追加（MCP からのタスク登録）+ 未確認の MCP 登録分を有効にできない CHECK 制約	-

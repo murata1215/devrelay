@@ -783,6 +783,8 @@ model ScheduledTask {
   nextRunAt           DateTime?
   activeRunId         String?   // 実行中（待機中を含む）の ScheduledTaskRun.id。重ねて実行しないための claim
   deletedAt           DateTime?
+  createdVia          String    @default("web") // 'web' | 'mcp'（0047）
+  reviewedAt          DateTime? // MCP 登録分を持ち主が画面で確認した日時。null の間は有効にできない
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
 
@@ -829,6 +831,7 @@ model ScheduledTaskEdit {
   field     String
   before    String
   after     String
+  via       String   @default("web") // 'web' | 'mcp'（0047）
   createdAt DateTime @default(now())
 
   @@index([taskId, createdAt])

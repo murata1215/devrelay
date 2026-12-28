@@ -8,6 +8,7 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { prisma } from '../db/client.js';
 import { authenticate } from './auth.js';
+import { isDelegatedToken } from '../services/token-kind-rules.js';
 import {
   checkCron,
   checkTaskInput,
@@ -120,8 +121,19 @@ async function cancelPendingRuns(taskId: string, reason: string): Promise<void> 
   for (const run of pending) await finalizeTaskRun(run.id, 'cancelled', { reason });
 }
 
+/** `authenticate` と同じ場所（ヘッダー、無ければ `?token=`）のトークンを見る */
+async function rejectDelegatedToken(request: FastifyRequest, reply: FastifyReply) {
+  const header = request.headers.authorization;
+  const token = header?.startsWith('Bearer ') ? header.substring(7) : (request.query as { token?: string }).token;
+  if (token && isDelegatedToken(token)) {
+    return reply.status(403).send({ error: 'タスクは画面にログインして操作してください' });
+  }
+}
+
 export async function tasksApiRoutes(app: FastifyInstance) {
   app.addHook('preHandler', authenticate);
+  // MCP クライアントなどに渡した OAuth のトークンでは、タスクの有効化・実行をさせない
+  app.addHook('preHandler', rejectDelegatedToken);
 
   // 画面が入口を出すかどうかの判定。これだけは無効でも 200 を返す
   app.get('/api/tasks/status', async () => ({ enabled: await isAvailable() }));
