@@ -48,6 +48,14 @@ DB 変更台帳そのものの規約は `doc/db-changes.md`。
   （capability `cross-ask-shared-investigation-strict`）
 - **戻し方**: スイッチは無い。`git revert` して `u`
 
+## MCP からのタスク登録（2026-12-28）
+
+- **DB 適用が必要**: `0047_scheduled_task_review.sql`（0046 の後。**サーバー再起動より先**。未適用だとタスク機能だけ止まる）
+- **挙動の変化**: MCP ツールが 3 つ増える（`DEVRELAY_TASKS=1` のときだけ）。タスク API は OAuth で発行したトークンを 403 にする
+- **発行済みの OAuth トークン**: 接頭辞が無いためログイン用と区別できず、最後の利用から最長 30 日は通る
+- **Agent**: `u` 不要
+- **戻し方**: `DEVRELAY_MCP_TASKS=0`（MCP ツールのみ。OAuth の拒否は戻らない）
+
 ## タスク（定期実行）段階1（2026-12-27、2026-12-28 に作り替え）
 
 - **DB 適用が必要**: `0046_scheduled_tasks.sql`（新規 3 表のみ）。適用するまで `DEVRELAY_TASKS` は `0` のまま
