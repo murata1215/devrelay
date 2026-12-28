@@ -1,6 +1,7 @@
 import { apiUrl } from '../lib/base';
 import { useState, useEffect, useCallback } from 'react';
 import { useLanguage } from '../contexts/LanguageContext';
+import { getToken } from '../lib/api';
 
 /** プロジェクト別の未処理会話数 */
 interface ProjectCount {
@@ -21,7 +22,7 @@ interface ReportItem {
 
 /** API リクエスト用ヘルパー */
 function getAuthHeaders(): HeadersInit {
-  const token = localStorage.getItem('token');
+  const token = getToken();
   return {
     Authorization: `Bearer ${token}`,
     'Content-Type': 'application/json',
@@ -127,7 +128,7 @@ export function DevReportsPage() {
 
   /** ZIP ダウンロード */
   const handleDownload = async (reportId: string) => {
-    const token = localStorage.getItem('token');
+    const token = getToken();
     window.open(apiUrl(`/dev-reports/${reportId}/download?token=${token}`), '_blank');
   };
 

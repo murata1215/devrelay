@@ -1,4 +1,4 @@
-import { apiUrl } from '../lib/base';
+import { apiUrl, storageKey } from '../lib/base';
 import { outputFileBaseName } from '@devrelay/shared';
 import { useState, useRef, useEffect, useCallback, useMemo, memo, Fragment, type KeyboardEvent, type ClipboardEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -224,7 +224,7 @@ function nextMessageId(): string {
 // ピン止めタブの永続化（localStorage 管理）
 // ---------------------------------------------------------------------------
 
-const PINNED_TABS_KEY = 'devrelay-pinned-tabs';
+const PINNED_TABS_KEY = storageKey('devrelay-pinned-tabs');
 
 /** ピン止め中のタブ projectId 一覧を取得 */
 function getPinnedTabIds(): Set<string> {
@@ -245,7 +245,7 @@ function savePinnedTabIds(tabs: Tab[]) {
 // タブカスタム名の永続化（localStorage 管理）
 // ---------------------------------------------------------------------------
 
-const TAB_NAMES_KEY = 'devrelay-tab-names';
+const TAB_NAMES_KEY = storageKey('devrelay-tab-names');
 
 /** カスタムタブ名のマッピングを取得（projectId → customName） */
 function getTabNames(): Record<string, string> {
@@ -279,7 +279,7 @@ interface ChatDisplaySettings {
   aiAvatar?: string;
 }
 
-const CHAT_DISPLAY_KEY = 'devrelay-chat-display';
+const CHAT_DISPLAY_KEY = storageKey('devrelay-chat-display');
 const DEFAULT_USER_COLOR = '#5865f2';
 const DEFAULT_AI_COLOR = '#57f287';
 
@@ -3412,7 +3412,7 @@ export function ChatPage() {
           savedNames = Object.keys(serverNames).length > 0 ? serverNames : getTabNames();
           // localStorage を同期
           if (serverPinned.length > 0) {
-            localStorage.setItem('devrelay-pinned-tabs', JSON.stringify(serverPinned));
+            localStorage.setItem(PINNED_TABS_KEY, JSON.stringify(serverPinned));
           }
           // サーバー定義を復元
           if (savedServers.length > 0) {
@@ -3637,14 +3637,14 @@ export function ChatPage() {
     if (!activeMachineId) return;
     if (skipPermissionsMap[activeMachineId] === undefined) {
       fetch(apiUrl(`/machines/${activeMachineId}/skip-permissions`), {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+        headers: { 'Authorization': `Bearer ${getToken()}` }
       }).then(r => r.json()).then(data => {
         setSkipPermissionsMap(prev => ({ ...prev, [activeMachineId]: data.skipPermissions }));
       }).catch(() => {});
     }
     if (disableAskMap[activeMachineId] === undefined) {
       fetch(apiUrl(`/machines/${activeMachineId}/disable-ask`), {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+        headers: { 'Authorization': `Bearer ${getToken()}` }
       }).then(r => r.json()).then(data => {
         setDisableAskMap(prev => ({ ...prev, [activeMachineId]: data.disableAsk }));
       }).catch(() => {});
@@ -3659,7 +3659,7 @@ export function ChatPage() {
     try {
       await fetch(apiUrl(`/machines/${activeMachineId}/skip-permissions`), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getToken()}` },
         body: JSON.stringify({ skipPermissions: newValue }),
       });
     } catch {
@@ -3676,7 +3676,7 @@ export function ChatPage() {
     try {
       await fetch(apiUrl(`/machines/${activeMachineId}/disable-ask`), {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getToken()}` },
         body: JSON.stringify({ disableAsk: newValue }),
       });
     } catch {

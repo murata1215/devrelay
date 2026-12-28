@@ -313,6 +313,11 @@ pnpm -F web build
 Copy-Item C:\devrelay\apps\web\dist\* D:\tsinternal\devrelay\ -Recurse -Force
 ```
 
+> **同じホストに DevRelay を 2 つ置く場合**: ログイン情報などのブラウザ保存名は公開パスごとに
+> 分かれる（`token-tsinternal-devrelay` 等）ので、片方のログインがもう片方を上書きすることはない。
+> ただし同一オリジンなので互いの保存値は読める。利用者や権限を隔離したい場合はホスト名を分ける。
+> ブラウザの通知許可もホスト単位で共有される。
+
 3. そのフォルダに `web.config` を置く（`dist` に含まれないのでコピーで消えない）
 
 ```xml

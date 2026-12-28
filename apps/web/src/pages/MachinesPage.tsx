@@ -1,7 +1,7 @@
 import { apiUrl } from '../lib/base';
 import { Fragment, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { machines, projects as projectsApi } from '../lib/api';
+import { machines, projects as projectsApi, getToken } from '../lib/api';
 import type { Machine, MachineCreateResponse, MachineProjectSettings } from '../lib/api';
 import { useLanguage } from '../contexts/LanguageContext';
 import {
@@ -234,8 +234,8 @@ export function MachinesPage() {
       const [tokenResult, dirsResult, skipResult, autoUpdateResult, capabilityResult, projectSettingsResult] = await Promise.all([
         machines.getToken(machine.id),
         machines.getProjectsDirs(machine.id),
-        fetch(apiUrl(`/machines/${machine.id}/skip-permissions`), { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } }).then(r => r.json()).catch(() => ({ skipPermissions: false })),
-        fetch(apiUrl(`/machines/${machine.id}/auto-update`), { headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` } }).then(r => r.json()).catch(() => ({ autoUpdate: true })),
+        fetch(apiUrl(`/machines/${machine.id}/skip-permissions`), { headers: { 'Authorization': `Bearer ${getToken()}` } }).then(r => r.json()).catch(() => ({ skipPermissions: false })),
+        fetch(apiUrl(`/machines/${machine.id}/auto-update`), { headers: { 'Authorization': `Bearer ${getToken()}` } }).then(r => r.json()).catch(() => ({ autoUpdate: true })),
         machines.getCapabilityConfig(machine.id).catch(() => ({ capabilityConfig: null, capabilitySyncStatus: null, capabilitySyncSupported: null })),
         machines.getProjectSettings(machine.id).catch(() => null),
       ]);
@@ -1020,7 +1020,7 @@ export function MachinesPage() {
                       try {
                         await fetch(apiUrl(`/machines/${settingsTarget!.id}/skip-permissions`), {
                           method: 'PUT',
-                          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+                          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getToken()}` },
                           body: JSON.stringify({ skipPermissions: newValue }),
                         });
                         setSkipPermissions(newValue);
@@ -1058,7 +1058,7 @@ export function MachinesPage() {
                       try {
                         await fetch(apiUrl(`/machines/${settingsTarget!.id}/auto-update`), {
                           method: 'PUT',
-                          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+                          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getToken()}` },
                           body: JSON.stringify({ autoUpdate: newValue }),
                         });
                         setAutoUpdate(newValue);

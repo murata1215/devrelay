@@ -5,6 +5,7 @@ import { settings, platforms, services, agreementTemplate, allowedTools, tokens 
 // packages/shared/src/index.ts（TS ソース）に直接向けているため、
 // 通常の named import で問題ない（CJS interop が発生しないため）。
 import { AI_MODEL_CATALOG, AI_TOOL_NAMES, type ModelSelectableAiTool } from '@devrelay/shared';
+import { storageKey } from '../lib/base';
 import { useAuth } from '../contexts/AuthContext';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { isNotificationSoundEnabled, setNotificationSoundEnabled, playNotificationSound } from '../utils/notification-sound';
@@ -138,7 +139,7 @@ const CUSTOM_MODEL_VALUE = '__custom__';
 const SETTING_AUTO_UPDATE = 'auto_update_enabled';
 
 /** チャット表示設定（localStorage 管理） */
-const CHAT_DISPLAY_KEY = 'devrelay-chat-display';
+const CHAT_DISPLAY_KEY = storageKey('devrelay-chat-display');
 const DEFAULT_USER_COLOR = '#5865f2';
 const DEFAULT_AI_COLOR = '#57f287';
 

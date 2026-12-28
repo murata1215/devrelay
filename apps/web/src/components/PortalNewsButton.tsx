@@ -2,13 +2,17 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useLanguage } from '../contexts/LanguageContext';
 import { portal as portalApi } from '../lib/api';
+import { storageKey } from '../lib/base';
 import { hasUnseenPortalNews, normalizePortalNews, PORTAL_NEWS_SEEN_KEY } from '../lib/portal-rules';
+
+/** 公開パスごとの既読の保存名 */
+const SEEN_KEY = storageKey(PORTAL_NEWS_SEEN_KEY);
 
 /** 既読にする（ポータルを開いたとき・✨ を押したとき）。最新記事の id を覚える */
 export function markPortalNewsSeen(latestId: string | null | undefined) {
   if (!latestId) return;
   try {
-    localStorage.setItem(PORTAL_NEWS_SEEN_KEY, latestId);
+    localStorage.setItem(SEEN_KEY, latestId);
   } catch {
     /* プライベートモード等は無視 */
   }
@@ -16,7 +20,7 @@ export function markPortalNewsSeen(latestId: string | null | undefined) {
 
 function readSeen(): string | null {
   try {
-    return localStorage.getItem(PORTAL_NEWS_SEEN_KEY);
+    return localStorage.getItem(SEEN_KEY);
   } catch {
     return null;
   }

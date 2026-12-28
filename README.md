@@ -481,6 +481,8 @@ registration, Agent rollout). Notes:
   fresh DB to match the hosted instance's schema. For DB changes on an *existing* DB, see
   `apps/server/db/changes/` and `doc/db-changes.md` (`pnpm --filter @devrelay/server db:status`).
 
+**Two installations under one hostname:** when the WebUI is served from a sub-path (`DEVRELAY_WEB_BASE`), account-related browser storage (login token, pinned tabs, tab names, chat display, notification banner state, portal news read marker) is named per base path, e.g. `token-tsinternal-devrelay`, so signing in to one installation no longer overwrites the other. Root (`/`) deployments keep the original names; sub-path users sign in once again after updating. This prevents overwrites only — pages on the same origin can still read each other's storage, so use separate hostnames if you need isolation.
+
 ### Version Management
 
 Update all package versions at once:

@@ -18,6 +18,17 @@
  * ```
  */
 
+import { buildStorageKey } from './storage-key-rules';
+
+/**
+ * この公開パス用のブラウザ保存名を返す（ルート配信なら `name` のまま）。
+ *
+ * ログイン情報など、同じドメインに置いた別の DevRelay と共有してはいけない値に使う。
+ */
+export function storageKey(name: string): string {
+  return buildStorageKey(name, import.meta.env.BASE_URL);
+}
+
 /**
  * `base` を前置した絶対パスを返す。
  *

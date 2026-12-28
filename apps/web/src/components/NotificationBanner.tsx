@@ -1,4 +1,4 @@
-import { apiUrl } from '../lib/base';
+import { apiUrl, storageKey } from '../lib/base';
 /**
  * プッシュ通知の許可バナー
  *
@@ -10,9 +10,9 @@ import { getToken } from '../lib/api';
 import { useLanguage } from '../contexts/LanguageContext';
 
 /** 通知バナーの非表示フラグ（ユーザーが「あとで」を押した場合） */
-const DISMISS_KEY = 'devrelay-push-dismissed';
+const DISMISS_KEY = storageKey('devrelay-push-dismissed');
 /** 通知購読済みフラグ */
-const SUBSCRIBED_KEY = 'devrelay-push-subscribed';
+const SUBSCRIBED_KEY = storageKey('devrelay-push-subscribed');
 
 export function NotificationBanner() {
   const { t } = useLanguage();

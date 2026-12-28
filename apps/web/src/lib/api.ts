@@ -1,4 +1,4 @@
-import { apiUrl, withBase } from './base';
+import { apiUrl, storageKey, withBase } from './base';
 
 // 開発環境では Vite のプロキシ、本番ではリバースプロキシ（Caddy / IIS+ARR）が
 // `<base>api/*` をサーバーへ転送する。サブパス配信に追従させるため `lib/base` 経由で
@@ -15,17 +15,20 @@ import type { UsageThreadRow } from '@devrelay/shared';
 // Content-Type: application/json を付けて Fastify に 400 で弾かれていたバグの修正）
 import { buildRequestHeaders } from './request-headers-rules';
 
-// トークンをlocalStorageに保存
+// トークンをlocalStorageに保存（公開パスごとに別の名前。旧 `token` は別の DevRelay のものかも
+// しれないので、引き継がず削除もしない）
+const TOKEN_KEY = storageKey('token');
+
 export function getToken(): string | null {
-  return localStorage.getItem('token');
+  return localStorage.getItem(TOKEN_KEY);
 }
 
 export function setToken(token: string): void {
-  localStorage.setItem('token', token);
+  localStorage.setItem(TOKEN_KEY, token);
 }
 
 export function clearToken(): void {
-  localStorage.removeItem('token');
+  localStorage.removeItem(TOKEN_KEY);
 }
 
 // APIリクエストのヘルパー

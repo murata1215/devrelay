@@ -60,6 +60,7 @@
     "src/lib/send-target-rules.ts",
     "src/lib/session-info-rules.ts",
     "src/lib/progress-lifecycle-rules.ts",
-    "src/lib/task-rules.ts"
+    "src/lib/task-rules.ts",
+    "src/lib/storage-key-rules.ts"
   ]
 }
