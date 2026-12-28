@@ -2136,6 +2136,8 @@ export interface ScheduledTaskItem {
   graceMinutes: number;
   timeoutMinutes: number;
   enabled: boolean;
+  /** MCP から登録して未確認。確認するまで有効化も実行もできない */
+  needsReview?: boolean;
   autoStoppedAt: string | null;
   nextRunAt: string | null;
   activeState: 'waiting' | 'running' | null;
@@ -2208,6 +2210,10 @@ export const tasks = {
   },
   remove(id: string): Promise<{ ok: boolean }> {
     return request('DELETE', `/tasks/${id}`);
+  },
+  /** MCP から登録されたタスクの指示文を確認したと記録する（有効にはしない） */
+  review(id: string): Promise<{ task: ScheduledTaskItem }> {
+    return request('POST', `/tasks/${id}/review`);
   },
   runNow(id: string): Promise<{ runId: string; result: string }> {
     return request('POST', `/tasks/${id}/run`);

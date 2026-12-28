@@ -11,11 +11,12 @@ import {
   type ScheduledTaskForm,
   type TaskTargetOption,
 } from '../lib/api';
-import { splitTasksByAttention, taskConversationPath, taskOutcomeLabel } from '../lib/task-rules';
+import { splitTasksByAttention, taskConversationPath, taskOutcomeLabel, TASK_UNREVIEWED_LABEL } from '../lib/task-rules';
 
 const INPUT_CLASS = 'w-full bg-[var(--bg-base)] border border-[var(--border-color)] rounded px-2 py-1 text-sm text-[var(--text-primary)]';
 const BUTTON_CLASS = 'px-3 py-1 text-sm rounded border border-[var(--border-color)] text-[var(--text-primary)] hover:bg-[var(--bg-base)] disabled:opacity-50';
 const CARD_CLASS = 'border border-[var(--border-color)] rounded-lg p-3';
+const BADGE_CLASS = 'inline-block px-2 rounded border border-yellow-500 text-yellow-500 text-xs';
 
 const EMPTY_FORM: ScheduledTaskForm = {
   name: '', description: '', prompt: '', cron: '5 9 * * *', timezone: 'Asia/Tokyo',
@@ -207,6 +208,7 @@ function TaskDetail({ task, onChanged, onEdit, onBack }: {
       <button className={BUTTON_CLASS} onClick={onBack}>← 一覧へ</button>
       <div className={`${CARD_CLASS} space-y-1 text-sm`}>
         <h2 className="text-lg font-semibold">{task.name}</h2>
+        {task.needsReview && <span className={BADGE_CLASS}>{TASK_UNREVIEWED_LABEL}</span>}
         {task.description && <div className="text-[var(--text-secondary)]">{task.description}</div>}
         <div>スケジュール: <code>{task.cron}</code>（{task.timezone}）</div>
         <div>実行先: {task.targetName ?? '実行先なし'}</div>
@@ -216,10 +218,19 @@ function TaskDetail({ task, onChanged, onEdit, onBack }: {
           <div className="text-yellow-500">実行先の機体は「Ask無効」が OFF です。AI が質問すると時間切れになることがあります。</div>
         )}
         <pre className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">{task.prompt}</pre>
+        {task.needsReview && (
+          <div className="border border-yellow-500 rounded p-2 space-y-2">
+            <div>
+              このタスクは MCP（外部の AI）から登録されました。指示文・スケジュール・実行先を確認してください。
+              確認するまで有効化も実行もできません。指示は確認なしで実行されます。
+            </div>
+            <button className={BUTTON_CLASS} disabled={busy} onClick={() => act(() => tasksApi.review(task.id))}>内容を確認しました</button>
+          </div>
+        )}
         <div className="flex flex-wrap gap-2 pt-2">
-          <button className={BUTTON_CLASS} disabled={busy || !!task.activeState} onClick={() => act(() => tasksApi.runNow(task.id))}>今すぐ実行</button>
+          <button className={BUTTON_CLASS} disabled={busy || !!task.activeState || task.needsReview} onClick={() => act(() => tasksApi.runNow(task.id))}>今すぐ実行</button>
           <button className={BUTTON_CLASS} disabled={busy} onClick={onEdit}>編集</button>
-          <button className={BUTTON_CLASS} disabled={busy} onClick={() => act(() => tasksApi.update(task.id, { enabled: !task.enabled }))}>
+          <button className={BUTTON_CLASS} disabled={busy || task.needsReview} onClick={() => act(() => tasksApi.update(task.id, { enabled: !task.enabled }))}>
             {task.enabled ? '停止' : '再開'}
           </button>
           <button className={BUTTON_CLASS} disabled={busy} onClick={() => {
@@ -244,6 +255,7 @@ function TaskCard({ task, onOpen }: { task: ScheduledTaskItem; onOpen: () => voi
         <span className="font-semibold">{task.name}</span>
         <span>{state}</span>
       </div>
+      {task.needsReview && <span className={BADGE_CLASS}>{TASK_UNREVIEWED_LABEL}</span>}
       <div className="text-[var(--text-secondary)] break-words"><code>{task.cron}</code>　{task.targetName ?? '実行先なし'}</div>
       <div className="text-xs text-[var(--text-muted)]">
         前回: {taskOutcomeLabel(task.lastOutcome)}{task.lastRunAt && `（${formatTime(task.lastRunAt, task.timezone)}）`}

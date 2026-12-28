@@ -19,6 +19,8 @@ export function taskOutcomeLabel(outcome: string | null): string {
   return outcome ? TASK_OUTCOME_LABELS[outcome] ?? outcome : 'まだ実行していません';
 }
 
+export const TASK_UNREVIEWED_LABEL = 'MCP から登録・未確認';
+
 /** 実行の会話を開く画面のパス */
 export function taskConversationPath(projectId: string, sessionId: string): string {
   return `/lite?project=${encodeURIComponent(projectId)}&session=${encodeURIComponent(sessionId)}`;
